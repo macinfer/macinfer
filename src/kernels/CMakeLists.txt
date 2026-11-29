@@ -1,5 +1,7 @@
 # Kernels in the Metal Shading Language. One file, engine.metal, includes one header per family.
-if(MACINFER_HAVE_METAL_COMPILER)
+if(NOT MACINFER_BUILD_KERNELS)
+  message(STATUS "MacInfer: skipping src/kernels because MACINFER_BUILD_KERNELS=OFF.")
+elseif(MACINFER_HAVE_METAL_COMPILER)
   macinfer_add_metallib(macinfer_kernels
     SOURCE   "${CMAKE_CURRENT_SOURCE_DIR}/engine.metal"
     OUTPUT   engine

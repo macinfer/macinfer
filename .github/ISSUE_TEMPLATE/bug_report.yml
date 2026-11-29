@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a crash, wrong output, build error, or performance regression
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fill in the hardware and software fields below. Apple silicon chips, RAM sizes, and Xcode builds behave differently, so those details help reproduce the issue.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe what you expected and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact command and steps to reproduce
+      description: Paste the exact command, flags, and error output.
+      placeholder: |
+        build/release/src/cli/macinfer generate models/gpt-oss-20b "Hello" --cache-gb 4
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and repack status
+      description: Enter the model name, the revision or source, and whether you repacked it.
+      placeholder: "DeepSeek-V4-Flash-0731, repacked with macinfer-repack"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Machine and toolchain
+      description: Paste the output of `macinfer device`, `sw_vers`, and `xcodebuild -version` (or `clang++ --version`).
+      placeholder: |
+        Chip and RAM: Apple M5 Pro, 24 GB
+        macOS: 27.2.1
+        Xcode: 27.3
+        macinfer device output:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or profile output
+      description: Optionally paste stderr logs, swap output from `sysctl vm.swapusage`, or `macinfer profile-report` output.
+      render: text

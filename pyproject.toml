@@ -1,0 +1,30 @@
+[project]
+name = "macinfer-tools"
+version = "0.1.0"
+description = "Python tools for MacInfer: fixtures, trace simulator, plots"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.4",
+    # ml_dtypes decodes FP8, E8M0 and FP4 independently of the engine: the quant fixtures use it.
+    "ml_dtypes>=0.5",
+    # tokenizers and transformers (with no torch) give the reference tokenizer and chat template.
+    "tokenizers>=0.21",
+    "transformers>=4.55",
+    "jinja2>=3.1",
+]
+
+# Large packages stay out of the default install. Add a group with: uv sync --group <name>
+[dependency-groups]
+fixtures = [
+    "torch",
+    # The Inkling-2-Mini fixtures run the inkling2_loop port of this exact version (ADR-066).
+    "transformers==5.24.1",
+]
+plots = [
+    "matplotlib",
+]
+
+# The Python files are scripts, not a package to install.
+[tool.uv]
+package = false

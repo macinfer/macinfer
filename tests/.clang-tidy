@@ -1,0 +1,7 @@
+# The tests use the checks of the repository root, with one more check off:
+#   bugprone-unchecked-optional-access  A test reads *result after ASSERT_TRUE(result). A failed
+#                                       ASSERT_TRUE returns from the test, but the check cannot
+#                                       see that inside the macro, so it flags every such read.
+InheritParentConfig: true
+Checks: >
+  -bugprone-unchecked-optional-access

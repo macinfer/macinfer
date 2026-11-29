@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format check
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang-format
+        run: brew install clang-format
+
+      - name: Check C++ formatting
+        run: python3 tools/format.py --check
+
+  build-and-test:
+    name: Build and host tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Cache CMake dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/debug/_deps
+          key: cmake-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/dependencies.cmake') }}
+
+      - name: Configure debug build
+        run: cmake --preset debug
+
+      - name: Build targets
+        run: cmake --build --preset debug
+
+      - name: Run host and CPU tests
+        # GitHub-hosted macOS runners are VMs without a Metal 4 GPU.
+        # Auto-discover and exclude GPU-only suites; run full ctest on Apple silicon hardware.
+        run: python3 tools/run_host_tests.py --preset debug

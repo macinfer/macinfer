@@ -1,0 +1,8 @@
+# Code that UndefinedBehaviorSanitizer skips in the debug build.
+#
+# metal-cpp: NS::SharedPtr's destructor calls release() on its pointer with no null check,
+# also after a move has set the pointer to null. In Objective-C a message to nil does
+# nothing, so this is harmless, and metal-cpp marks the destructor no_sanitize("undefined").
+# The inlined release() is still checked, and C++ calls a member call on a null pointer
+# undefined behavior, so every moved-from SharedPtr would print a false report.
+src:*/_deps/metalcpp-src/*

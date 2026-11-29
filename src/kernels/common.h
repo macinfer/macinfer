@@ -1,0 +1,46 @@
+// Helpers that several kernel families share.
+// Design doc: Kernels. engine.metal includes this file through the family headers.
+//
+// The Metal compiler uses fast math by default: it may reorder float operations and use
+// approximate functions. That is fine for sums and products, which the tests compare with a
+// tolerance. For sin and cos of large angles (RoPE at position 100,000 turns by up to
+// 100,000 radians) and for exp in a softmax, the kernels call the metal::precise versions.
+#pragma once
+
+#include <metal_stdlib>
+
+#include "params.h"
+
+// Four BF16 values to float32. A BF16 value is the upper half of a float32, so a shift by
+// 16 decodes it exactly.
+inline float4 bf16x4(ushort4 v) {
+    return as_type<float4>(uint4(v) << 16);
+}
+
+inline float bf16(ushort v) {
+    return as_type<float>(uint(v) << 16);
+}
+
+// An E2M1 code (a sign bit, 2 exponent bits with bias 1, 1 mantissa bit) has the layout of
+// the top of a half: put the sign at bit 15 and the other 3 bits at bits 11 to 9, and the
+// half's value is the E2M1 value times 2^-14. That holds for the subnormal code 0.5 too,
+// because a half has subnormals of its own. So four codes decode with a few bit operations
+// on a vector, with no table. A table in constant memory was the first version: when the 32
+// lanes read different entries, the constant cache serves them one after another, and the
+// kernel reached only 66 to 68% of the RAM limit on real weights (milestone 4).
+inline float4 e2m1x4_scaled(ushort4 code) {
+    const ushort4 bits = ((code & ushort4(8)) << 12) | ((code & ushort4(7)) << 9);
+    return float4(as_type<half4>(bits)); // the values times 2^-14
+}
+
+// 2^14 undoes the scale of e2m1x4_scaled. A power of two changes no digit of the sums.
+constant constexpr float kE2M1Unscale = 16384.0f;
+
+// An E8M0 scale byte s is 2^(s - 127): the bits of a float32 exponent with no mantissa.
+// s = 0 is 2^-127, a subnormal float32, and s = 255 is NaN, as in core/quant.
+inline float e8m0(uchar s) {
+    if (s == 0) {
+        return as_type<float>(0x00400000u);
+    }
+    return s == 255 ? NAN : as_type<float>(uint(s) << 23);
+}

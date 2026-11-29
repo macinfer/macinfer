@@ -1,0 +1,82 @@
+Summarize the following project notes in five short points. Then list the two biggest risks for the project.
+
+=== README.md ===
+# MacInfer
+
+MacInfer is a small inference engine for mixture-of-experts language models on Apple silicon. It uses C++23 and Metal 4. It keeps the most used experts in RAM and streams the other experts from the SSD.
+
+The design is in [docs/design.md](docs/design.md).
+
+## Status
+
+The C++ host side is done and tested. The Metal kernels and the forward pass are not written yet, because they need the Metal compiler from full Xcode. Until then MacInfer cannot generate text.
+
+| Part | Milestone | State |
+| --- | --- | --- |
+| Errors, logging, file I/O, safetensors reader and writer | 1, 2 | Done |
+| CPU decoders for BF16, FP16, FP8, E8M0, FP4 and MXFP4 | 2 | Done, bit-exact with ml_dtypes and NumPy |
+| Metal device, Metal 4 queue with a timeline, residency sets, pipeline cache | 1, 5 | Done, tested on the GPU |
+| Tokenizer and harmony chat format for gpt-oss | 2 | Done, matches Hugging Face on 10,000 strings, about twice as fast as tiktoken |
+| Sampler: greedy, temperature, top-p | 3 | Done |
+| Repack tool with a byte-for-byte check | 2 | Done |
+| Expert store: table, cache policy, slot pool, reader threads, prefetch | 5, 6 | Done, bit-identical under a small cache |
+| Fixed-weight loader and gpt-oss weight bindings | 2, 3 | Done |
+| SSD benchmark and cache simulator | 0 | Done |
+| Metal kernels | 3, 4, 7 | Not started: needs Xcode |
+| gpt-oss forward pass and generation | 3 | Not started: needs the kernels |
+| DeepSeek-V4-Flash | 8, 9 | Not started |
+
+## Requirements
+
+| Tool | Version | Note |
+| --- | --- | --- |
+| macOS | 26.4 or later | The kernels with FP4 and FP8 tensors need macOS 27. |
+| C++ compiler | Apple clang 21 or later | From the Command Line Tools or from Xcode. |
+| Xcode | 27, full install | Only for the Metal kernels. The C++ side builds with no Xcode. |
+| CMake | 3.28 or later | |
+| Ninja | any | `brew install ninja` |
+| uv | any | For the Python tools. |
+
+CMake downloads metal-cpp, nlohmann/json, PCRE2 and GoogleTest at pinned versions. See [cmake/dependencies.cmake](cmake/dependencies.cmake).
+
+## Build and test
+
+```bash
+cmake --preset debug
+```
+
+```bash
+cmake --build --preset debug
+```
+
+```bash
+ctest --preset debug
+```
+
+| Preset | Use |
+| --- | --- |
+| `debug` | Daily work. Sanitizers are on and warnings are errors. |
+| `release` | Benchmarks. |
+| `profile` | Instruments. Optimized, with symbols. |
+
+If CMake finds no Metal compiler, it prints a message and does not build the kernels in `src/kernels/`.
+
+Some tests compare with reference data that is not in git. If the data is missing, the test is skipped and names the command that makes the data. See [tests/README.md](tests/README.md).
+
+## Programs
+
+The programs are in `build/<preset>/`.
+
+| Program | What it does |
+| --- | --- |
+| `src/cli/macinfer device` | GPU name, memory limits, Metal 4 support |
+| `src/cli/macinfer info <model_dir>` | Model summary, bytes read per decode token, the decode speed limit, repack state |
+| `src/cli/macinfer tokenize <model_dir> <text>` | Token IDs of a text |
+| `src/cli/macinfer detokenize <model_dir> <id>...` | Text of token IDs |
+| `src/cli/macinfer chat-prompt <model_dir> <text>` | The harmony prompt for one user message |
+| `tools/repack/macinfer-repack <model_dir>` | Writes experts.bin, experts.json and fixed.safetensors, then checks every byte |
+| `bench/bench_ssd_read <file>` | SSD bandwidth through the engine's reader |
+| `bench/bench_cache_hit_rate` | Miss rate and estimated decode speed for a routing trace |
+| `bench/bench_tokenizer <tokenizer.json> --set <name> <file>...` | Tokenizer encode speed on one thread |
+
+##

@@ -1,0 +1,10 @@
+{"name": "p32", "prompt": "Explain how a hash table with linear probing finds a key. Give a short C++ example with three keys, and say what happens when the table is full.", "effort": "low", "date": "2026-11-16"}
+{"name": "lru_cache", "prompt": "Write a C++23 implementation of an LRU cache class with a hash map and a doubly linked list. Include get, put, a capacity limit, and short comments.", "effort": "low", "date": "2026-11-16"}
+{"name": "torino", "prompt": "Scrivi un breve racconto ambientato a Torino, in una mattina d'inverno, su una ragazza che trova una vecchia lettera in una libreria.", "effort": "low", "date": "2026-11-16"}
+{"name": "capital", "prompt": "What is the capital of Australia, and why is it not Sydney? Answer in two sentences.", "effort": "low", "date": "2026-11-16"}
+{"name": "train", "prompt": "A train leaves at 9:40 and arrives at 13:15. How many minutes does the trip take? Show the steps.", "effort": "low", "date": "2026-11-16"}
+{"name": "french", "prompt": "Translate into French: The library opens at nine, but the reading room stays closed until noon on Mondays.", "effort": "low", "date": "2026-11-16"}
+{"name": "fibonacci", "prompt": "Write a Python function that returns the n-th Fibonacci number with memoization, and one test for it.", "effort": "low", "date": "2026-11-16"}
+{"name": "llm_memory", "prompt": "List five ways to reduce the memory use of a large language model at inference time, one line each.", "effort": "low", "date": "2026-11-16"}
+{"name": "sky", "prompt": "Explain to a ten-year-old why the sky is blue.", "effort": "low", "date": "2026-11-16"}
+{"name": "book_json", "prompt": "Write a JSON object that describes a book, with a title, an author, a year and three keywords.", "effort": "low", "date": "2026-11-16"}

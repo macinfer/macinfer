@@ -1,0 +1,147 @@
+// What `macinfer serve` runs, and the model folders in a folder (server/catalog.hpp).
+#include "server/catalog.hpp"
+
+#include <algorithm>
+#include <array>
+#include <system_error>
+
+#include "experts/repack.hpp"
+#include "server/status.hpp"
+
+namespace macinfer::server {
+namespace {
+
+using Json = nlohmann::ordered_json;
+
+// DeepSeek-V4's format has three efforts (deepseek_chat.cpp, kEffortPrompts).
+constexpr std::array<std::string_view, 3> kDeepseekEfforts = {"low", "high", "max"};
+// The names of Inkling's effort map that its server's API takes (server/inkling2/request.cpp).
+constexpr std::array<std::string_view, 4> kInkling2Efforts = {"low", "medium", "high", "max"};
+
+constexpr std::array<ServedFamily, 2> kServedFamilies = {{
+    {.family = ModelFamily::DeepseekV4,
+     .id = "deepseek-v4",
+     .default_thinking = false,
+     .efforts = kDeepseekEfforts,
+     .default_effort = "low",
+     .default_context = 65536},
+    {.family = ModelFamily::Inkling2,
+     .id = "inkling-2-mini",
+     .default_thinking = true,
+     .efforts = kInkling2Efforts,
+     .default_effort = "high",
+     // 65,536 positions take 2 GiB of bfloat16 caches (ADR-080) and leave 9.46 GB of expert
+     // cache on a 24 GB Mac. Longer contexts take --context.
+     .default_context = 65536},
+}};
+
+Json efforts_json(const ServedFamily& family) {
+    Json efforts = Json::array();
+    for (const std::string_view effort : family.efforts) {
+        efforts.push_back(effort);
+    }
+    return efforts;
+}
+
+} // namespace
+
+std::span<const ServedFamily> served_families() {
+    return kServedFamilies;
+}
+
+const ServedFamily* served_family(ModelFamily family) {
+    const auto found = std::ranges::find(kServedFamilies, family, &ServedFamily::family);
+    return found == kServedFamilies.end() ? nullptr : &*found;
+}
+
+const ServedFamily* served_family(std::string_view id) {
+    const auto found = std::ranges::find(kServedFamilies, id, &ServedFamily::id);
+    return found == kServedFamilies.end() ? nullptr : &*found;
+}
+
+Json family_json(const ServedFamily& family) {
+    return {{"id", family.id},
+            {"serve", true},
+            {"default_thinking", family.default_thinking},
+            {"efforts", efforts_json(family)},
+            {"default_effort", family.default_effort},
+            {"default_context", family.default_context}};
+}
+
+Json supported_families_json() {
+    Json families = Json::array();
+    for (const ServedFamily& family : kServedFamilies) {
+        families.push_back(family_json(family));
+    }
+    return families;
+}
+
+Json capabilities_json(std::string_view active_family) {
+    return {{"server_version", MACINFER_VERSION},
+            {"control_api_version", kControlApiVersion},
+            {"active_family", active_family},
+            {"supported_families", supported_families_json()}};
+}
+
+Result<std::vector<ModelFolder>> find_model_folders(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const fs::path root = fs::absolute(dir, error);
+    if (error || !fs::is_directory(root, error)) {
+        return fail(ErrorCode::NotFound, "{} is not a folder", dir.string());
+    }
+    std::vector<ModelFolder> folders;
+    // increment(error) instead of a range-for, which throws when the next entry fails.
+    for (fs::directory_iterator it(root, error); !error && it != fs::directory_iterator();
+         it.increment(error)) {
+        const fs::path& path = it->path();
+        const std::string name = path.filename().string();
+        // is_directory() follows a link, so a link to a model folder counts as one.
+        std::error_code ignored;
+        if (name.starts_with('.') || !fs::is_directory(path, ignored) ||
+            !fs::is_regular_file(path / "config.json", ignored)) {
+            continue;
+        }
+        folders.push_back({.id = name,
+                           .path = path,
+                           .family = model_family(path),
+                           .repacked = experts::is_repacked(path / "macinfer"),
+                           .max_context = model_max_context(path)});
+    }
+    if (error) {
+        return fail(ErrorCode::Io, "cannot read {}: {}", root.string(), error.message());
+    }
+    std::ranges::sort(folders, {}, &ModelFolder::id);
+    return folders;
+}
+
+Json model_folder_json(const ModelFolder& folder) {
+    const auto id = family_id(folder.family);
+    const ServedFamily* served = served_family(folder.family);
+    Json out = {{"id", folder.id},
+                {"name", folder.id},
+                {"path", folder.path.string()},
+                {"family", id ? Json(*id) : Json(nullptr)},
+                {"serve", served != nullptr},
+                {"repacked", folder.repacked},
+                {"max_context", folder.max_context ? Json(*folder.max_context) : Json(nullptr)}};
+    if (served != nullptr) {
+        out["default_thinking"] = served->default_thinking;
+        out["efforts"] = efforts_json(*served);
+        out["default_effort"] = served->default_effort;
+        out["default_context"] = served->default_context;
+    }
+    return out;
+}
+
+Json models_report_json(std::span<const ModelFolder> folders) {
+    Json models = Json::array();
+    for (const ModelFolder& folder : folders) {
+        models.push_back(model_folder_json(folder));
+    }
+    return {{"server_version", MACINFER_VERSION},
+            {"supported_families", supported_families_json()},
+            {"models", std::move(models)}};
+}
+
+} // namespace macinfer::server

@@ -1,0 +1,25 @@
+# Checks that find bugs and slow code stay on. Eight checks are off on purpose, because
+# they ask for a style that this project does not use, or flag cases that cannot happen here:
+#   modernize-use-trailing-return-type     "auto f() -> int" everywhere
+#   modernize-use-nodiscard                [[nodiscard]] on every getter
+#   modernize-use-designated-initializers  {.x = 1} for every aggregate
+#   modernize-use-integer-sign-comparison  std::cmp_less where explicit casts already exist
+#   modernize-avoid-c-arrays               small constant tables inside functions
+#   performance-enum-size                  uint8_t as the base type of every enum
+#   bugprone-easily-swappable-parameters   two parameters of the same type
+#   bugprone-exception-escape              main() and std::println can throw in theory
+Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  modernize-*,
+  -modernize-use-trailing-return-type,
+  -modernize-use-nodiscard,
+  -modernize-use-designated-initializers,
+  -modernize-use-integer-sign-comparison,
+  -modernize-avoid-c-arrays,
+  -performance-enum-size,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape
+WarningsAsErrors: ''
+HeaderFilterRegex: '.*/(src|tools|bench|tests)/.*'

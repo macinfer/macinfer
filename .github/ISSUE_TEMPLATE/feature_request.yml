@@ -1,0 +1,26 @@
+name: Feature or model request
+description: Propose a new capability, server feature, or mixture-of-experts model family
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe what you want to do with MacInfer and why it does not work today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design or model details
+      description: For a model request, include the Hugging Face repository and total checkpoint size in GB. Also list total and active parameter counts and official weight formats (for example, MXFP4, NVFP4, FP8, or MXFP8).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or tradeoffs
+      description: Optionally note constraints, RAM or SSD limits, or compatibility with M2 and newer Macs.

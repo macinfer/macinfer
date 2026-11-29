@@ -1,0 +1,77 @@
+// Tests for the sampler: greedy ties, seeds, the top-p cut and the sampled frequencies.
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+#include <vector>
+
+#include "sampler/sampler.hpp"
+
+namespace macinfer::sampler {
+namespace {
+
+TEST(Sampler, ArgmaxTakesTheFirstOfEqualValuesAndSkipsNaN) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(argmax(std::vector<float>{1.0f, 3.0f, 3.0f, 2.0f}), 1);
+    EXPECT_EQ(argmax(std::vector<float>{nan, -5.0f, nan}), 1);
+    EXPECT_EQ(argmax(std::vector<float>{}), -1);
+    EXPECT_EQ(argmax(std::vector<float>{nan}), -1);
+}
+
+TEST(Sampler, GreedyAtTemperatureZero) {
+    Sampler sampler({.temperature = 0.0f});
+    for (int i = 0; i < 10; ++i) {
+        auto id = sampler.sample(std::vector<float>{0.1f, 2.0f, -1.0f});
+        ASSERT_TRUE(id);
+        EXPECT_EQ(*id, 1);
+    }
+}
+
+TEST(Sampler, SameSeedGivesTheSameTokens) {
+    const std::vector<float> logits{0.0f, 0.5f, 1.0f, 1.5f, 2.0f};
+    Sampler a({.temperature = 1.0f, .seed = 7});
+    Sampler b({.temperature = 1.0f, .seed = 7});
+    for (int i = 0; i < 100; ++i) {
+        EXPECT_EQ(*a.sample(logits), *b.sample(logits));
+    }
+}
+
+TEST(Sampler, FrequenciesFollowTheSoftmax) {
+    // log probabilities of 0.1, 0.2 and 0.7: at temperature 1 the draws follow them.
+    const std::vector<float> logits{std::log(0.1f), std::log(0.2f), std::log(0.7f)};
+    Sampler sampler({.temperature = 1.0f, .seed = 123});
+    std::vector<int> counts(3, 0);
+    constexpr int kDraws = 20000;
+    for (int i = 0; i < kDraws; ++i) {
+        counts[static_cast<std::size_t>(*sampler.sample(logits))] += 1;
+    }
+    EXPECT_NEAR(counts[0] / double(kDraws), 0.1, 0.015);
+    EXPECT_NEAR(counts[1] / double(kDraws), 0.2, 0.015);
+    EXPECT_NEAR(counts[2] / double(kDraws), 0.7, 0.015);
+}
+
+TEST(Sampler, TopPDropsTheUnlikelyTail) {
+    // Sorted: 0.7, then 0.2 (sum 0.9 >= 0.75). The 0.1 token is outside the nucleus.
+    const std::vector<float> logits{std::log(0.1f), std::log(0.2f), std::log(0.7f)};
+    Sampler sampler({.temperature = 1.0f, .top_p = 0.75f, .seed = 5});
+    for (int i = 0; i < 5000; ++i) {
+        EXPECT_NE(*sampler.sample(logits), 0);
+    }
+    // A tiny top_p keeps only the most likely token.
+    Sampler narrow({.temperature = 1.0f, .top_p = 1e-6f, .seed = 5});
+    for (int i = 0; i < 100; ++i) {
+        EXPECT_EQ(*narrow.sample(logits), 2);
+    }
+}
+
+TEST(Sampler, RejectsBadInput) {
+    Sampler sampler({.temperature = 1.0f});
+    EXPECT_FALSE(sampler.sample(std::vector<float>{}));
+    Sampler bad_p({.temperature = 1.0f, .top_p = 0.0f});
+    EXPECT_FALSE(bad_p.sample(std::vector<float>{1.0f}));
+    Sampler bad_t({.temperature = -1.0f});
+    EXPECT_FALSE(bad_t.sample(std::vector<float>{1.0f}));
+}
+
+} // namespace
+} // namespace macinfer::sampler

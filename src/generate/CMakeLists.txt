@@ -1,0 +1,11 @@
+# Generation: the token loop and the stop tokens (milestone 3).
+target_sources(macinfer_engine PRIVATE
+  generate.cpp
+  generation_config.cpp
+  greedy_gate.cpp
+  session.cpp
+  conversation.cpp
+  inkling2_conversation.cpp
+  prefix_state.cpp
+  state_slots.cpp
+)

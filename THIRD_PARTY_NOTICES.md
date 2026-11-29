@@ -1,0 +1,74 @@
+# Third-party notices
+
+MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICENSE). Some parts of this repository come from other projects or from model weights. This file names each source, its license and the parts of MacInfer that use it.
+
+## Code that MacInfer ports
+
+### Hugging Face transformers
+
+- Source: the `inkling2_loop` model code of Hugging Face transformers v5.24.1. Copyright 2026 the HuggingFace Team.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/model/inkling2/` is a C++ port of that Python code. `tools/fixtures/make_inkling2_fixtures.py` runs it to write reference values.
+- Changes: MacInfer wrote the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
+
+### DeepSeek-V4 reference code
+
+- Source: `inference/model.py` and `inference/kernel.py`, which come with the DeepSeek-V4-Flash-0731 checkpoint. Copyright (c) 2023 DeepSeek.
+- License: MIT License. Its text is at the end of this file.
+- Use: `src/model/deepseek_v4/` is a C++ port of that code. `tools/fixtures/make_deepseek_v4_fixtures.py` runs it to write reference values. The script also holds PyTorch versions of the tilelang kernels in `kernel.py`.
+
+### mini-infer
+
+- Source: `tests/unit/models/deepseek_v4/_v4_reference_helpers.py` of mini-infer, a project of the same author. Copyright (c) 2026 Jonathan Berhe.
+- License: MIT License.
+- Use: the PyTorch kernel versions in `tools/fixtures/make_deepseek_v4_fixtures.py` come from it.
+
+## Data from model weights
+
+The files in `tests/data/` hold values that the models computed with their real weights: layer inputs and outputs, hidden states, logits, routed experts and their routing weights, token IDs of tokenizer cases, chat format cases and greedy outputs. They hold no model weights. The large `.safetensors` files are published as GitHub Release assets and downloaded with `tools/fetch_test_data.py`.
+
+| Folder | Model | Provider | License |
+| --- | --- | --- | --- |
+| `tests/data/deepseek-v4-flash/` | DeepSeek-V4-Flash-0731 | DeepSeek | MIT License, Copyright (c) 2023 DeepSeek |
+| `tests/data/gpt-oss-20b/` | gpt-oss-20b (`openai/gpt-oss-20b`) | OpenAI | Apache License 2.0 |
+| `tests/data/inkling-2-mini/` | Inkling-2-Mini (`thinkingmachines/Inkling-2-Mini`) | Thinking Machines Lab, Inc. | Apache License 2.0. The use of the model also follows its [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/). |
+
+The small models in `tests/fixtures/` have random weights, with the tensor names of the real models.
+
+## Build dependencies
+
+CMake downloads these projects when it configures a build (`cmake/dependencies.cmake`). They are not in this repository. A binary release of MacInfer must include the notices of the projects that it links.
+
+| Project | Version | License | Use |
+| --- | --- | --- | --- |
+| metal-cpp | `release/metal-cpp_macOS27.0.1_iOS27.0.1` | Apache License 2.0 | the C++ interface to Metal |
+| nlohmann/json | 3.12.0 | MIT License | JSON files |
+| PCRE2 | 10.49 | BSD-3-Clause, with the PCRE2 exception | the pre-split of the tokenizers |
+| cpp-httplib | 0.65.0 | MIT License | `macinfer serve` |
+| GoogleTest | 1.18.0 | BSD-3-Clause | the tests only |
+
+## MIT License of the DeepSeek code
+
+```text
+MIT License
+
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

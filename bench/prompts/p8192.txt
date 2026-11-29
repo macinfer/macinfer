@@ -1,0 +1,869 @@
+Review the following C++ code from an inference engine. List the three most likely bugs, each with its file, its line and a fix.
+
+=== src/experts/cache_policy.cpp ===
+#include "experts/cache_policy.hpp"
+
+#include <algorithm>
+#include <nlohmann/json.hpp>
+
+#include "core/file_io.hpp"
+
+namespace macinfer::experts {
+
+CachePolicy::CachePolicy(int num_layers, std::size_t num_slots, CachePolicyConfig config)
+    : config_(config), quotas_(static_cast<std::size_t>(num_layers), 0),
+      totals_(static_cast<std::size_t>(num_layers)), window_(static_cast<std::size_t>(num_layers)) {
+    // Equal shares; the first layers get one more slot when the division leaves a remainder.
+    const auto layers = static_cast<std::size_t>(num_layers);
+    for (std::size_t l = 0; l < layers; ++l) {
+        quotas_[l] = static_cast<int>(num_slots / layers + (l < num_slots % layers ? 1 : 0));
+    }
+}
+
+void CachePolicy::record_lookup(ExpertTable& table, ExpertId id, bool hit) {
+    auto& total = totals_[static_cast<std::size_t>(id.layer)];
+    auto& window = window_[static_cast<std::size_t>(id.layer)];
+    if (hit) {
+        total.hits += 1;
+        window.hits += 1;
+    } else {
+        total.misses += 1;
+        window.misses += 1;
+    }
+    table.at(id).score += 1.0f;
+}
+
+void CachePolicy::end_token(ExpertTable& table) {
+    tokens_ += 1;
+    if (config_.halving_period > 0 && tokens_ % config_.halving_period == 0) {
+        for (int l = 0; l < table.num_layers(); ++l) {
+            for (int e = 0; e < table.num_experts(l); ++e) {
+                table.at({l, e}).score *= 0.5f;
+            }
+        }
+    }
+    if (config_.rebalance_period > 0 && tokens_ % config_.rebalance_period == 0) {
+        rebalance();
+    }
+}
+
+void CachePolicy::rebalance() {
+    int giver = -1;
+    int taker = -1;
+    for (int l = 0; l < static_cast<int>(quotas_.size()); ++l) {
+        const double rate = window_[static_cast<std::size_t>(l)].miss_rate();
+        if (taker < 0 || rate > window_[static_cast<std::size_t>(taker)].miss_rate()) {
+            taker = l;
+        }
+        if (quotas_[static_cast<std::size_t>(l)] > config_.min_quota &&
+            (giver < 0 || rate < window_[static_cast<std::size_t>(giver)].miss_rate())) {
+            giver = l;
+        }
+    }
+    if (giver >= 0 && taker >= 0 && giver != taker &&
+        window_[static_cast<std::size_t>(taker)].miss_rate() >
+            window_[static_cast<std::size_t>(giver)].miss_rate()) {
+        quotas_[static_cast<std::size_t>(giver)] -= 1;
+        quotas_[static_cast<std::size_t>(taker)] += 1;
+    }
+    std::ranges::fill(window_, LayerStats{});
+}
+
+std::optional<ExpertId> CachePolicy::lowest_evictable(const ExpertTable& table, int layer,
+                                                      std::uint64_t completed_value) {
+    std::optional<ExpertId> best;
+    float best_score = 0.0f;
+    for (int e = 0; e < table.num_experts(layer); ++e) {
+        const ExpertEntry& entry = table.at({layer, e});
+        if (evictable(entry, completed_value) && (!best || entry.score < best_score)) {
+            best = ExpertId{layer, e};
+            best_score = entry.score;
+        }
+    }
+    return best;
+}
+
+std::optional<CachePolicy::Choice> CachePolicy::choose_slot(const ExpertTable& table, int layer,
+                                                            std::uint64_t completed_value) const {
+    const bool under_quota = table.resident_count(layer) < quota(layer);
+
+    // 1. Under quota and a slot is free: take it.
+    if (under_quota) {
+        if (const auto free = table.free_slot()) {
+            return Choice{*free, std::nullopt};
+        }
+    }
+    // 2. At or over quota: evict the weakest expert of this layer.
+    if (!under_quota) {
+        if (const auto victim = lowest_evictable(table, layer, completed_value)) {
+            return Choice{table.at(*victim).slot, victim};
+        }
+    }
+    // 3. Take a slot back from a layer that holds more than its quota. Quotas move during
+    //    rebalancing, and the slots follow lazily, here.
+    std::optional<ExpertId> victim;
+    for (int other = 0; other < table.num_layers(); ++other) {
+        if (other == layer || table.resident_count(other) <= quota(other)) {
+            continue;
+        }
+        const auto candidate = lowest_evictable(table, other, completed_value);
+        if (candidate && (!victim || table.at(*candidate).score < table.at(*victim).score)) {
+            victim = candidate;
+        }
+    }
+    if (victim) {
+        return Choice{table.at(*victim).slot, victim};
+    }
+    // 4. Last resort: a free slot even above the quota, then any evictable expert of this layer.
+    if (const auto free = table.free_slot()) {
+        return Choice{*free, std::nullopt};
+    }
+    if (const auto own = lowest_evictable(table, layer, completed_value)) {
+        return Choice{table.at(*own).slot, own};
+    }
+    return std::nullopt;
+}
+
+Status CachePolicy::save_scores(const ExpertTable& table, const std::filesystem::path& path) const {
+    nlohmann::json root;
+    root["format"] = "macinfer-expert-scores";
+    root["tokens"] = tokens_;
+    root["layers"] = nlohmann::json::array();
+    for (int l = 0; l < table.num_layers(); ++l) {
+        std::vector<float> scores;
+        scores.reserve(static_cast<std::size_t>(table.num_experts(l)));
+        for (int e = 0; e < table.num_experts(l); ++e) {
+            scores.push_back(table.at({l, e}).score);
+        }
+        root["layers"].push_back(scores);
+    }
+    return write_text_file(path, root.dump() + "\n");
+}
+
+Status CachePolicy::load_scores(ExpertTable& table, const std::filesystem::path& path) const {
+    auto text = read_text_file(path);
+    if (!text) {
+        return forward_error(text);
+    }
+    const auto root = nlohmann::json::parse(*text, nullptr, false);
+    if (root.is_discarded() || root.value("format", "") != "macinfer-expert-scores" ||
+        !root["layers"].is_array() ||
+        static_cast<int>(root["layers"].size()) != table.num_layers()) {
+        return fail(ErrorCode::Format, "{} does not match this model", path.string());
+    }
+    for (int l = 0; l < table.num_layers(); ++l) {
+        const auto scores = root["layers"][static_cast<std::size_t>(l)].get<std::vector<float>>();
+        if (static_cast<int>(scores.size()) != table.num_experts(l)) {
+            return fail(ErrorCode::Format, "{}: layer {} has another expert count", path.string(),
+                        l);
+        }
+        for (int e = 0; e < table.num_experts(l); ++e) {
+            table.at({l, e}).score = scores[static_cast<std::size_t>(e)];
+        }
+    }
+    return {};
+}
+
+std::vector<ExpertId> CachePolicy::warm_start_order(const ExpertTable& table) const {
+    std::vector<std::vector<ExpertId>> per_layer(static_cast<std::size_t>(table.num_layers()));
+    for (int l = 0; l < table.num_layers(); ++l) {
+        auto& list = per_layer[static_cast<std::size_t>(l)];
+        for (int e = 0; e < table.num_experts(l); ++e) {
+            if (table.at({l, e}).score > 0.0f) {
+                list.push_back({l, e});
+            }
+        }
+        std::ranges::stable_sort(list, [&](const ExpertId& a, const ExpertId& b) {
+            return table.at(a).score > table.at(b).score;
+        });
+        if (static_cast<int>(list.size()) > quota(l)) {
+            list.resize(static_cast<std::size_t>(quota(l)));
+        }
+    }
+    std::vector<ExpertId> order;
+    for (std::size_t rank = 0;; ++rank) {
+        bool any = false;
+        for (const auto& list : per_layer) {
+            if (rank < list.size()) {
+                order.push_back(list[rank]);
+                any = true;
+            }
+        }
+        if (!any) {
+            break;
+        }
+    }
+    return order;
+}
+
+} // namespace macinfer::experts
+
+=== src/experts/expert_store.cpp ===
+#include "experts/expert_store.hpp"
+
+#include <chrono>
+#include <limits>
+
+namespace macinfer::experts {
+namespace {
+
+// in_use_until value for a slot that a read is still filling: no timeline value reaches it.
+constexpr std::uint64_t kPinned = std::numeric_limits<std::uint64_t>::max();
+
+} // namespace
+
+Result<std::unique_ptr<ExpertStore>> ExpertStore::open(const metal::Device& device,
+                                                       const std::filesystem::path& dir,
+                                                       StoreConfig config) {
+    auto index = read_expert_index(dir / "experts.json");
+    if (!index) {
+        return forward_error(index);
+    }
+    const std::uint64_t slot_size = index->slot_size();
+    const std::size_t num_slots = SlotPool::slots_for_budget(config.pool_bytes, slot_size);
+    if (num_slots < index->layers.size()) {
+        return fail(ErrorCode::OutOfMemory,
+                    "a pool of {} bytes holds {} slots of {} bytes; {} layers need at least one "
+                    "slot each",
+                    config.pool_bytes, num_slots, slot_size, index->layers.size());
+    }
+    auto pool = SlotPool::create(device, slot_size, num_slots, config.max_buffer_bytes);
+    if (!pool) {
+        return forward_error(pool);
+    }
+    auto reader = Reader::open(dir / index->data_file, config.reader);
+    if (!reader) {
+        return forward_error(reader);
+    }
+    return std::unique_ptr<ExpertStore>(
+        new ExpertStore(std::move(*index), std::move(*pool), std::move(*reader), config));
+}
+
+ExpertStore::ExpertStore(ExpertIndex index, SlotPool pool, std::unique_ptr<Reader> reader,
+                         StoreConfig config)
+    : index_(std::move(index)), pool_(std::move(pool)), table_(index_, pool_.num_slots()),
+      policy_(static_cast<int>(index_.layers.size()), pool_.num_slots(), config.policy),
+      reader_(std::move(reader)), slot_errors_(pool_.num_slots()) {}
+
+ExpertStore::~ExpertStore() {
+    // Stop the reader first: its callbacks touch the table and the lock of this object.
+    reader_.reset();
+}
+
+Status ExpertStore::start_load(ExpertId id, bool is_prefetch, std::uint64_t completed_value) {
+    const auto choice = policy_.choose_slot(table_, id.layer, completed_value);
+    if (!choice) {
+        return fail(ErrorCode::OutOfMemory,
+                    "no slot for layer {} expert {}: every candidate is loading or in use. "
+                    "The pool is too small for the experts one step needs.",
+                    id.layer, id.expert);
+    }
+    if (choice->victim) {
+        if (table_.at(*choice->victim).prefetched) {
+            stats_.prefetch_waste += 1;
+        }
+        stats_.evictions += 1;
+        table_.release(choice->slot);
+    }
+    table_.assign(choice->slot, id);
+    ExpertEntry& entry = table_.at(id);
+    entry.loading = true;
+    entry.prefetched = is_prefetch;
+    entry.in_use_until = kPinned;
+    slot_errors_[static_cast<std::size_t>(choice->slot)] = Status{};
+
+    const int slot = choice->slot;
+    const std::span<std::byte> target(pool_.data(slot), entry.size_bytes);
+    reader_->submit(entry.file_offset, target, [this, id, slot](const Status& status) {
+        {
+            const std::scoped_lock lock(mutex_);
+            ExpertEntry& done = table_.at(id);
+            done.loading = false;
+            done.in_use_until = 0;
+            slot_errors_[static_cast<std::size_t>(slot)] = status;
+        }
+        loaded_.notify_all();
+    });
+    return {};
+}
+
+Result<std::vector<int>> ExpertStore::acquire(int layer, std::span<const int> experts,
+                                              std::uint64_t use_until,
+                                              std::uint64_t completed_value) {
+    if (layer < 0 || layer >= table_.num_layers()) {
+        return fail(ErrorCode::InvalidArgument, "layer {} does not exist", layer);
+    }
+    std::unique_lock lock(mutex_);
+
+    // Pass 1: protect the hits first, so that placing a miss can never evict an expert
+    // that this same step needs.
+    for (const int expert : experts) {
+        if (expert < 0 || expert >= table_.num_experts(layer)) {
+            return fail(ErrorCode::InvalidArgument, "layer {} has no expert {}", layer, expert);
+        }
+        ExpertEntry& entry = table_.at({layer, expert});
+        const bool hit = entry.slot >= 0;
+        policy_.record_lookup(table_, {layer, expert}, hit);
+        if (hit) {
+            stats_.hits += 1;
+            if (entry.prefetched) {
+                stats_.prefetch_hits += 1;
+                entry.prefetched = false;
+            }
+            if (!entry.loading) {
+                entry.in_use_until = std::max(entry.in_use_until, use_until);
+            }
+        }
+    }
+    // Pass 2: start the reads of the misses.
+    for (const int expert : experts) {
+        if (table_.at({layer, expert}).slot < 0) {
+            stats_.misses += 1;
+            if (auto started = start_load({layer, expert}, false, completed_value); !started) {
+                return forward_error(started);
+            }
+        }
+    }
+
+    // Wait for every read of this step, including prefetches that are still running.
+    const auto wait_start = std::chrono::steady_clock::now();
+    loaded_.wait(lock, [&] {
+        for (const int expert : experts) {
+            if (table_.at({layer, expert}).loading) {
+                return false;
+            }
+        }
+        return true;
+    });
+    const std::chrono::duration<double> waited = std::chrono::steady_clock::now() - wait_start;
+    stats_.wait_seconds += waited.count();
+
+    std::vector<int> slots;
+    for (const int expert : experts) {
+        ExpertEntry& entry = table_.at({layer, expert});
+        const auto slot = entry.slot;
+        if (auto& error = slot_errors_[static_cast<std::size_t>(slot)]; !error) {
+            const Error failure = error.error();
+            table_.release(slot);
+            return std::unexpected(failure);
+        }
+        entry.prefetched = false;
+        entry.in_use_until = std::max(entry.in_use_until, use_until);
+        slots.push_back(slot);
+    }
+    return slots;
+}
+
+void ExpertStore::prefetch(int layer, std::span<const int> experts, std::uint64_t completed_value) {
+    if (layer < 0 || layer >= table_.num_layers()) {
+        return;
+    }
+    const std::scoped_lock lock(mutex_);
+    for (const int expert : experts) {
+        if (expert < 0 || expert >= table_.num_experts(layer) ||
+            table_.at({layer, expert}).slot >= 0) {
+            continue;
+        }
+        // A prefetch is a guess: when no slot is free to take, it skips the expert.
+        if (start_load({layer, expert}, true, completed_value)) {
+            stats_.prefetches += 1;
+        }
+    }
+}
+
+void ExpertStore::end_token() {
+    const std::scoped_lock lock(mutex_);
+    policy_.end_token(table_);
+}
+
+Status ExpertStore::warm_start(const std::filesystem::path& scores_path,
+                               std::uint64_t completed_value) {
+    const std::scoped_lock lock(mutex_);
+    if (auto loaded = policy_.load_scores(table_, scores_path); !loaded) {
+        return forward_error(loaded);
+    }
+    for (const ExpertId id : policy_.warm_start_order(table_)) {
+        if (table_.at(id).slot < 0 && table_.free_count() > 0) {
+            if (start_load(id, true, completed_value)) {
+                stats_.prefetches += 1;
+            }
+        }
+    }
+    return {};
+}
+
+Status ExpertStore::save_scores(const std::filesystem::path& scores_path) const {
+    const std::scoped_lock lock(mutex_);
+    return policy_.save_scores(table_, scores_path);
+}
+
+StoreStats ExpertStore::stats() const {
+    const std::scoped_lock lock(mutex_);
+    StoreStats stats = stats_;
+    stats.reader = reader_->stats();
+    return stats;
+}
+
+} // namespace macinfer::experts
+
+=== src/experts/reader.cpp ===
+#include "experts/reader.hpp"
+
+#include <chrono>
+
+namespace macinfer::experts {
+
+struct Reader::Request {
+    Done done;
+    std::atomic<std::size_t> remaining{0};
+    std::mutex error_mutex;
+    Status status; // the first error of any chunk
+};
+
+Result<std::unique_ptr<Reader>> Reader::open(const std::filesystem::path& path,
+                                             ReaderConfig config) {
+    if (config.threads < 1) {
+        return fail(ErrorCode::InvalidArgument, "the reader needs at least one thread");
+    }
+    auto file = File::open_read(path);
+    if (!file) {
+        return forward_error(file);
+    }
+    if (auto status = file->set_no_cache(config.no_cache); !status) {
+        return forward_error(status);
+    }
+    if (auto status = file->set_read_ahead(false); !status) {
+        return forward_error(status);
+    }
+    std::unique_ptr<Reader> reader(new Reader(std::move(*file), config));
+    for (int i = 0; i < config.threads; ++i) {
+        reader->threads_.emplace_back(
+            [raw = reader.get()](const std::stop_token& stop) { raw->run(stop); });
+    }
+    return reader;
+}
+
+Reader::~Reader() {
+    for (auto& thread : threads_) {
+        thread.request_stop();
+    }
+    ready_.notify_all();
+    threads_.clear(); // jthread joins in its destructor
+}
+
+void Reader::submit(std::uint64_t offset, std::span<std::byte> target, Done done) {
+    auto request = std::make_shared<Request>();
+    request->done = std::move(done);
+    const std::size_t chunk = config_.chunk_bytes == 0 ? target.size() : config_.chunk_bytes;
+    std::vector<Chunk> chunks;
+    // An empty request still becomes one (empty) chunk. Its callback must run on a reader
+    // thread like every other: the caller may hold a lock that the callback takes.
+    std::size_t start = 0;
+    do {
+        const std::size_t size = std::min(chunk, target.size() - start);
+        chunks.push_back(Chunk{request, offset + start, target.subspan(start, size)});
+        start += size;
+    } while (start < target.size());
+    request->remaining = chunks.size();
+    {
+        const std::scoped_lock lock(mutex_);
+        stats_.requests += 1;
+        for (auto& c : chunks) {
+            queue_.push_back(std::move(c));
+        }
+    }
+    ready_.notify_all();
+}
+
+void Reader::run(const std::stop_token& stop) {
+    while (true) {
+        Chunk chunk;
+        {
+            std::unique_lock lock(mutex_);
+            // Waits until there is work or the reader stops. Returns false on stop.
+            if (!ready_.wait(lock, stop, [this] { return !queue_.empty(); })) {
+                return;
+            }
+            chunk = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const Status status = file_.read_exact(chunk.offset, chunk.target);
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        {
+            const std::scoped_lock lock(mutex_);
+            stats_.reads += 1;
+            stats_.bytes += chunk.target.size();
+            stats_.read_seconds += elapsed.count();
+        }
+        finish_chunk(chunk, status);
+    }
+}
+
+void Reader::finish_chunk(const Chunk& chunk, const Status& status) {
+    Request& request = *chunk.request;
+    if (!status) {
+        const std::scoped_lock lock(request.error_mutex);
+        if (request.status) {
+            request.status = status;
+        }
+    }
+    // The thread that finishes the last chunk runs the callback.
+    if (request.remaining.fetch_sub(1) == 1) {
+        const std::scoped_lock lock(request.error_mutex);
+        request.done(request.status);
+    }
+}
+
+ReaderStats Reader::stats() const {
+    const std::scoped_lock lock(mutex_);
+    return stats_;
+}
+
+} // namespace macinfer::experts
+
+=== src/experts/slot_pool.cpp ===
+#include "experts/slot_pool.hpp"
+
+#include <algorithm>
+#include <format>
+
+#include "experts/expert_file.hpp"
+
+namespace macinfer::experts {
+
+Result<SlotPool> SlotPool::create(const metal::Device& device, std::uint64_t slot_size,
+                                  std::size_t num_slots, std::uint64_t max_buffer_bytes) {
+    if (slot_size == 0 || slot_size % kRecordAlignment != 0) {
+        return fail(ErrorCode::InvalidArgument, "slot size {} is not a multiple of {}", slot_size,
+                    kRecordAlignment);
+    }
+    if (num_slots == 0) {
+        return fail(ErrorCode::InvalidArgument, "the pool needs at least one slot");
+    }
+    std::uint64_t buffer_limit = device.get()->maxBufferLength();
+    if (max_buffer_bytes > 0) {
+        buffer_limit = std::min(buffer_limit, max_buffer_bytes);
+    }
+    const std::uint64_t per_buffer = buffer_limit / slot_size;
+    if (per_buffer == 0) {
+        return fail(ErrorCode::OutOfMemory, "one slot of {} bytes does not fit in a buffer",
+                    slot_size);
+    }
+
+    auto residency = metal::ResidencySet::create(device, "expert slot pool");
+    if (!residency) {
+        return forward_error(residency);
+    }
+    SlotPool pool(std::move(*residency));
+    pool.slot_size_ = slot_size;
+    pool.num_slots_ = num_slots;
+    pool.slots_per_buffer_ = static_cast<std::size_t>(per_buffer);
+
+    for (std::size_t first = 0; first < num_slots; first += pool.slots_per_buffer_) {
+        const std::size_t count = std::min(pool.slots_per_buffer_, num_slots - first);
+        auto buffer = device.new_shared_buffer(
+            static_cast<std::size_t>(count * slot_size),
+            std::format("expert slots {} to {}", first, first + count - 1));
+        if (!buffer) {
+            return forward_error(buffer);
+        }
+        pool.residency_.add(buffer->get());
+        pool.buffers_.push_back(std::move(*buffer));
+    }
+    pool.residency_.commit();
+    pool.residency_.request_residency();
+    return pool;
+}
+
+std::byte* SlotPool::data(int slot) const {
+    auto* base = static_cast<std::byte*>(buffers_[buffer_index(slot)]->contents());
+    return base + offset_in_buffer(slot);
+}
+
+std::uint64_t SlotPool::gpu_address(int slot) const {
+    return buffers_[buffer_index(slot)]->gpuAddress() + offset_in_buffer(slot);
+}
+
+MTL::Buffer* SlotPool::buffer(int slot) const {
+    return buffers_[buffer_index(slot)].get();
+}
+
+std::uint64_t SlotPool::offset_in_buffer(int slot) const {
+    return static_cast<std::uint64_t>(static_cast<std::size_t>(slot) % slots_per_buffer_) *
+           slot_size_;
+}
+
+} // namespace macinfer::experts
+
+=== src/tokenizer/bpe.cpp ===
+#include "tokenizer/bpe.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <unordered_map>
+
+#include "core/file_io.hpp"
+
+namespace macinfer::tokenizer {
+namespace {
+
+std::string utf8_encode(std::uint32_t code_point) {
+    std::string out;
+    if (code_point < 0x80) {
+        out.push_back(static_cast<char>(code_point));
+    } else if (code_point < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (code_point >> 6)));
+        out.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xE0 | (code_point >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (code_point & 0x3F)));
+    }
+    return out;
+}
+
+std::array<std::string, 256> make_byte_to_unicode() {
+    // Bytes that are printable and not a space keep their own code point. The other 68
+    // bytes get U+0100, U+0101, ... in byte order. This is bytes_to_unicode() from GPT-2.
+    std::array<std::string, 256> table;
+    std::uint32_t next = 0x100;
+    for (std::uint32_t b = 0; b < 256; ++b) {
+        const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE;
+        table[b] = utf8_encode(printable ? b : next++);
+    }
+    return table;
+}
+
+// Reverse of the table: the UTF-8 form of a character back to its byte.
+std::unordered_map<std::string, unsigned char> make_unicode_to_byte() {
+    std::unordered_map<std::string, unsigned char> table;
+    const auto& forward = byte_to_unicode();
+    for (std::size_t b = 0; b < 256; ++b) {
+        table.emplace(forward[b], static_cast<unsigned char>(b));
+    }
+    return table;
+}
+
+// Turns a vocabulary entry back into raw bytes.
+Result<std::string> to_raw_bytes(const std::string& token,
+                                 const std::unordered_map<std::string, unsigned char>& reverse) {
+    std::string bytes;
+    std::size_t i = 0;
+    while (i < token.size()) {
+        const auto lead = static_cast<unsigned char>(token[i]);
+        const std::size_t length = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : 3;
+        const auto it = reverse.find(token.substr(i, length));
+        if (it == reverse.end()) {
+            return fail(ErrorCode::Format,
+                        "vocabulary entry {} has a character outside the "
+                        "byte-level table",
+                        token);
+        }
+        bytes.push_back(static_cast<char>(it->second));
+        i += length;
+    }
+    return bytes;
+}
+
+Result<std::string> find_split_pattern(const nlohmann::json& pre_tokenizer) {
+    // gpt-oss: a Sequence of [Split with a regex, ByteLevel with use_regex false].
+    const nlohmann::json* split = nullptr;
+    if (pre_tokenizer.value("type", "") == "Sequence") {
+        for (const auto& step : pre_tokenizer["pretokenizers"]) {
+            if (step.value("type", "") == "Split") {
+                split = &step;
+            } else if (step.value("type", "") == "ByteLevel" && step.value("use_regex", true)) {
+                return fail(ErrorCode::Unsupported, "ByteLevel with its own regex");
+            }
+        }
+    }
+    if (split == nullptr || !split->contains("pattern") || !(*split)["pattern"].contains("Regex")) {
+        return fail(ErrorCode::Unsupported, "pre_tokenizer is not a Split regex then ByteLevel");
+    }
+    if (split->value("behavior", "") != "Isolated" || split->value("invert", false)) {
+        return fail(ErrorCode::Unsupported, "Split behavior is not Isolated");
+    }
+    return (*split)["pattern"]["Regex"].get<std::string>();
+}
+
+} // namespace
+
+const std::array<std::string, 256>& byte_to_unicode() {
+    static const auto table = make_byte_to_unicode();
+    return table;
+}
+
+Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_json) {
+    auto text = read_text_file(tokenizer_json);
+    if (!text) {
+        return forward_error(text);
+    }
+    const auto root = nlohmann::json::parse(*text, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        return fail(ErrorCode::Format, "{} is not valid JSON", tokenizer_json.string());
+    }
+    const auto& model = root["model"];
+    if (model.value("type", "") != "BPE" || !model["vocab"].is_object() ||
+        !model["merges"].is_array()) {
+        return fail(ErrorCode::Unsupported, "{}: the model is not a BPE model",
+                    tokenizer_json.string());
+    }
+    if (!root["normalizer"].is_null()) {
+        return fail(ErrorCode::Unsupported, "{}: normalizers are not supported",
+                    tokenizer_json.string());
+    }
+
+    auto pattern = find_split_pattern(root["pre_tokenizer"]);
+    if (!pattern) {
+        return forward_error(pattern, tokenizer_json.string());
+    }
+    auto splitter = PreSplitter::create(*pattern);
+    if (!splitter) {
+        return forward_error(splitter);
+    }
+    BpeTokenizer tokenizer(std::move(*splitter));
+    tokenizer.ignore_merges_ = model.value("ignore_merges", false);
+
+    // tokenizer.json writes each token in the byte-to-unicode form. That form is needed only
+    // here, to read the merges. Encode works on raw bytes, so a piece of text is looked up
+    // as it is, with no conversion.
+    const auto reverse = make_unicode_to_byte();
+    std::unordered_map<std::string, std::int32_t> vocab_form;
+    vocab_form.reserve(model["vocab"].size());
+    std::int32_t max_id = -1;
+    for (const auto& [token, id_value] : model["vocab"].items()) {
+        const auto id = id_value.get<std::int32_t>();
+        vocab_form.emplace(token, id);
+        max_id = std::max(max_id, id);
+    }
+    for (const auto& added : root["added_tokens"]) {
+        max_id = std::max(max_id, added["id"].get<std::int32_t>());
+    }
+    tokenizer.id_to_bytes_.resize(static_cast<std::size_t>(max_id) + 1);
+    tokenizer.special_ids_.assign(static_cast<std::size_t>(max_id) + 1, false);
+    tokenizer.token_ids_ = BytesTable(vocab_form.size());
+    for (const auto& [token, id] : vocab_form) {
+        auto bytes = to_raw_bytes(token, reverse);
+        if (!bytes) {
+            return forward_error(bytes);
+        }
+        tokenizer.token_ids_.insert(*bytes, id);
+        tokenizer.id_to_bytes_[static_cast<std::size_t>(id)] = std::move(*bytes);
+    }
+
+    // Every single byte must be in the vocabulary, or some input could not be encoded.
+    for (std::size_t b = 0; b < 256; ++b) {
+        const char byte = static_cast<char>(b);
+        const auto id = tokenizer.token_ids_.find(std::string_view(&byte, 1));
+        if (id == BytesTable::kNotFound) {
+            return fail(ErrorCode::Format, "byte {} has no vocabulary entry", b);
+        }
+        tokenizer.byte_ids_[b] = id;
+    }
+
+    // Merges: the position in the list is the rank. Each entry is ["left", "right"] or "left
+    // right".
+    const auto& merges = model["merges"];
+    tokenizer.merges_ = PairTable(merges.size());
+    for (std::size_t rank = 0; rank < merges.size(); ++rank) {
+        std::string left;
+        std::string right;
+        if (merges[rank].is_array()) {
+            left = merges[rank][0].get<std::string>();
+            right = merges[rank][1].get<std::string>();
+        } else {
+            const auto line = merges[rank].get<std::string>();
+            const auto space = line.find(' ');
+            left = line.substr(0, space);
+            right = line.substr(space + 1);
+        }
+        const auto left_it = vocab_form.find(left);
+        const auto right_it = vocab_form.find(right);
+        const auto result_it = vocab_form.find(left + right);
+        if (left_it == vocab_form.end() || right_it == vocab_form.end() ||
+            result_it == vocab_form.end()) {
+            return fail(ErrorCode::Format, "merge {} uses tokens outside the vocabulary", rank);
+        }
+        tokenizer.merges_.insert(left_it->second, right_it->second,
+                                 {static_cast<std::int32_t>(rank), result_it->second});
+    }
+
+    // Added tokens are matched in the raw text and kept whole.
+    for (const auto& added : root["added_tokens"]) {
+        Special special{added["content"].get<std::string>(), added["id"].get<std::int32_t>()};
+        const auto index = static_cast<std::size_t>(special.id);
+        tokenizer.id_to_bytes_[index] = special.content;
+        tokenizer.special_ids_[index] = true;
+        tokenizer.specials_.push_back(std::move(special));
+    }
+    std::ranges::sort(tokenizer.specials_, [](const Special& a, const Special& b) {
+        return a.content.size() > b.content.size();
+    });
+    return tokenizer;
+}
+
+// Work buffers that all pieces of one encode() call share. clear() keeps the memory, so
+// after the first few pieces a piece allocates nothing.
+struct BpeTokenizer::Scratch {
+    // Scan: part i of the piece, and the merge of part i with part i + 1.
+    struct Part {
+        std::int32_t id;
+        PairTable::Merge merge;
+    };
+    // Heap: symbols in a linked list, so a merge only touches its two neighbors.
+    struct Symbol {
+        std::int32_t id; // -1 once the symbol merged into its left neighbor
+        int prev;
+        int next;
+    };
+    // A possible merge of symbol `left` with the symbol after it.
+    struct Candidate {
+        std::int32_t rank;
+        int left;
+        std::int32_t left_id;
+        std::int32_t right_id;
+        std::int32_t result;
+        // Lower rank first; on equal ranks, the leftmost pair first.
+        bool operator>(const Candidate& other) const {
+            return rank != other.rank ? rank > other.rank : left > other.left;
+        }
+    };
+
+    std::vector<Part> parts;
+    std::vector<Symbol> symbols;
+    std::vector<Candidate> heap;
+};
+
+void BpeTokenizer::encode_piece(std::string_view piece, std::vector<std::int32_t>& out,
+                                Scratch& scratch) const {
+    if (piece.empty()) {
+        return;
+    }
+    if (piece.size() == 1) {
+        out.push_back(byte_ids_[static_cast<unsigned char>(piece[0])]);
+        return;
+    }
+    if (ignore_merges_) {
+        if (const auto id = token_ids_.find(piece); id != BytesTable::kNotFound) {
+            out.push_back(id);
+            return;
+        }
+    }
+    if (piece.size() <= scan_limit_) {
+        merge_by_scan(piece, out, scratch);
+    } else {
+        merge_by_heap(piece, out, scratch);
+    }
+}
+
+// Each round scans all pairs for the lowest rank, merges that pair, and looks up the two
+// new pairs next to it. A piece of n bytes takes up to n rounds of n steps. For the short
+// pieces of normal text this is the fastest method: the parts sit next to each other in
+// memory, and there is no heap to keep in order. tiktoken merges the same way.
+void BpeTokenizer::merge_by_scan(std::string_view piece, std::vector<std::int32_t>& out,
+                                 Scratch& scratch) const {
+    auto& parts = scratch.parts;
+    parts.

@@ -1,0 +1,53 @@
+# Model code: the fixed-weight loader, and one folder per model family.
+target_sources(macinfer_engine PRIVATE
+  family.cpp
+  weights.cpp
+  kv_cache.cpp
+  tensor_store.cpp
+
+  # gpt-oss-20b, the development model (milestones 2 and 3).
+  gpt_oss/config.cpp
+  gpt_oss/weights.cpp
+  gpt_oss/rope.cpp
+  gpt_oss/plan.cpp
+  gpt_oss/loaded_model.cpp
+  gpt_oss/runner.cpp
+  gpt_oss/cpu_runner.cpp
+  gpt_oss/gpu_runner.cpp
+  gpt_oss/gpu_runner_prefill.cpp
+
+  # DeepSeek-V4-Flash from its 0731 checkpoint (milestones 8 and 9, ADR-037, ADR-042).
+  deepseek_v4/config.cpp
+  deepseek_v4/quant.cpp
+  deepseek_v4/rope.cpp
+  deepseek_v4/hyper_connections.cpp
+  deepseek_v4/linear.cpp
+  deepseek_v4/norm.cpp
+  deepseek_v4/compressor.cpp
+  deepseek_v4/indexer.cpp
+  deepseek_v4/attention.cpp
+  deepseek_v4/moe.cpp
+  deepseek_v4/layer.cpp
+  deepseek_v4/weights.cpp
+  deepseek_v4/model.cpp
+  deepseek_v4/dspark.cpp
+  deepseek_v4/gpu_runner.cpp
+  deepseek_v4/gpu_runner_prompt.cpp
+  deepseek_v4/runner.cpp
+
+  # Inkling-2-Mini (milestone 10, ADR-037, ADR-066).
+  inkling2/config.cpp
+  inkling2/linear.cpp
+  inkling2/ops.cpp
+  inkling2/attention.cpp
+  inkling2/moe.cpp
+  inkling2/layer.cpp
+  inkling2/weights.cpp
+  inkling2/model.cpp
+  inkling2/gpu_runner.cpp
+  inkling2/gpu_runner_prompt.cpp
+  inkling2/runner.cpp
+)
+
+# The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.
+target_link_libraries(macinfer_engine PRIVATE "-framework Accelerate")

@@ -1,0 +1,196 @@
+// Tests for what `macinfer serve` runs and the model folders in a folder (server/catalog.hpp):
+// the table agrees with each family's request parser, the scan finds each folder's family and
+// repack, and the JSON has the fields that apps read.
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <format>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "server/anthropic.hpp"
+#include "server/catalog.hpp"
+#include "server/inkling2/request.hpp"
+#include "server/model_folders.hpp"
+#include "server/status.hpp"
+#include "test_support.hpp"
+
+namespace macinfer::server {
+namespace {
+
+// A request body with one user message, thinking on, and an effort when `effort` is not empty.
+std::string thinking_request(std::string_view effort) {
+    std::string body = R"({"model": "m", "max_tokens": 16, "thinking": {"type": "enabled"}, )";
+    if (!effort.empty()) {
+        body += std::format(R"("output_config": {{"effort": "{}"}}, )", effort);
+    }
+    return body + R"("messages": [{"role": "user", "content": "Hello"}]})";
+}
+
+// A request that says nothing about thinking or its effort.
+constexpr std::string_view kSilentRequest =
+    R"({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "Hello"}]})";
+
+TEST(Catalog, ServesDeepseekV4AndInkling2) {
+    const auto families = served_families();
+    ASSERT_EQ(families.size(), 2u);
+    EXPECT_EQ(families[0].id, "deepseek-v4");
+    EXPECT_EQ(families[1].id, "inkling-2-mini");
+    EXPECT_FALSE(families[0].default_thinking);
+    EXPECT_TRUE(families[1].default_thinking);
+    for (const ServedFamily& family : families) {
+        EXPECT_EQ(family_id(family.family), family.id);
+        EXPECT_EQ(served_family(family.family), &family);
+        EXPECT_EQ(served_family(family.id), &family);
+        EXPECT_TRUE(std::ranges::contains(family.efforts, family.default_effort)) << family.id;
+        EXPECT_GT(family.default_context, 0) << family.id;
+    }
+    EXPECT_EQ(served_family(ModelFamily::GptOss), nullptr);
+    EXPECT_EQ(served_family(ModelFamily::Unknown), nullptr);
+    EXPECT_EQ(served_family("gpt-oss"), nullptr);
+}
+
+// The table must say what the servers do: each listed effort passes the family's parser and
+// reaches the chat format as it is, a request with thinking and no effort gets the default
+// effort, and a request that says nothing about thinking thinks as default_thinking says.
+TEST(Catalog, EffortsAreWhatEachServerAccepts) {
+    const ServedFamily& deepseek = *served_family(ModelFamily::DeepseekV4);
+    for (const std::string_view effort : deepseek.efforts) {
+        auto request = parse_messages_request(thinking_request(effort));
+        ASSERT_TRUE(request) << effort << ": " << request.error().message;
+        EXPECT_EQ(request->chat.reasoning_effort, effort);
+    }
+    auto plain = parse_messages_request(thinking_request(""));
+    ASSERT_TRUE(plain);
+    EXPECT_EQ(plain->chat.reasoning_effort, deepseek.default_effort);
+    EXPECT_TRUE(plain->chat.thinking);
+    auto silent = parse_messages_request(kSilentRequest);
+    ASSERT_TRUE(silent);
+    EXPECT_EQ(silent->chat.thinking, deepseek.default_thinking);
+
+    const ServedFamily& inkling = *served_family(ModelFamily::Inkling2);
+    for (const std::string_view effort : inkling.efforts) {
+        auto request = inkling2::parse_messages_request(thinking_request(effort));
+        ASSERT_TRUE(request) << effort << ": " << request.error().message;
+        EXPECT_EQ(request->chat.reasoning_effort, effort);
+    }
+    auto inkling_plain = inkling2::parse_messages_request(thinking_request(""));
+    ASSERT_TRUE(inkling_plain);
+    EXPECT_EQ(inkling_plain->chat.reasoning_effort, inkling.default_effort);
+    // Inkling's format turns thinking off with the effort "none".
+    auto inkling_silent = inkling2::parse_messages_request(kSilentRequest);
+    ASSERT_TRUE(inkling_silent);
+    EXPECT_EQ(inkling_silent->chat.reasoning_effort != "none", inkling.default_thinking);
+}
+
+TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
+    const auto json = capabilities_json("inkling-2-mini");
+    EXPECT_TRUE(json["server_version"].is_string());
+    EXPECT_EQ(json["control_api_version"], kControlApiVersion);
+    EXPECT_EQ(json["active_family"], "inkling-2-mini");
+    ASSERT_EQ(json["supported_families"].size(), 2u);
+    const auto& deepseek = json["supported_families"][0];
+    EXPECT_EQ(deepseek["id"], "deepseek-v4");
+    EXPECT_EQ(deepseek["serve"], true);
+    EXPECT_EQ(deepseek["default_thinking"], false);
+    EXPECT_EQ(deepseek["efforts"], nlohmann::ordered_json({"low", "high", "max"}));
+    EXPECT_EQ(deepseek["default_effort"], "low");
+    EXPECT_EQ(deepseek["default_context"], 65536);
+    const auto& inkling = json["supported_families"][1];
+    EXPECT_EQ(inkling["default_thinking"], true);
+    EXPECT_EQ(inkling["efforts"], nlohmann::ordered_json({"low", "medium", "high", "max"}));
+    EXPECT_EQ(inkling["default_effort"], "high");
+    EXPECT_EQ(inkling["default_context"], 65536);
+}
+
+TEST(Catalog, FindsModelFoldersWithTheirFamilyAndRepack) {
+    test::TempDir root;
+    test::write_model_folder(root / "v4", "deepseek_v4", true);
+    test::write_model_folder(root / "ink", "inkling2_loop", false);
+    // A whole config gives the longest context: 4,096 in this small Inkling config.
+    std::filesystem::copy_file(test::fixture("inkling2/small_config.json"),
+                               root / "ink" / "config.json",
+                               std::filesystem::copy_options::overwrite_existing);
+    test::write_model_folder(root / "gpt", "gpt_oss", true);
+    test::write_model_folder(root / "other", "llama", false);
+    // An index without fixed.safetensors is half a repack.
+    test::write_model_folder(root / "half", "deepseek_v4", false);
+    std::filesystem::create_directories(root / "half" / "macinfer");
+    ASSERT_TRUE(experts::write_expert_index(root / "half" / "macinfer" / "experts.json", {}));
+    // Left out: a folder without config.json, a hidden folder and a file.
+    std::filesystem::create_directories(root / "notes");
+    test::write_model_folder(root / ".trash", "deepseek_v4", true);
+    test::write_file(root / "README.txt", "models");
+    // A link to a model folder counts, as models/ holds links in a worktree.
+    std::filesystem::create_directory_symlink(root / "v4", root / "v4-link");
+
+    auto found = find_model_folders(root.path());
+    ASSERT_TRUE(found) << found.error().describe();
+    std::vector<std::string> ids;
+    for (const ModelFolder& folder : *found) {
+        ids.push_back(folder.id);
+        EXPECT_TRUE(folder.path.is_absolute()) << folder.id;
+    }
+    EXPECT_EQ(ids, (std::vector<std::string>{"gpt", "half", "ink", "other", "v4", "v4-link"}));
+
+    const auto by_id = [&](std::string_view id) {
+        return model_folder_json(*std::ranges::find(*found, std::string(id), &ModelFolder::id));
+    };
+    const auto v4 = by_id("v4");
+    EXPECT_EQ(v4["id"], "v4");
+    EXPECT_EQ(v4["name"], "v4");
+    EXPECT_EQ(v4["path"], (root / "v4").string());
+    EXPECT_EQ(v4["family"], "deepseek-v4");
+    EXPECT_EQ(v4["serve"], true);
+    EXPECT_EQ(v4["repacked"], true);
+    EXPECT_EQ(v4["efforts"], nlohmann::ordered_json({"low", "high", "max"}));
+    EXPECT_EQ(v4["default_effort"], "low");
+    EXPECT_EQ(v4["default_context"], 65536);
+    EXPECT_EQ(v4["default_thinking"], false);
+    EXPECT_TRUE(v4["max_context"].is_null()) << "its config has only a model_type";
+    EXPECT_EQ(by_id("v4-link")["repacked"], true);
+    EXPECT_EQ(by_id("half")["repacked"], false);
+
+    const auto ink = by_id("ink");
+    EXPECT_EQ(ink["family"], "inkling-2-mini");
+    EXPECT_EQ(ink["serve"], true);
+    EXPECT_EQ(ink["repacked"], false);
+    EXPECT_EQ(ink["default_context"], 65536);
+    EXPECT_EQ(ink["default_thinking"], true);
+    EXPECT_EQ(ink["max_context"], 4096);
+
+    const auto gpt = by_id("gpt");
+    EXPECT_EQ(gpt["family"], "gpt-oss");
+    EXPECT_EQ(gpt["serve"], false);
+    EXPECT_EQ(gpt["repacked"], true);
+    EXPECT_FALSE(gpt.contains("efforts")) << "serve does not run gpt-oss";
+    EXPECT_FALSE(gpt.contains("default_context"));
+    EXPECT_FALSE(gpt.contains("default_thinking"));
+    EXPECT_TRUE(gpt.contains("max_context")) << "every folder has the field";
+
+    const auto other = by_id("other");
+    EXPECT_TRUE(other["family"].is_null());
+    EXPECT_EQ(other["serve"], false);
+
+    const auto report = models_report_json(*found);
+    EXPECT_TRUE(report["server_version"].is_string());
+    EXPECT_EQ(report["supported_families"], supported_families_json());
+    EXPECT_EQ(report["models"].size(), 6u);
+}
+
+TEST(Catalog, AFolderThatIsNotThereIsAnError) {
+    test::TempDir root;
+    test::write_file(root / "file", "x");
+    EXPECT_FALSE(find_model_folders(root / "missing"));
+    EXPECT_FALSE(find_model_folders(root / "file"));
+    auto empty = find_model_folders(root.path());
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty());
+    EXPECT_EQ(models_report_json(*empty)["models"], nlohmann::ordered_json::array());
+}
+
+} // namespace
+} // namespace macinfer::server

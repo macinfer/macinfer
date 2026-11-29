@@ -1,0 +1,1 @@
+Explain how a hash table with linear probing finds a key. Give a short C++ example with three keys, and say what happens when the table is full.

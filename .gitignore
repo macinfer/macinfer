@@ -1,0 +1,40 @@
+# Build output
+build/
+*.air
+*.metallib
+compile_commands.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Models and other large files
+models/*
+!models/.gitkeep
+*.safetensors
+*.gguf
+# Optional real-model test data in tests/data/**/*.safetensors stays out of git.
+# Download it from the GitHub Release with: python3 tools/fetch_test_data.py
+# Small synthetic fixtures stay in git as plain files:
+!tests/fixtures/deepseek_v4/*.safetensors
+!tests/fixtures/inkling2/*.safetensors
+
+# Benchmark and profile output. Raw runs and logs stay on the Mac that measured them,
+# and the ADRs in docs/adr/ hold the published numbers.
+bench/results/*
+!bench/results/.gitkeep
+!bench/results/README.md
+*.trace
+*.gputrace
+
+# macOS and editors
+.DS_Store
+.vscode/
+.idea/
+
+# Personal local agent instructions (not shared in git)
+CLAUDE.local.md
+
+# Partial downloads from tools/fetch_test_data.py
+*.part

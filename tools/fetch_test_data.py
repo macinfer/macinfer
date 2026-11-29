@@ -15,7 +15,7 @@ Run from the repository root:
 
     # Download missing files from the default release URL and compare each SHA-256 hash:
     python3 tools/fetch_test_data.py
-    python3 tools/fetch_test_data.py --base-url https://github.com/JonathanBerhe/macinfer/releases/download/v0.1.0
+    python3 tools/fetch_test_data.py --base-url https://github.com/macinfer/macinfer/releases/download/v0.1.0
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHUNK_BYTES = 1 << 20  # 1 MiB
 DEFAULT_TIMEOUT_SECONDS = 60
-DEFAULT_BASE_URL = "https://github.com/JonathanBerhe/macinfer/releases/download/v0.1.0"
+DEFAULT_BASE_URL = "https://github.com/macinfer/macinfer/releases/download/v0.1.0"
 
 
 @dataclasses.dataclass(frozen=True)

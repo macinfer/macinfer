@@ -1,7 +1,7 @@
 "use strict";
 
 // Public GitHub repository URL.
-const REPO_URL = "https://github.com/JonathanBerhe/macinfer";
+const REPO_URL = "https://github.com/macinfer/macinfer";
 
 // Real chip bandwidth figures from src/core/chip_specs.cpp (M2 and later).
 const CHIPS = {
@@ -308,7 +308,7 @@ const QUICKSTART = {
     {
       title: "1. Install MacInfer",
       desc: "Install macinfer and macinfer-repack with Homebrew.",
-      cmd: "brew install macinfer"
+      cmd: "brew install macinfer/tap/macinfer"
     },
     {
       title: "2. Download Inkling-2-Mini (20 GB)",
@@ -330,7 +330,7 @@ const QUICKSTART = {
     {
       title: "1. Install MacInfer",
       desc: "Install macinfer and macinfer-repack with Homebrew.",
-      cmd: "brew install macinfer"
+      cmd: "brew install macinfer/tap/macinfer"
     },
     {
       title: "2. Download gpt-oss-20b (14 GB)",
@@ -352,7 +352,7 @@ const QUICKSTART = {
     {
       title: "1. Install MacInfer",
       desc: "Install macinfer and macinfer-repack with Homebrew.",
-      cmd: "brew install macinfer"
+      cmd: "brew install macinfer/tap/macinfer"
     },
     {
       title: "2. Download DeepSeek-V4-Flash-0731 (167 GB)",

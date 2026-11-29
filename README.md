@@ -2,41 +2,39 @@
 
 MacInfer is an inference engine for mixture-of-experts language models on Apple silicon. A mixture-of-experts model splits each feed-forward layer into specialist subnetworks (experts) and activates only a few per token. MacInfer keeps hot experts in unified RAM (memory shared by the CPU and GPU) and streams cold experts from the SSD. It runs official 4-bit and 8-bit weights with no re-quantization (no conversion to a different number format).
 
-Visit the [project page](https://jonathanberhe.github.io/macinfer/) for an overview and Mac sizing calculator, or read [docs/design.md](docs/design.md) for the full architecture.
+Visit the [project page](https://macinfer.github.io/macinfer/) for an overview and Mac sizing calculator, or read [docs/design.md](docs/design.md) for the full architecture.
 
 ## Quick start
 
-1. Install the tools in [Requirements](#requirements) on an Apple silicon Mac (M2 or later).
-2. Build the release binaries from the repository root:
+1. Install `macinfer` and `macinfer-repack` with Homebrew on an Apple silicon Mac (M2 or later, macOS 27 for GPU kernels):
 
 ```bash
-cmake --preset release
-cmake --build --preset release
+brew install macinfer/tap/macinfer
 ```
 
-3. Download `Inkling-2-Mini` (about 20 GB) into `models/`:
+2. Download `Inkling-2-Mini` (about 20 GB) into `models/`:
 
 ```bash
 uvx --from huggingface_hub hf download thinkingmachines/Inkling-2-Mini --local-dir models/inkling-2-mini
 ```
 
-4. Make sure that your SSD has enough free space for both the checkpoint and the repack.
-5. Run `macinfer-repack` to group routed experts into page-aligned SSD records and compare every byte against the checkpoint:
+3. Make sure that your SSD has enough free space for both the checkpoint and the repack.
+4. Run `macinfer-repack` to group routed experts into page-aligned SSD records and compare every byte against the checkpoint:
 
 ```bash
-build/release/tools/repack/macinfer-repack models/inkling-2-mini
+macinfer-repack models/inkling-2-mini
 ```
 
-6. Start an interactive chat from the repository root:
+5. Start an interactive chat:
 
 ```bash
-build/release/src/cli/macinfer chat models/inkling-2-mini
+macinfer chat models/inkling-2-mini
 ```
 
 If you want `gpt-oss-20b` (about 14 GB) instead, download `openai/gpt-oss-20b` into `models/gpt-oss-20b` and repack it. Then run one prompt with `generate`:
 
 ```bash
-build/release/src/cli/macinfer generate models/gpt-oss-20b "Explain hash tables in three sentences."
+macinfer generate models/gpt-oss-20b "Explain hash tables in three sentences."
 ```
 
 If you want `DeepSeek-V4-Flash-0731` (about 167 GB), download `deepseek-ai/DeepSeek-V4-Flash-0731` into `models/deepseek-v4-flash-0731`. Repack it, then run `macinfer chat models/deepseek-v4-flash-0731`.
@@ -60,7 +58,7 @@ The table lists release-build speeds on an Apple M5 Pro (24 GB RAM, macOS 27.2.1
 Start the server with a repacked model folder:
 
 ```bash
-build/release/src/cli/macinfer serve models/inkling-2-mini --api-key-file ~/.macinfer-key
+macinfer serve models/inkling-2-mini --api-key-file ~/.macinfer-key
 ```
 
 If you omit `--api-key-file`, the server accepts requests without an API key. Point `curl` or any Anthropic SDK to `http://127.0.0.1:8740`:

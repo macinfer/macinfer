@@ -113,6 +113,11 @@ Result<std::string> render_inkling2(std::span<const ChatMessage> messages,
 Result<std::vector<std::int32_t>> encode_inkling2_prompt(const BpeTokenizer& tokenizer,
                                                          std::span<const Inkling2Piece> pieces);
 
+// One tool's spec as the tools' message writes it: {description, name, parameters, type},
+// with every key sorted and the separators "," and ":". `tool` is a JSON object, as in
+// Inkling2ChatOptions::tools. A server writes it where a tool result refers to a deferred tool.
+Result<std::string> inkling2_tool_spec(std::string_view tool);
+
 // The effort as the prompt writes it: "0" for none or 0, else the number as Python writes a
 // float, for example "0.9". Nothing for an unknown name or a number outside 0 to 0.99.
 std::optional<std::string> inkling2_effort_text(std::string_view effort);

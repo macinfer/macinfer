@@ -1,8 +1,14 @@
 #include "server/inkling2/request.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <utility>
+#include <vector>
+
+#include "tokenizer/inkling2_chat.hpp"
 
 namespace macinfer::server::inkling2 {
 namespace {
@@ -35,15 +41,33 @@ std::string joined_text(const Json& content) {
     return out;
 }
 
+// Claude Code starts its system prompt with a block such as "x-anthropic-billing-header:
+// cc_version=2.1.329.56c; cc_entrypoint=sdk-cli;". The part after the version changes from
+// one conversation to the next. So a new conversation differs from the last one at its first
+// token, and the checkpoint after the system prompt never serves it. The block is for
+// Anthropic's billing, not for the model, so it stays out of the prompt.
+constexpr std::string_view kBillingHeader = "x-anthropic-billing-header:";
+
+std::string system_text(const Json& system) {
+    if (!system.is_array()) {
+        return joined_text(system);
+    }
+    Json kept = Json::array();
+    for (const Json& block : system) {
+        const bool billing = block.is_object() && block.value("type", "") == "text" &&
+                             block.value("text", "").starts_with(kBillingHeader);
+        if (!billing) {
+            kept.push_back(block);
+        }
+    }
+    return joined_text(kept);
+}
+
 // A tool of the request as the function that the template shows: name, description and
 // parameters, as compact JSON. The template sorts the keys and adds the type "function"
-// (inkling2_chat.hpp). Tools that the client marks for later (defer_loading) and the API's
-// own server tools are not shown.
-std::optional<std::string> tool_spec(const Json& tool) {
+// (inkling2_chat.hpp). The API's own server tools have no function.
+std::optional<std::string> function_spec(const Json& tool) {
     if (!tool.is_object() || !tool.contains("name") || !tool["name"].is_string()) {
-        return std::nullopt;
-    }
-    if (tool.value("defer_loading", false)) {
         return std::nullopt;
     }
     if (tool.contains("type") && tool["type"] != "custom") {
@@ -60,9 +84,115 @@ std::optional<std::string> tool_spec(const Json& tool) {
     return function.dump();
 }
 
+// The names of the tools that the tool results of the request refer to (tool_reference).
+using ToolNames = std::set<std::string, std::less<>>;
+
+ToolNames referenced_tools(const Json& json) {
+    ToolNames names;
+    if (!json.contains("messages") || !json["messages"].is_array()) {
+        return names;
+    }
+    for (const Json& message : json["messages"]) {
+        if (!message.is_object() || message.value("role", "") != "user") {
+            continue;
+        }
+        const Json content = message.value("content", Json(""));
+        for (const Json& block : content.is_array() ? content : Json::array()) {
+            if (!block.is_object() || block.value("type", "") != "tool_result") {
+                continue;
+            }
+            const Json result = block.value("content", Json(""));
+            for (const Json& part : result.is_array() ? result : Json::array()) {
+                if (part.is_object() && part.value("type", "") == "tool_reference") {
+                    names.insert(part.value("tool_name", ""));
+                }
+            }
+        }
+    }
+    return names;
+}
+
+// A tool of the tools' message. A tool that the client marks for later (defer_loading) joins
+// it only when a tool result refers to it. Inkling-2-Mini calls only the tools of that
+// message: in a test with Claude Code, it knew the spec of a deferred tool from a tool result
+// but wrote calls to another tool. So the prompt changes at its start once, with the first
+// reference, and the server reads the whole prompt again for that request.
+std::optional<std::string> tool_spec(const Json& tool, const ToolNames& referenced) {
+    if (!tool.is_object()) {
+        return std::nullopt;
+    }
+    if (tool.value("defer_loading", false) &&
+        (!tool.contains("name") || !tool["name"].is_string() ||
+         !referenced.contains(tool["name"].get<std::string>()))) {
+        return std::nullopt;
+    }
+    return function_spec(tool);
+}
+
+// The spec of each tool of the request by name, deferred tools too, as the tools' message
+// writes one spec.
+using ToolSpecs = std::map<std::string, std::string, std::less<>>;
+
+ToolSpecs all_tool_specs(const Json& json) {
+    ToolSpecs specs;
+    if (json.contains("tools") && json["tools"].is_array()) {
+        for (const Json& tool : json["tools"]) {
+            const auto function = function_spec(tool);
+            if (!function) {
+                continue;
+            }
+            if (auto spec = tokenizer::inkling2_tool_spec(*function)) {
+                specs.emplace(tool["name"].get<std::string>(), std::move(*spec));
+            }
+        }
+    }
+    return specs;
+}
+
+// The text of a tool result. Claude Code's ToolSearch tool answers with tool_reference blocks,
+// and the client sends each referenced tool with defer_loading. The API puts the definition of
+// a referenced tool where the reference stands, so the server does too. The references in a
+// row become one <functions> block with a <function>...</function> line for each tool, as the
+// description of ToolSearch says. Each line is the tool's spec as the tools' message writes
+// it. A result without references gives the same text as joined_text().
+std::string tool_result_text(const Json& content, const ToolSpecs& tools) {
+    if (!content.is_array()) {
+        return joined_text(content);
+    }
+    std::vector<std::string> parts;
+    std::string functions;
+    const auto close_functions = [&] {
+        if (!functions.empty()) {
+            parts.push_back("<functions>" + functions + "\n</functions>");
+            functions.clear();
+        }
+    };
+    for (const Json& block : content) {
+        const std::string type = block.is_object() ? block.value("type", "") : "";
+        if (type == "tool_reference") {
+            const std::string name = block.value("tool_name", "");
+            if (const auto tool = tools.find(name); tool != tools.end()) {
+                functions += "\n<function>" + tool->second + "</function>";
+                continue;
+            }
+            close_functions();
+            parts.push_back("[Unknown tool " + name + "]");
+            continue;
+        }
+        close_functions();
+        parts.push_back(type == "text" ? block.value("text", "") : "[Unsupported " + type + "]");
+    }
+    close_functions();
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        out += (i > 0 ? "\n\n" : "") + parts[i];
+    }
+    return out;
+}
+
 // A user turn's content as blocks: texts and tool results. A block that the format has no
 // place for becomes the text "[Unsupported type]".
-std::vector<ContentBlock> user_blocks(const Json& content) {
+std::vector<ContentBlock> user_blocks(const Json& content, const ToolSpecs& tools) {
     std::vector<ContentBlock> blocks;
     if (content.is_string()) {
         blocks.push_back({ContentBlock::Kind::Text, content.get<std::string>(), ""});
@@ -74,7 +204,7 @@ std::vector<ContentBlock> user_blocks(const Json& content) {
             blocks.push_back({ContentBlock::Kind::Text, block.value("text", ""), ""});
         } else if (type == "tool_result") {
             blocks.push_back({ContentBlock::Kind::ToolResult,
-                              joined_text(block.value("content", Json(""))),
+                              tool_result_text(block.value("content", Json("")), tools),
                               block.value("tool_use_id", "")});
         } else {
             blocks.push_back({ContentBlock::Kind::Text, "[Unsupported " + type + "]", ""});
@@ -144,15 +274,17 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         request.chat.reasoning_effort = "none";
     }
     if (json.contains("tools") && json["tools"].is_array()) {
+        const ToolNames referenced = referenced_tools(json);
         for (const Json& tool : json["tools"]) {
-            if (auto spec = tool_spec(tool)) {
+            if (auto spec = tool_spec(tool, referenced)) {
                 request.chat.tools.push_back(std::move(*spec));
             }
         }
     }
 
+    const ToolSpecs tools = all_tool_specs(json);
     if (json.contains("system")) {
-        ChatMessage system{.role = Role::System, .content = joined_text(json["system"])};
+        ChatMessage system{.role = Role::System, .content = system_text(json["system"])};
         if (!system.content.empty()) {
             request.messages.push_back(std::move(system));
             request.answer_keys.emplace_back();
@@ -166,7 +298,7 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         const std::string role = message.is_object() ? message.value("role", "") : "";
         const Json content = message.is_object() ? message.value("content", Json("")) : Json("");
         if (role == "user") {
-            auto blocks = user_blocks(content);
+            auto blocks = user_blocks(content, tools);
             // User turns in a row become one. Each block renders as a message of its own
             // anyway, so this changes no token.
             if (!request.messages.empty() && request.messages.back().role == Role::User) {

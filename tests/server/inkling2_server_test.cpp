@@ -76,6 +76,56 @@ TEST(Inkling2Request, MapsADshToolRound) {
     EXPECT_TRUE(tokenizer::render_inkling2(request->messages, request->chat));
 }
 
+// Claude Code sends a part of its system prompt as a message with the role "system" after the
+// first user turn, and keeps it there in every later request. The message keeps its place, as
+// the template writes it, so the next request renders the same text up to that point.
+TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
+    const auto request = parse_messages_request(R"({"max_tokens": 10,
+      "system": [{"type": "text", "text": "One."}],
+      "messages": [
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": [
+          {"type": "text", "text": "Two.", "cache_control": {"type": "ephemeral"}}]}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    ASSERT_EQ(request->messages.size(), 3U);
+    ASSERT_EQ(request->answer_keys.size(), 3U);
+    EXPECT_EQ(request->messages[0].content, "One.");
+    EXPECT_EQ(request->messages[1].role, Role::User);
+    EXPECT_EQ(request->messages[2].role, Role::System);
+    EXPECT_EQ(request->messages[2].content, "Two.");
+    const auto prompt = tokenizer::render_inkling2(request->messages, request->chat);
+    ASSERT_TRUE(prompt);
+    const std::string end(tokenizer::kInkling2EndMessage);
+    const std::string text(tokenizer::kInkling2Text);
+    const std::string turns = std::string(tokenizer::kInkling2User) + text + "a" + end +
+                              std::string(tokenizer::kInkling2System) + text + "Two." + end;
+    const std::size_t turns_at = prompt->find(turns);
+    ASSERT_NE(turns_at, std::string::npos) << *prompt;
+
+    const auto next = parse_messages_request(R"({"max_tokens": 10,
+      "system": [{"type": "text", "text": "One."}],
+      "messages": [
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": "Two."},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": ""},
+                                          {"type": "text", "text": "b"}]},
+        {"role": "user", "content": "c"}]})");
+    ASSERT_TRUE(next) << next.error().message;
+    const auto next_prompt = tokenizer::render_inkling2(next->messages, next->chat);
+    ASSERT_TRUE(next_prompt);
+    EXPECT_TRUE(next_prompt->starts_with(prompt->substr(0, turns_at + turns.size())))
+        << *prompt << "\n---\n"
+        << *next_prompt;
+
+    // User turns with a system message between them stay two turns.
+    const auto between = parse_messages_request(R"({"max_tokens": 10, "messages": [
+      {"role": "user", "content": "a"}, {"role": "system", "content": "Two."},
+      {"role": "user", "content": "b"}]})");
+    ASSERT_TRUE(between) << between.error().message;
+    ASSERT_EQ(between->messages.size(), 3U);
+    EXPECT_EQ(between->messages[1].role, Role::System);
+}
+
 // The effort: high by default, none with thinking disabled. An image in the user's turn becomes
 // text, and the requests that the server cannot answer get 400.
 TEST(Inkling2Request, EffortsBlocksAndRefusals) {
@@ -109,6 +159,10 @@ TEST(Inkling2Request, EffortsBlocksAndRefusals) {
                  "input": [1]}]}, {"role": "user", "content": "?"}]})",
              R"({"max_tokens": 5, "stop_sequences": [""],
                "messages": [{"role": "user", "content": "Hi"}]})",
+             R"({"max_tokens": 5, "messages": [{"role": "system", "content": "Hi"}]})",
+             R"({"max_tokens": 5, "messages": [{"role": "tool", "content": "Hi"}]})",
+             R"({"max_tokens": 5, "messages": [{"role": "user", "content": "Hi"},
+               {"role": "assistant", "content": "Hello"}, {"role": "system", "content": "!"}]})",
          }) {
         const auto refused = parse_messages_request(body);
         ASSERT_FALSE(refused) << body;

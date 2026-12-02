@@ -197,6 +197,23 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
     if (json.contains("system")) {
         system.content = joined_text(json["system"]);
     }
+    // Claude Code sends a part of its system prompt as a message with the role "system" after
+    // the first user turn. The DeepSeek-V4 format has one system prompt, at the start:
+    // render_message() of encoding_dsv4.py writes no <｜Assistant｜> after a user turn that a
+    // system message follows. So the text of each such message joins the system prompt.
+    // Claude Code sends the same text in every request, so the prompt still grows only at its
+    // end, and the server reads only the new part.
+    if (json.contains("messages") && json["messages"].is_array()) {
+        for (const Json& message : json["messages"]) {
+            if (!message.is_object() || message.value("role", "") != "system") {
+                continue;
+            }
+            const std::string text = joined_text(message.value("content", Json("")));
+            if (!text.empty()) {
+                system.content += system.content.empty() ? text : "\n\n" + text;
+            }
+        }
+    }
     if (json.contains("tools") && json["tools"].is_array()) {
         for (const Json& tool : json["tools"]) {
             if (auto line = tool_line(tool)) {
@@ -228,8 +245,12 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
             }
             continue;
         }
+        if (role == "system") {
+            continue; // Its text is in the system prompt.
+        }
         if (role != "assistant") {
-            return std::unexpected(invalid_request("messages: the role is user or assistant"));
+            return std::unexpected(
+                invalid_request("messages: the role is user, assistant or system"));
         }
         if (!request.messages.empty() && request.messages.back().role == Role::Assistant) {
             return std::unexpected(invalid_request("messages: two assistant turns in a row"));
@@ -261,7 +282,8 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         request.answer_keys.push_back(answer_key(signature, tool_ids));
         request.messages.push_back(std::move(turn));
     }
-    if (request.messages.back().role != Role::User) {
+    // A request of system messages alone leaves no turn.
+    if (request.messages.empty() || request.messages.back().role != Role::User) {
         return std::unexpected(invalid_request(
             "messages: the last message must be the user's; this server does not continue an "
             "assistant turn"));

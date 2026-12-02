@@ -1,5 +1,6 @@
 #include "server/inkling2/request.hpp"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 #include <utility>
 
@@ -178,8 +179,18 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
             }
             continue;
         }
+        // A system message keeps its place, as in the template. Claude Code puts one after the
+        // first user turn and keeps it there in every later request, so the prompt still grows
+        // only at its end, and the server reads only the new part.
+        if (role == "system") {
+            request.messages.push_back(
+                ChatMessage{.role = Role::System, .content = joined_text(content)});
+            request.answer_keys.emplace_back();
+            continue;
+        }
         if (role != "assistant") {
-            return std::unexpected(invalid_request("messages: the role is user or assistant"));
+            return std::unexpected(
+                invalid_request("messages: the role is user, assistant or system"));
         }
         if (!request.messages.empty() && request.messages.back().role == Role::Assistant) {
             return std::unexpected(invalid_request("messages: two assistant turns in a row"));
@@ -214,7 +225,10 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         request.answer_keys.push_back(answer_key(signature, tool_ids));
         request.messages.push_back(std::move(turn));
     }
-    if (request.messages.back().role != Role::User) {
+    // System messages can follow the user's turn, but the last other message must be the user's.
+    const auto last = std::find_if(request.messages.rbegin(), request.messages.rend(),
+                                   [](const ChatMessage& m) { return m.role != Role::System; });
+    if (last == request.messages.rend() || last->role != Role::User) {
         return std::unexpected(invalid_request(
             "messages: the last message must be the user's; this server does not continue an "
             "assistant turn"));

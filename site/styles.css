@@ -451,6 +451,11 @@ dd {
   white-space: nowrap;
 }
 
+/* An ADR name must not break at its hyphen. */
+.why-table td:last-child a {
+  white-space: nowrap;
+}
+
 /* Segmented tabs */
 .seg-tabs {
   display: inline-flex;

@@ -62,7 +62,7 @@ const HERO_DEMOS = {
       "device: Apple M5 Pro (24 GB unified, Metal 4, 307 GB/s)",
       "repack: 8.85 GB fixed + 147.17 GB experts (F_NOCACHE)",
       '<span class="o-ok">cache:  8.0 GB resident pool · memory watch on · cache bonus 0.32</span>',
-      '<span class="o-info">decode: 10.0 tok/s (coding, bonus 0.32) · 7.7 tok/s exact · 0 swap stalls</span>'
+      '<span class="o-info">decode: 10.0 tok/s (coding, bonus 0.32) · 7.7 tok/s exact (--cache-bonus 0)</span>'
     ].join("\n")
   },
   serve: {
@@ -205,18 +205,18 @@ const REGIMES = {
 
         <!-- Step 3 -->
         <rect x="604" y="24" width="248" height="132" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="622" y="52" font-size="13" fill="#737373">3. Steady throughput</text>
-        <text x="622" y="78" font-size="15" font-weight="600" fill="#15803d">Swap clears quickly</text>
-        <text x="622" y="106" font-size="13.5" fill="#525252">23.0 tok/s with usual apps</text>
-        <text x="622" y="130" font-size="13.5" fill="#737373">vs 6.7 tok/s without watch</text>
+        <text x="622" y="52" font-size="13" fill="#737373">3. Inkling-2-Mini, usual apps</text>
+        <text x="622" y="78" font-size="15" font-weight="600" fill="#15803d">Speed holds</text>
+        <text x="622" y="106" font-size="13.5" fill="#525252">22.3 tok/s with the watch</text>
+        <text x="622" y="130" font-size="13.5" fill="#737373">vs 13.3 tok/s without (medians)</text>
       </svg>`,
     facts: [
       { k: "Trigger", v: "Fires when macOS swaps and GPU memory waits exceed 30%" },
       { k: "Reclaim step", v: "Releases 1.1 to 1.4 GB blocks back to macOS, down to a 2-block floor" },
-      { k: "Result", v: "Video calls, browsers, and IDE sessions stay responsive during runs" }
+      { k: "Measured", v: "Inkling-2-Mini with the usual apps open: 20.4 to 23.0 tok/s with the watch, 6.7 to 18.2 tok/s without (ADR-072)" }
     ],
     caption:
-      "When other apps need RAM and GPU memory stalls exceed 30% during macOS swap, the memory watch releases whole expert cache blocks back to macOS until swap pressure drops."
+      "When GPU launch waits take over 30% of the time while macOS reads from swap, the memory watch gives expert cache blocks back to macOS one at a time, down to a two-block floor."
   }
 };
 
@@ -227,7 +227,7 @@ const BENCHMARKS = {
         title: "Decode speed on Apple M5 Pro (24 GB)",
         sub: "Tokens per second, release build. Higher is faster.",
         bars: [
-          { name: "gpt-oss-20b (all experts in RAM)", val: "66.8 tok/s", pct: 100, cls: "" },
+          { name: "gpt-oss-20b (all experts in RAM, bench_decode)", val: "66.8 tok/s", pct: 100, cls: "" },
           { name: "Inkling-2-Mini (fixed 6 GB cache)", val: "25.0 tok/s", pct: 37.4, cls: "is-green" },
           { name: "Inkling-2-Mini at 31.2K context (BF16 KV, 8 GB cache)", val: "21.0 tok/s", pct: 31.4, cls: "is-green" },
           { name: "DeepSeek-V4-Flash (cache bonus 0.32, code)", val: "10.0 tok/s", pct: 15.0, cls: "is-blue" },
@@ -267,8 +267,8 @@ const BENCHMARKS = {
         bars: [
           { name: "DeepSeek-V4 quality score (cache bonus 0.32)", val: "99 / 100", pct: 99, cls: "is-green" },
           { name: "DeepSeek-V4 quality score (exact BF16 KV)", val: "99 / 100", pct: 99, cls: "" },
-          { name: "Inkling-2-Mini decode with usual apps (watch on)", val: "23.0 tok/s", pct: 92, cls: "is-blue" },
-          { name: "Inkling-2-Mini worst swap stall (watch off)", val: "6.7 tok/s", pct: 26.8, cls: "is-grey" }
+          { name: "Inkling-2-Mini with usual apps, watch on (median of 3 rounds)", val: "22.3 tok/s", pct: 89.4, cls: "is-blue" },
+          { name: "Inkling-2-Mini with usual apps, watch off (median of 3 rounds)", val: "13.3 tok/s", pct: 53.0, cls: "is-grey" }
         ]
       }
     ],
@@ -278,10 +278,10 @@ const BENCHMARKS = {
   engines: {
     groups: [
       {
-        title: "Zero penalty when models fit in RAM: gpt-oss-20b decode",
-        sub: "MacInfer matches or beats Ollama and MLX on official BF16 dense weights. llama.cpp re-quantizes dense weights to Q8_0 (31% fewer bytes per token).",
+        title: "When models fit in RAM: gpt-oss-20b decode",
+        sub: "Same harness, medians of 5 runs (ADR-035, 2026-11-21). On the official BF16 dense weights, MacInfer is 2.4% slower than Ollama and MLX. The llama.cpp build stores dense weights as Q8_0 and reads 31% fewer bytes per token.",
         bars: [
-          { name: "MacInfer (official BF16 dense weights)", val: "66.8 tok/s", pct: 73.1, cls: "is-blue" },
+          { name: "MacInfer (official BF16 dense weights)", val: "63.9 tok/s", pct: 69.9, cls: "is-blue" },
           { name: "Ollama (official BF16 dense weights)", val: "65.6 tok/s", pct: 71.8, cls: "is-grey" },
           { name: "MLX (official BF16 dense weights)", val: "65.5 tok/s", pct: 71.7, cls: "is-grey" },
           { name: "llama.cpp (Q8_0 dense weights, smaller build)", val: "91.4 tok/s", pct: 100, cls: "is-grey" }
@@ -457,7 +457,7 @@ function updateCalculator() {
     isFull = true;
   } else if (calcState.model === "gpt-oss-20b" && ram <= 16) {
     headline.className = "verdict-text status-blue";
-    headline.textContent = "Pass --cache-gb 4 on 16 GB Macs to keep macOS from swapping while cold experts stream from SSD.";
+    headline.textContent = "Pass --cache-gb 4 on 16 GB Macs to leave RAM for macOS and other apps while cold experts stream from SSD.";
     cmd = `${model.defaultCmd} --cache-gb 4`;
   } else {
     headline.className = "verdict-text status-blue";

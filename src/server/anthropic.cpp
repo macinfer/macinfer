@@ -1,6 +1,9 @@
 #include "server/anthropic.hpp"
 
+#include <functional>
+#include <map>
 #include <random>
+#include <vector>
 
 #include "tokenizer/python_json.hpp"
 
@@ -38,14 +41,33 @@ std::string joined_text(const Json& content) {
     return out;
 }
 
-// A tool of the request as DeepSeek-V4 shows it: the OpenAI function form with name,
-// description and parameters, as one line of Python's JSON. Tools that the client marks
-// for later (defer_loading) and the API's own server tools are not shown.
-std::optional<std::string> tool_line(const Json& tool) {
-    if (!tool.is_object() || !tool.contains("name") || !tool["name"].is_string()) {
-        return std::nullopt;
+// Claude Code starts its system prompt with a block such as "x-anthropic-billing-header:
+// cc_version=2.1.329.56c; cc_entrypoint=sdk-cli;". The part after the version changes from
+// one conversation to the next. So a new conversation differs from the last one at its first
+// token, and the checkpoint after the system prompt (ADR-061) never serves it. The block is
+// for Anthropic's billing, not for the model, so it stays out of the prompt.
+constexpr std::string_view kBillingHeader = "x-anthropic-billing-header:";
+
+std::string system_text(const Json& system) {
+    if (!system.is_array()) {
+        return joined_text(system);
     }
-    if (tool.value("defer_loading", false)) {
+    Json kept = Json::array();
+    for (const Json& block : system) {
+        const bool billing = block.is_object() && block.value("type", "") == "text" &&
+                             block.value("text", "").starts_with(kBillingHeader);
+        if (!billing) {
+            kept.push_back(block);
+        }
+    }
+    return joined_text(kept);
+}
+
+// A tool of the request as DeepSeek-V4 shows it: the OpenAI function form with name,
+// description and parameters, as one line of Python's JSON. The API's own server tools have
+// no line.
+std::optional<std::string> function_line(const Json& tool) {
+    if (!tool.is_object() || !tool.contains("name") || !tool["name"].is_string()) {
         return std::nullopt;
     }
     if (tool.contains("type") && tool["type"] != "custom") {
@@ -62,9 +84,74 @@ std::optional<std::string> tool_line(const Json& tool) {
     return tokenizer::python_json(function);
 }
 
+// The line of a tool in the system prompt. A tool that the client marks for later
+// (defer_loading) is not there: its line comes where a tool result refers to it.
+std::optional<std::string> tool_line(const Json& tool) {
+    if (!tool.is_object() || tool.value("defer_loading", false)) {
+        return std::nullopt;
+    }
+    return function_line(tool);
+}
+
+// The line of each tool of the request by name, deferred tools too.
+using ToolLines = std::map<std::string, std::string, std::less<>>;
+
+ToolLines all_tool_lines(const Json& json) {
+    ToolLines lines;
+    if (json.contains("tools") && json["tools"].is_array()) {
+        for (const Json& tool : json["tools"]) {
+            if (auto line = function_line(tool)) {
+                lines.emplace(tool["name"].get<std::string>(), std::move(*line));
+            }
+        }
+    }
+    return lines;
+}
+
+// The text of a tool result. Claude Code's ToolSearch tool answers with tool_reference blocks,
+// and the client sends each referenced tool with defer_loading. The API puts the definition of
+// a referenced tool where the reference stands, so the server does too. The references in a
+// row become one <functions> block with a <function>...</function> line for each tool, as the
+// description of ToolSearch says. Each line has the encoding of the tool list in the system
+// prompt. A result without references gives the same text as joined_text().
+std::string tool_result_text(const Json& content, const ToolLines& tools) {
+    if (!content.is_array()) {
+        return joined_text(content);
+    }
+    std::vector<std::string> parts;
+    std::string functions;
+    const auto close_functions = [&] {
+        if (!functions.empty()) {
+            parts.push_back("<functions>" + functions + "\n</functions>");
+            functions.clear();
+        }
+    };
+    for (const Json& block : content) {
+        const std::string type = block.is_object() ? block.value("type", "") : "";
+        if (type == "tool_reference") {
+            const std::string name = block.value("tool_name", "");
+            if (const auto tool = tools.find(name); tool != tools.end()) {
+                functions += "\n<function>" + tool->second + "</function>";
+                continue;
+            }
+            close_functions();
+            parts.push_back("[Unknown tool " + name + "]");
+            continue;
+        }
+        close_functions();
+        parts.push_back(type == "text" ? block.value("text", "") : "[Unsupported " + type + "]");
+    }
+    close_functions();
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        out += (i > 0 ? "\n\n" : "") + parts[i];
+    }
+    return out;
+}
+
 // A user turn's content as blocks: text, tool results and the blocks that the format has no
 // place for.
-std::vector<ContentBlock> user_blocks(const Json& content) {
+std::vector<ContentBlock> user_blocks(const Json& content, const ToolLines& tools) {
     std::vector<ContentBlock> blocks;
     if (content.is_string()) {
         blocks.push_back({ContentBlock::Kind::Text, content.get<std::string>(), ""});
@@ -76,7 +163,7 @@ std::vector<ContentBlock> user_blocks(const Json& content) {
             blocks.push_back({ContentBlock::Kind::Text, block.value("text", ""), ""});
         } else if (type == "tool_result") {
             blocks.push_back({ContentBlock::Kind::ToolResult,
-                              joined_text(block.value("content", Json(""))),
+                              tool_result_text(block.value("content", Json("")), tools),
                               block.value("tool_use_id", "")});
         } else {
             blocks.push_back({ContentBlock::Kind::Unsupported, type, ""});
@@ -193,9 +280,10 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
     // reads only the new part of each request.
     request.chat.drop_thinking = false;
 
+    const ToolLines tools = all_tool_lines(json);
     ChatMessage system{.role = Role::System};
     if (json.contains("system")) {
-        system.content = joined_text(json["system"]);
+        system.content = system_text(json["system"]);
     }
     // Claude Code sends a part of its system prompt as a message with the role "system" after
     // the first user turn. The DeepSeek-V4 format has one system prompt, at the start:
@@ -233,7 +321,7 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         const std::string role = message.is_object() ? message.value("role", "") : "";
         const Json content = message.is_object() ? message.value("content", Json("")) : Json("");
         if (role == "user") {
-            auto blocks = user_blocks(content);
+            auto blocks = user_blocks(content, tools);
             // User turns in a row become one, as merge_tool_messages() does.
             if (!request.messages.empty() && request.messages.back().role == Role::User) {
                 auto& turn = request.messages.back().blocks;

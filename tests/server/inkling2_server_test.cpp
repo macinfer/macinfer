@@ -126,6 +126,66 @@ TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
     EXPECT_EQ(between->messages[1].role, Role::System);
 }
 
+// Claude Code's ToolSearch tool answers with tool_reference blocks, and the client sends the
+// referenced tool with defer_loading. Its spec comes where the reference stands, in a
+// <functions> block, and the tool joins the tools' message.
+TEST(Inkling2Request, WritesReferencedToolsWhereTheReferenceStands) {
+    const auto request = parse_messages_request(R"({"max_tokens": 10,
+      "tools": [
+        {"name": "bash", "description": "Run a command.", "input_schema": {"type": "object"}},
+        {"name": "ToolSearch", "description": "Find tools.", "input_schema": {"type": "object"}},
+        {"name": "CronList", "description": "List jobs.", "defer_loading": true,
+         "input_schema": {"type": "object", "properties": {}}},
+        {"name": "Later", "description": "Not loaded.", "defer_loading": true,
+         "input_schema": {"type": "object"}}],
+      "messages": [
+        {"role": "user", "content": "List the jobs."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1_0",
+          "name": "ToolSearch", "input": {"query": "select:CronList,bash"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1_0",
+          "content": [{"type": "tool_reference", "tool_name": "CronList"},
+                      {"type": "tool_reference", "tool_name": "bash"},
+                      {"type": "text", "text": "Done."},
+                      {"type": "tool_reference", "tool_name": "Missing"}]}]}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    // The referenced deferred tool joins the tools' message, and the other one does not.
+    ASSERT_EQ(request->chat.tools.size(), 3U);
+    EXPECT_NE(request->chat.tools[2].find("CronList"), std::string::npos);
+    ASSERT_EQ(request->messages.size(), 3U);
+    const auto& blocks = request->messages[2].blocks;
+    ASSERT_EQ(blocks.size(), 1U);
+    EXPECT_EQ(blocks[0].kind, ContentBlock::Kind::ToolResult);
+    EXPECT_EQ(blocks[0].text,
+              "<functions>\n"
+              R"(<function>{"description":"List jobs.","name":"CronList",)"
+              R"("parameters":{"properties":{},"type":"object"},"type":"function"}</function>)"
+              "\n"
+              R"(<function>{"description":"Run a command.","name":"bash",)"
+              R"("parameters":{"type":"object"},"type":"function"}</function>)"
+              "\n</functions>\n\nDone.\n\n[Unknown tool Missing]");
+    EXPECT_TRUE(tokenizer::render_inkling2(request->messages, request->chat));
+}
+
+// Claude Code starts its system prompt with a billing block whose text changes from one
+// conversation to the next. The block stays out, so two conversations share their start.
+TEST(Inkling2Request, LeavesTheBillingBlockOutOfTheSystemMessage) {
+    const auto system_of = [](std::string_view header) {
+        auto request = parse_messages_request(std::string(R"({"max_tokens": 10, "system": [
+          {"type": "text", "text": ")") + std::string(header) +
+                                              R"("},
+          {"type": "text", "text": "One."}],
+          "messages": [{"role": "user", "content": "a"}]})");
+        return request ? request->messages[0].content : "error " + request.error().message;
+    };
+    EXPECT_EQ(
+        system_of("x-anthropic-billing-header: cc_version=2.1.329.56c; cc_entrypoint=sdk-cli;"),
+        "One.");
+    EXPECT_EQ(
+        system_of("x-anthropic-billing-header: cc_version=2.1.329.0a6; cc_entrypoint=sdk-cli;"),
+        "One.");
+    EXPECT_EQ(system_of("Zero."), "Zero.\n\nOne.") << "other blocks stay";
+}
+
 // The effort: high by default, none with thinking disabled. An image in the user's turn becomes
 // text, and the requests that the server cannot answer get 400.
 TEST(Inkling2Request, EffortsBlocksAndRefusals) {

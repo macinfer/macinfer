@@ -137,35 +137,44 @@ std::string json_text(const Json& value, bool sort_keys) {
     return out;
 }
 
-// The tools' message: the spec of each tool, {description, name, parameters, type}, with the
-// template's defaults for what a tool leaves out.
+// The spec of one tool, {description, name, parameters, type}, with the template's defaults
+// for what a tool leaves out.
+Result<Json> tool_spec(std::string_view text) {
+    const Json tool = Json::parse(text, nullptr, /*allow_exceptions=*/false);
+    if (!tool.is_object()) {
+        return fail(ErrorCode::InvalidArgument, "a tool must be a JSON object: {}", text);
+    }
+    const Json& fn = tool.contains("function") ? tool["function"] : tool;
+    if (!fn.is_object() || !fn.contains("name") || !fn["name"].is_string()) {
+        return fail(ErrorCode::InvalidArgument, "a tool needs a name: {}", text);
+    }
+    // Jinja's tests: a value that is missing, empty or false takes the default.
+    const auto truthy = [](const Json& object, std::string_view key) {
+        if (!object.contains(key)) {
+            return false;
+        }
+        const Json& v = object[std::string(key)];
+        return !(v.is_null() || (v.is_boolean() && !v.get<bool>()) ||
+                 ((v.is_string() || v.is_array() || v.is_object()) && v.empty()) ||
+                 (v.is_number() && v.get<double>() == 0.0));
+    };
+    Json spec = Json::object();
+    spec["description"] = truthy(fn, "description") ? fn["description"] : Json("");
+    spec["name"] = fn["name"];
+    spec["parameters"] = truthy(fn, "parameters") ? fn["parameters"] : Json::object();
+    spec["type"] = truthy(tool, "type") ? tool["type"] : Json("function");
+    return spec;
+}
+
+// The tools' message: the spec of each tool.
 Result<std::string> tool_specs(std::span<const std::string> tools) {
     Json specs = Json::array();
     for (const std::string& text : tools) {
-        const Json tool = Json::parse(text, nullptr, /*allow_exceptions=*/false);
-        if (!tool.is_object()) {
-            return fail(ErrorCode::InvalidArgument, "a tool must be a JSON object: {}", text);
+        auto spec = tool_spec(text);
+        if (!spec) {
+            return forward_error(spec);
         }
-        const Json& fn = tool.contains("function") ? tool["function"] : tool;
-        if (!fn.is_object() || !fn.contains("name") || !fn["name"].is_string()) {
-            return fail(ErrorCode::InvalidArgument, "a tool needs a name: {}", text);
-        }
-        // Jinja's tests: a value that is missing, empty or false takes the default.
-        const auto truthy = [](const Json& object, std::string_view key) {
-            if (!object.contains(key)) {
-                return false;
-            }
-            const Json& v = object[std::string(key)];
-            return !(v.is_null() || (v.is_boolean() && !v.get<bool>()) ||
-                     ((v.is_string() || v.is_array() || v.is_object()) && v.empty()) ||
-                     (v.is_number() && v.get<double>() == 0.0));
-        };
-        Json spec = Json::object();
-        spec["description"] = truthy(fn, "description") ? fn["description"] : Json("");
-        spec["name"] = fn["name"];
-        spec["parameters"] = truthy(fn, "parameters") ? fn["parameters"] : Json::object();
-        spec["type"] = truthy(tool, "type") ? tool["type"] : Json("function");
-        specs.push_back(std::move(spec));
+        specs.push_back(std::move(*spec));
     }
     return json_text(specs, /*sort_keys=*/true);
 }
@@ -222,6 +231,14 @@ private:
 };
 
 } // namespace
+
+Result<std::string> inkling2_tool_spec(std::string_view tool) {
+    auto spec = tool_spec(tool);
+    if (!spec) {
+        return forward_error(spec);
+    }
+    return json_text(*spec, /*sort_keys=*/true);
+}
 
 std::optional<std::string> inkling2_effort_text(std::string_view effort) {
     double value = -1.0;

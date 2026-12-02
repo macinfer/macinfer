@@ -168,6 +168,63 @@ TEST(AnthropicRequest, JoinsSystemRoleMessagesIntoTheSystemPrompt) {
     EXPECT_EQ(alone->messages[1].blocks.size(), 2U);
 }
 
+// Claude Code's ToolSearch tool answers with tool_reference blocks, and the client sends the
+// referenced tool with defer_loading. The tool stays out of the system prompt, and its line
+// comes where the reference stands, in a <functions> block.
+TEST(AnthropicRequest, WritesReferencedToolsWhereTheReferenceStands) {
+    auto request = parse_messages_request(R"({
+      "max_tokens": 10,
+      "tools": [
+        {"name": "bash", "description": "Run a command.", "input_schema": {"type": "object"}},
+        {"name": "ToolSearch", "description": "Find tools.", "input_schema": {"type": "object"}},
+        {"name": "CronList", "description": "List jobs.", "defer_loading": true,
+         "input_schema": {"type": "object", "properties": {}}}],
+      "messages": [
+        {"role": "user", "content": "List the jobs."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1_0",
+          "name": "ToolSearch", "input": {"query": "select:CronList,bash"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1_0",
+          "content": [{"type": "tool_reference", "tool_name": "CronList"},
+                      {"type": "tool_reference", "tool_name": "bash"},
+                      {"type": "text", "text": "Done."},
+                      {"type": "tool_reference", "tool_name": "Missing"}]}]}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    ASSERT_EQ(request->messages.size(), 4U);
+    EXPECT_EQ(request->messages[0].tools.size(), 2U) << "the deferred tool is not in the list";
+    const auto& blocks = request->messages[3].blocks;
+    ASSERT_EQ(blocks.size(), 1U);
+    EXPECT_EQ(blocks[0].kind, ContentBlock::Kind::ToolResult);
+    EXPECT_EQ(blocks[0].text, "<functions>\n"
+                              R"(<function>{"name": "CronList", "description": "List jobs.", )"
+                              R"("parameters": {"type": "object", "properties": {}}}</function>)"
+                              "\n"
+                              R"(<function>{"name": "bash", "description": "Run a command.", )"
+                              R"("parameters": {"type": "object"}}</function>)"
+                              "\n</functions>\n\nDone.\n\n[Unknown tool Missing]");
+    auto prompt = tokenizer::render_deepseek_v4(request->messages, request->chat);
+    ASSERT_TRUE(prompt) << prompt.error().describe();
+}
+
+// Claude Code starts its system prompt with a billing block whose text changes from one
+// conversation to the next. The block stays out, so two conversations share their start.
+TEST(AnthropicRequest, LeavesTheBillingBlockOutOfTheSystemPrompt) {
+    const auto system_of = [](std::string_view header) {
+        auto request = parse_messages_request(std::string(R"({"max_tokens": 10, "system": [
+          {"type": "text", "text": ")") + std::string(header) +
+                                              R"("},
+          {"type": "text", "text": "One."}],
+          "messages": [{"role": "user", "content": "a"}]})");
+        return request ? request->messages[0].content : "error " + request.error().message;
+    };
+    EXPECT_EQ(
+        system_of("x-anthropic-billing-header: cc_version=2.1.329.56c; cc_entrypoint=sdk-cli;"),
+        "One.");
+    EXPECT_EQ(
+        system_of("x-anthropic-billing-header: cc_version=2.1.329.0a6; cc_entrypoint=sdk-cli;"),
+        "One.");
+    EXPECT_EQ(system_of("Zero."), "Zero.\n\nOne.") << "other blocks stay";
+}
+
 TEST(AnthropicRequest, RefusesWhatItCannotServe) {
     const std::vector<std::pair<std::string, std::string>> cases = {
         {"not json", "the body is not a JSON object"},

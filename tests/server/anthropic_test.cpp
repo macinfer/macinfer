@@ -113,9 +113,70 @@ TEST(AnthropicRequest, JoinsSystemBlocksAndUserTurnsInARow) {
     EXPECT_FALSE(request->stream);
 }
 
+// Claude Code sends a part of its system prompt as a message with the role "system" after the
+// first user turn. The DeepSeek-V4 format has one system prompt, at the start, so the message's
+// text joins it, and the user's turn stays the last message. The next request of the same
+// conversation renders the first one's prompt, then more.
+TEST(AnthropicRequest, JoinsSystemRoleMessagesIntoTheSystemPrompt) {
+    auto request = parse_messages_request(R"({
+      "max_tokens": 10,
+      "system": [{"type": "text", "text": "One."}],
+      "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+      "messages": [
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": [
+          {"type": "text", "text": "Two.", "cache_control": {"type": "ephemeral"}}]}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    ASSERT_EQ(request->messages.size(), 2U);
+    ASSERT_EQ(request->answer_keys.size(), 2U);
+    EXPECT_EQ(request->messages[0].role, Role::System);
+    EXPECT_EQ(request->messages[0].content, "One.\n\nTwo.");
+    EXPECT_EQ(request->messages[0].tools.size(), 1U);
+    EXPECT_EQ(request->messages[1].role, Role::User);
+    auto prompt = tokenizer::render_deepseek_v4(request->messages, request->chat);
+    ASSERT_TRUE(prompt) << prompt.error().describe();
+    const std::string turn =
+        std::string(tokenizer::kDeepseekUser) + "a" + std::string(tokenizer::kDeepseekAssistant);
+    const std::size_t turn_at = prompt->find(turn);
+    ASSERT_NE(turn_at, std::string::npos) << *prompt;
+    EXPECT_LT(prompt->find("One.\n\nTwo."), turn_at);
+
+    auto next = parse_messages_request(R"({
+      "max_tokens": 10,
+      "system": [{"type": "text", "text": "One."}],
+      "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+      "messages": [
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": "Two."},
+        {"role": "assistant", "content": "b"},
+        {"role": "user", "content": "c"}]})");
+    ASSERT_TRUE(next) << next.error().message;
+    auto next_prompt = tokenizer::render_deepseek_v4(next->messages, next->chat);
+    ASSERT_TRUE(next_prompt) << next_prompt.error().describe();
+    EXPECT_TRUE(next_prompt->starts_with(prompt->substr(0, turn_at + turn.size())))
+        << *prompt << "\n---\n"
+        << *next_prompt;
+
+    // Without a system field, the message alone is the system prompt. The user turns around it
+    // become one turn.
+    auto alone = parse_messages_request(R"({"max_tokens": 10, "messages": [
+      {"role": "user", "content": "a"}, {"role": "system", "content": "Two."},
+      {"role": "user", "content": "b"}]})");
+    ASSERT_TRUE(alone) << alone.error().message;
+    ASSERT_EQ(alone->messages.size(), 2U);
+    EXPECT_EQ(alone->messages[0].content, "Two.");
+    EXPECT_EQ(alone->messages[1].blocks.size(), 2U);
+}
+
 TEST(AnthropicRequest, RefusesWhatItCannotServe) {
     const std::vector<std::pair<std::string, std::string>> cases = {
         {"not json", "the body is not a JSON object"},
+        {R"({"max_tokens": 5, "messages": [{"role": "system", "content": "a"}]})", "last message"},
+        {R"({"max_tokens": 5, "messages": [{"role": "system", "content": ""}]})", "last message"},
+        {R"({"max_tokens": 5, "messages": [{"role": "tool", "content": "a"}]})", "role"},
+        {R"({"max_tokens": 5, "messages": [{"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"}, {"role": "system", "content": "c"}]})",
+         "last message"},
         {R"({"messages": [{"role": "user", "content": "a"}]})", "max_tokens"},
         {R"({"max_tokens": 0, "messages": [{"role": "user", "content": "a"}]})", "max_tokens"},
         {R"({"max_tokens": 5, "messages": []})", "messages"},

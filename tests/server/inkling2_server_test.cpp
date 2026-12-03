@@ -117,10 +117,11 @@ TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
         << *prompt << "\n---\n"
         << *next_prompt;
 
-    // User turns with a system message between them stay two turns.
+    // User turns with a system message between them stay two turns. An empty system message
+    // is skipped.
     const auto between = parse_messages_request(R"({"max_tokens": 10, "messages": [
       {"role": "user", "content": "a"}, {"role": "system", "content": "Two."},
-      {"role": "user", "content": "b"}]})");
+      {"role": "system", "content": ""}, {"role": "user", "content": "b"}]})");
     ASSERT_TRUE(between) << between.error().message;
     ASSERT_EQ(between->messages.size(), 3U);
     EXPECT_EQ(between->messages[1].role, Role::System);
@@ -163,7 +164,35 @@ TEST(Inkling2Request, WritesReferencedToolsWhereTheReferenceStands) {
               R"(<function>{"description":"Run a command.","name":"bash",)"
               R"("parameters":{"type":"object"},"type":"function"}</function>)"
               "\n</functions>\n\nDone.\n\n[Unknown tool Missing]");
-    EXPECT_TRUE(tokenizer::render_inkling2(request->messages, request->chat));
+    const auto prompt = tokenizer::render_inkling2(request->messages, request->chat);
+    ASSERT_TRUE(prompt) << prompt.error().describe();
+
+    // The next turn keeps the same referenced tool, so its prompt starts with this turn's prompt.
+    const auto next = parse_messages_request(R"({"max_tokens": 10,
+      "tools": [
+        {"name": "bash", "description": "Run a command.", "input_schema": {"type": "object"}},
+        {"name": "ToolSearch", "description": "Find tools.", "input_schema": {"type": "object"}},
+        {"name": "CronList", "description": "List jobs.", "defer_loading": true,
+         "input_schema": {"type": "object", "properties": {}}},
+        {"name": "Later", "description": "Not loaded.", "defer_loading": true,
+         "input_schema": {"type": "object"}}],
+      "messages": [
+        {"role": "user", "content": "List the jobs."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1_0",
+          "name": "ToolSearch", "input": {"query": "select:CronList,bash"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1_0",
+          "content": [{"type": "tool_reference", "tool_name": "CronList"},
+                      {"type": "tool_reference", "tool_name": "bash"},
+                      {"type": "text", "text": "Done."},
+                      {"type": "tool_reference", "tool_name": "Missing"}]}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_2_0",
+          "name": "CronList", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2_0",
+          "content": "No jobs."}]}]})");
+    ASSERT_TRUE(next) << next.error().message;
+    const auto next_prompt = tokenizer::render_inkling2(next->messages, next->chat);
+    ASSERT_TRUE(next_prompt) << next_prompt.error().describe();
+    EXPECT_TRUE(next_prompt->starts_with(*prompt)) << *prompt << "\n---\n" << *next_prompt;
 }
 
 // Claude Code starts its system prompt with a billing block whose text changes from one
@@ -184,6 +213,64 @@ TEST(Inkling2Request, LeavesTheBillingBlockOutOfTheSystemMessage) {
         system_of("x-anthropic-billing-header: cc_version=2.1.329.0a6; cc_entrypoint=sdk-cli;"),
         "One.");
     EXPECT_EQ(system_of("Zero."), "Zero.\n\nOne.") << "other blocks stay";
+
+    // A billing-only system prompt leaves no empty system message.
+    const auto only_billing = parse_messages_request(R"({"max_tokens": 10,
+      "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.329.56c;"}],
+      "messages": [{"role": "user", "content": "a"}]})");
+    ASSERT_TRUE(only_billing) << only_billing.error().message;
+    ASSERT_EQ(only_billing->messages.size(), 1U);
+    EXPECT_EQ(only_billing->messages[0].role, Role::User);
+
+    // If real instructions follow the billing line in the same block or string, only the first
+    // line leaves.
+    const auto multiline = parse_messages_request(R"({"max_tokens": 10,
+      "system": [{"type": "text", "text": "x-anthropic-billing-header: v1\n\nKeep this."}],
+      "messages": [{"role": "user", "content": "a"}]})");
+    ASSERT_TRUE(multiline) << multiline.error().message;
+    ASSERT_EQ(multiline->messages.size(), 2U);
+    EXPECT_EQ(multiline->messages[0].content, "Keep this.");
+
+    const auto plain_string = parse_messages_request(R"({"max_tokens": 10,
+      "system": "x-anthropic-billing-header: v1\n\nKeep this too.",
+      "messages": [{"role": "user", "content": "a"}]})");
+    ASSERT_TRUE(plain_string) << plain_string.error().message;
+    ASSERT_EQ(plain_string->messages.size(), 2U);
+    EXPECT_EQ(plain_string->messages[0].content, "Keep this too.");
+}
+
+// Null or wrong-typed optional JSON fields never throw nlohmann::json::type_error out of
+// parse_messages_request(): valid requests keep working, and bad fields return 400.
+TEST(Inkling2Request, HandlesNullAndWrongTypedOptionalFields) {
+    const auto request = parse_messages_request(R"({
+      "max_tokens": 10,
+      "stream": null,
+      "thinking": {"type": null},
+      "system": [{"type": "text", "text": null}, {"type": null}, {"type": "text", "text": "Ok."}],
+      "tools": [
+        {"name": "bash", "defer_loading": null, "input_schema": {"type": "object"}},
+        {"name": "", "input_schema": {"type": "object"}}],
+      "messages": [
+        {"role": "user", "content": [
+          {"type": "tool_result", "tool_use_id": null,
+           "content": [{"type": "tool_reference", "tool_name": null},
+                       {"type": "text", "text": null},
+                       {"type": 123}]}]}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    ASSERT_EQ(request->chat.tools.size(), 1U) << "null defer_loading stays loaded";
+    EXPECT_EQ(request->messages[1].blocks[0].text, "[Unknown tool ]\n\n\n\n[Unsupported ]");
+
+    for (const char* body : {
+             R"({"max_tokens": 5, "messages": [{"role": null, "content": "a"}]})",
+             R"({"max_tokens": 5, "output_config": {"effort": null},
+               "messages": [{"role": "user", "content": "a"}]})",
+             R"({"max_tokens": 5, "stop_sequences": 123,
+               "messages": [{"role": "user", "content": "a"}]})",
+         }) {
+        const auto refused = parse_messages_request(body);
+        ASSERT_FALSE(refused) << body;
+        EXPECT_EQ(refused.error().status, 400);
+    }
 }
 
 // The effort: high by default, none with thinking disabled. An image in the user's turn becomes
@@ -223,6 +310,9 @@ TEST(Inkling2Request, EffortsBlocksAndRefusals) {
              R"({"max_tokens": 5, "messages": [{"role": "tool", "content": "Hi"}]})",
              R"({"max_tokens": 5, "messages": [{"role": "user", "content": "Hi"},
                {"role": "assistant", "content": "Hello"}, {"role": "system", "content": "!"}]})",
+             R"({"max_tokens": 5, "messages": [{"role": "user", "content": "Hi"},
+               {"role": "assistant", "content": "One"}, {"role": "system", "content": "Note"},
+               {"role": "assistant", "content": "Two"}, {"role": "user", "content": "End"}]})",
          }) {
         const auto refused = parse_messages_request(body);
         ASSERT_FALSE(refused) << body;

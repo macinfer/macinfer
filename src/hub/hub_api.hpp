@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,9 @@
 namespace macinfer::hub {
 
 constexpr std::string_view kDefaultEndpoint = "https://huggingface.co";
+// Names that pull uses in a model folder (hub/pull.hpp). No repo file may have them.
+constexpr std::string_view kRecordName = ".macinfer-pull.json";
+constexpr std::string_view kPartSuffix = ".part";
 
 struct HubConfig {
     std::string endpoint{kDefaultEndpoint}; // no "/" at the end
@@ -55,8 +59,18 @@ Status check_repo_id(std::string_view repo);
 
 // Makes sure that a file path of a repo stays inside the model folder: relative, no empty
 // part, no "." or "..", and no backslash. A repo controls its file names, and a name such as
-// "../../.zshrc" must not write outside the folder.
+// "../../.zshrc" must not write outside the folder. The names that pull uses for itself are
+// refused too, without case: a path that ends in ".part", the top-level "macinfer" folder of
+// the repack, and the record ".macinfer-pull.json" with its temporary file.
 Status check_repo_path(std::string_view path);
+
+// Makes sure that no two files of a list have the same path, without case. A macOS volume
+// usually ignores case, so "README.md" and "readme.md" are one file there.
+Status check_unique_paths(std::span<const RepoFile> files);
+
+// Makes sure that an endpoint uses HTTPS, or plain HTTP on 127.0.0.1, localhost or [::1] only.
+// Over plain HTTP, a token would cross the network as clear text.
+Status check_endpoint(std::string_view endpoint);
 
 // Percent-encodes text for a URL. With keep_slash, "/" stays, for a path of folders.
 std::string percent_encode(std::string_view text, bool keep_slash);
@@ -81,7 +95,8 @@ Error hub_status_error(long status, std::string_view repo, std::string_view what
 // The parsers that the fetch functions use, for tests.
 Result<RepoInfo> parse_repo_info(std::string_view json);
 // Folders are left out. A file with an "lfs" object gets its SHA-256, any other file its git
-// object id. A path that check_repo_path() refuses is an error.
+// object id. A path that check_repo_path() refuses, a path that comes twice, and a size above
+// 1 PB are errors.
 Result<std::vector<RepoFile>> parse_file_list(std::string_view json);
 // The URL of the next page in a Link header ("<url>; rel=\"next\""), or nothing.
 std::optional<std::string> next_page_url(std::string_view link_header);

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <format>
 #include <nlohmann/json.hpp>
+#include <set>
 
 #include "core/file_io.hpp"
 #include "hub/http.hpp"
@@ -78,6 +79,20 @@ std::string api_url(const HubConfig& hub, std::string_view repo, std::string_vie
                        percent_encode(revision, false));
 }
 
+// ASCII lowercase. A macOS volume usually ignores case in file names, so pull compares names
+// without case.
+std::string lowercase(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+// The largest file size that pull accepts from a file list: 1 PB. The largest real file is a
+// few tens of GB, and the bound keeps every sum of sizes far from an overflow.
+constexpr std::uint64_t kMaxFileSize = 1'000'000'000'000'000;
+
 } // namespace
 
 HubConfig hub_config_from_env() {
@@ -132,7 +147,40 @@ Status check_repo_path(std::string_view path) {
         }
         start = end + 1;
     }
+    // Names that pull and the repack use in the folder: a part file of a download, the record
+    // of the pull and its temporary file, and the repack folder.
+    const std::string lower = lowercase(path);
+    const std::string first = lower.substr(0, lower.find('/'));
+    if (lower.ends_with(kPartSuffix) || first == "macinfer" || first.starts_with(kRecordName)) {
+        return fail(ErrorCode::Format, "the repo has a file path that pull uses for itself: \"{}\"",
+                    path);
+    }
     return {};
+}
+
+Status check_unique_paths(std::span<const RepoFile> files) {
+    std::set<std::string, std::less<>> seen;
+    for (const RepoFile& file : files) {
+        if (!seen.insert(lowercase(file.path)).second) {
+            return fail(ErrorCode::Format,
+                        "the file list from the Hub names \"{}\" twice (case does not count on "
+                        "macOS)",
+                        file.path);
+        }
+    }
+    return {};
+}
+
+Status check_endpoint(std::string_view endpoint) {
+    if (is_https_url(endpoint) ||
+        (starts_with_scheme(endpoint, "http") && is_loopback_url(endpoint))) {
+        return {};
+    }
+    return fail(ErrorCode::InvalidArgument,
+                "HF_ENDPOINT \"{}\" must start with https://. Plain http:// works only for "
+                "127.0.0.1, localhost and [::1], because a token would go over the network as "
+                "clear text.",
+                endpoint);
 }
 
 std::string percent_encode(std::string_view text, bool keep_slash) {
@@ -217,7 +265,16 @@ Result<std::vector<RepoFile>> parse_file_list(std::string_view json) {
     }
     std::vector<RepoFile> files;
     for (const auto& item : *root) {
-        if (!item.is_object() || item.value("type", std::string()) != "file") {
+        if (!item.is_object()) {
+            return fail(ErrorCode::Format, "the file list from the Hub holds an entry that is "
+                                           "not an object");
+        }
+        // find() and is_string(), never value(): value() throws for a field of another type.
+        const auto type = item.find("type");
+        if (type == item.end() || !type->is_string()) {
+            return fail(ErrorCode::Format, "an entry in the file list from the Hub has no type");
+        }
+        if (type->get<std::string>() != "file") {
             continue; // a folder: its files come as entries of their own
         }
         RepoFile file;
@@ -230,13 +287,22 @@ Result<std::vector<RepoFile>> parse_file_list(std::string_view json) {
             return forward_error(checked);
         }
         file.size = item["size"].get<std::uint64_t>();
+        if (file.size > kMaxFileSize) {
+            return fail(ErrorCode::Format, "the file list from the Hub gives {} a size of {} bytes",
+                        file.path, file.size);
+        }
+        const auto text_of = [](const nlohmann::json& object, const char* key) {
+            const auto found = object.find(key);
+            return found != object.end() && found->is_string() ? found->get<std::string>()
+                                                               : std::string();
+        };
         const auto lfs = item.find("lfs");
         if (lfs != item.end() && lfs->is_object()) {
             // A file in Git LFS or Xet: "oid" of the lfs object is the SHA-256 of its bytes.
             // The outer "oid" is the git id of the small pointer file, not of the bytes.
-            file.checksum = {ChecksumKind::Sha256, lfs->value("oid", std::string())};
+            file.checksum = {ChecksumKind::Sha256, text_of(*lfs, "oid")};
         } else {
-            file.checksum = {ChecksumKind::GitBlobSha1, item.value("oid", std::string())};
+            file.checksum = {ChecksumKind::GitBlobSha1, text_of(item, "oid")};
         }
         const std::size_t digits = file.checksum.kind == ChecksumKind::Sha256 ? 64 : 40;
         if (file.checksum.hex.size() != digits ||
@@ -247,6 +313,9 @@ Result<std::vector<RepoFile>> parse_file_list(std::string_view json) {
                         file.path);
         }
         files.push_back(std::move(file));
+    }
+    if (auto unique = check_unique_paths(files); !unique) {
+        return forward_error(unique);
     }
     return files;
 }
@@ -303,6 +372,11 @@ Result<std::vector<RepoFile>> fetch_file_list(const HubConfig& hub, std::string_
         const auto link = response->header("link");
         const auto next = link ? next_page_url(*link) : std::nullopt;
         if (!next) {
+            // Two pages can name the same file, and two downloads of one file would write
+            // the same part file at the same time.
+            if (auto unique = check_unique_paths(files); !unique) {
+                return forward_error(unique);
+            }
             return files;
         }
         // The token goes with each page, so the next page must be on the same server.

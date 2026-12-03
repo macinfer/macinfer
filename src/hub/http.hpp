@@ -7,6 +7,10 @@
 // A request follows redirects, because Hugging Face answers a file request with a redirect
 // to its storage. libcurl sends the token only to the host and port of the first URL. A
 // redirect to another host, for example the storage, drops the token.
+//
+// A request with a token goes only over HTTPS, or over plain HTTP to this Mac itself (the
+// tests). Anything else is refused before it starts, so a token never crosses the network as
+// clear text.
 #pragma once
 
 #include <cstddef>
@@ -21,6 +25,12 @@
 #include "core/error.hpp"
 
 namespace macinfer::hub {
+
+// Whether a URL starts with the scheme ("https" for "https://..."), without case.
+bool starts_with_scheme(std::string_view url, std::string_view scheme);
+bool is_https_url(std::string_view url);
+// Whether the host of a URL is 127.0.0.1, localhost or [::1], without case.
+bool is_loopback_url(std::string_view url);
 
 struct HttpRequest {
     std::string url;

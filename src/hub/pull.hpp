@@ -7,7 +7,9 @@
 // 2. It picks the files. It takes every file except the weight files that the engine never
 //    reads: weight files that model.safetensors.index.json does not list. Examples are the
 //    drafter of Inkling-2-Mini and the copies for other engines in gpt-oss-20b.
-// 3. It makes sure that the SSD has space for the download and for the repack after it.
+// 3. It makes sure that the SSD has space for the download and for the repack after it. If
+//    the folder has no current repack, or if a file that the repack reads will change, the
+//    repack counts.
 // 4. It downloads the missing files, several at once. Each file goes into "<name>.part"
 //    first. After a break, the next pull continues at the end of the part file. A file gets
 //    its final name only when its size and checksum match the file list.
@@ -33,9 +35,6 @@
 #include "model/family.hpp"
 
 namespace macinfer::hub {
-
-constexpr std::string_view kRecordName = ".macinfer-pull.json";
-constexpr std::string_view kPartSuffix = ".part";
 
 struct PullOptions {
     std::filesystem::path models_dir; // the folder of model folders
@@ -72,9 +71,9 @@ struct PullResult {
     std::size_t downloaded_files = 0;
     std::uint64_t downloaded_bytes = 0;
     double download_seconds = 0;
-    // A file that the repack reads changed: a .safetensors file, the index or config.json.
-    // An old repack in the folder no longer matches.
-    bool weights_changed = false;
+    // The folder needs macinfer-repack: it has no complete repack, or a file that the repack
+    // reads is newer than the repack (repack_is_current()).
+    bool repack_due = true;
 };
 
 Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options,
@@ -101,8 +100,16 @@ Result<FileChoice> choose_files(std::span<const RepoFile> files,
 // The bytes that macinfer-repack will write, at most: the sum of the .safetensors files.
 std::uint64_t repack_estimate(std::span<const RepoFile> files);
 
+// Whether <folder>/macinfer holds a complete repack that is not older than any file of `files`
+// that the repack reads (.safetensors files, the index, config.json). macinfer-repack writes
+// experts.json last, so a repack that stopped early, or a pull with --no-repack after new
+// weights, leaves an experts.json that is older than the weights. A repack that the user ran
+// by hand after a download counts as current.
+bool repack_is_current(const std::filesystem::path& folder, std::span<const RepoFile> files);
+
 // An error with the numbers when the free bytes are fewer than the download and the repack
-// need. A margin of 1% of the need, and at least 1 GB, stays free for macOS.
+// need. A margin of 1% of the need, and at least 1 GB, stays free for macOS. The sums cannot
+// wrap around, also for sizes near the 64-bit limit.
 Status check_free_space(std::uint64_t download_bytes, std::uint64_t repack_bytes,
                         std::uint64_t free_bytes);
 

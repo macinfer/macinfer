@@ -2,6 +2,7 @@
 // fake_hub.hpp). No test reaches the network.
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -11,6 +12,7 @@
 #include "hub/catalog.hpp"
 #include "hub/fake_hub.hpp"
 #include "hub/pull.hpp"
+#include "server/model_folders.hpp"
 #include "test_support.hpp"
 
 namespace macinfer::test {
@@ -114,7 +116,7 @@ TEST_F(PullTest, DownloadsTheFilesThatTheEngineReads) {
     EXPECT_EQ(result->family, ModelFamily::GptOss);
     EXPECT_EQ(result->commit, FakeHub::kCommit);
     EXPECT_EQ(result->downloaded_files, 7u);
-    EXPECT_TRUE(result->weights_changed);
+    EXPECT_TRUE(result->repack_due); // the folder has no repack
 
     EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
     EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
@@ -137,7 +139,6 @@ TEST_F(PullTest, DownloadsNothingTheSecondTime) {
     auto again = hub::pull_model(ref(), options(), second);
     ASSERT_TRUE(again) << again.error().describe();
     EXPECT_EQ(again->downloaded_files, 0u);
-    EXPECT_FALSE(again->weights_changed);
     EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 1);
     EXPECT_TRUE(second.has_line("every file is there")) << second.all();
     // The record vouches for the files, so the second pull reads none of them.
@@ -165,7 +166,6 @@ TEST_F(PullTest, ReplacesAFileWithOtherBytes) {
     auto again = hub::pull_model(ref(), options(), second);
     ASSERT_TRUE(again) << again.error().describe();
     EXPECT_EQ(again->downloaded_files, 1u);
-    EXPECT_TRUE(again->weights_changed);
     EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
     EXPECT_TRUE(second.has_line("checksum differs")) << second.all();
 }
@@ -212,6 +212,79 @@ TEST_F(PullTest, StartsAgainWhenThePartFileIsTooLarge) {
     ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
     EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
     EXPECT_FALSE(reporter_.has_line("more are in part files")) << reporter_.all();
+}
+
+TEST_F(PullTest, RenamesACompletePartFileWithoutARequest) {
+    // A pull that stopped after the download and before the rename. A request for the bytes
+    // after the end would get HTTP 416.
+    fs::create_directories(folder());
+    ASSERT_TRUE(write_text_file(folder() / "model-00001-of-00002.safetensors.part", shard1_));
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
+}
+
+TEST_F(PullTest, StartsAgainWhenACompletePartFileHoldsWrongBytes) {
+    fs::create_directories(folder());
+    ASSERT_TRUE(write_text_file(folder() / "model-00001-of-00002.safetensors.part",
+                                std::string(shard1_.size(), 'x')));
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 1);
+}
+
+TEST_F(PullTest, StartsAgainAfterHttp416) {
+    fs::create_directories(folder());
+    ASSERT_TRUE(write_text_file(folder() / "model-00001-of-00002.safetensors.part",
+                                shard1_.substr(0, 1000)));
+    hub_.refuse_ranges = true;
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_TRUE(reporter_.has_line("HTTP 416")) << reporter_.all();
+}
+
+TEST_F(PullTest, KeepsARepackDueUntilARepackIsNewerThanTheWeights) {
+    // An old repack, then new weights without a repack: every later pull says that the
+    // repack is due, also when it downloads nothing.
+    write_model_folder(folder(), "gpt_oss", true);
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    fs::last_write_time(folder() / "macinfer" / "experts.json", old);
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_TRUE(result->repack_due);
+    RecordingReporter second;
+    auto again = hub::pull_model(ref(), options(), second);
+    ASSERT_TRUE(again) << again.error().describe();
+    EXPECT_EQ(again->downloaded_files, 0u);
+    EXPECT_TRUE(again->repack_due);
+    // A repack after the download: experts.json is now the newest file.
+    fs::last_write_time(folder() / "macinfer" / "experts.json",
+                        fs::file_time_type::clock::now() + std::chrono::seconds(1));
+    RecordingReporter third;
+    auto after = hub::pull_model(ref(), options(), third);
+    ASSERT_TRUE(after) << after.error().describe();
+    EXPECT_FALSE(after->repack_due);
+}
+
+TEST_F(PullTest, RefusesAPlainHttpMirror) {
+    auto opts = options();
+    opts.hub.endpoint = "http://hf-mirror.example";
+    opts.hub.token = "hf_secret";
+    auto result = hub::pull_model(ref(), opts, reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::InvalidArgument);
+    EXPECT_NE(result.error().message.find("https://"), std::string::npos);
+}
+
+TEST_F(PullTest, RefusesAFileThatTwoPagesName) {
+    hub_.page_size = 2;
+    hub_.repeat_first_file = true;
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message.find("twice"), std::string::npos) << result.error().describe();
 }
 
 TEST_F(PullTest, RefusesBytesWithTheWrongChecksum) {

@@ -133,7 +133,31 @@ std::size_t on_body(char* data, std::size_t size, std::size_t count, void* user)
     return bytes;
 }
 
+// The host of a URL, in lowercase: after "://", without a user name, a port or a path. An
+// IPv6 host keeps its brackets, for example "[::1]".
+std::string host_of(std::string_view url) {
+    const auto scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos) {
+        return {};
+    }
+    std::string_view rest = url.substr(scheme_end + 3);
+    rest = rest.substr(0, rest.find_first_of("/?#"));
+    if (const auto at = rest.rfind('@'); at != std::string_view::npos) {
+        rest = rest.substr(at + 1);
+    }
+    if (rest.starts_with('[')) {
+        rest = rest.substr(0, rest.find(']') + 1);
+    } else {
+        rest = rest.substr(0, rest.find(':'));
+    }
+    return lowercase(rest);
+}
+
 Result<HttpResponse> perform(const HttpRequest& request, DownloadSink* sink) {
+    if (!request.token.empty() && !is_https_url(request.url) && !is_loopback_url(request.url)) {
+        return fail(ErrorCode::InvalidArgument,
+                    "refused to send a token over plain HTTP to {}: use https://", request.url);
+    }
     init_curl_once();
     CurlHandle handle(curl_easy_init());
     if (!handle) {
@@ -148,7 +172,7 @@ Result<HttpResponse> perform(const HttpRequest& request, DownloadSink* sink) {
     const std::string range = std::format("{}-", request.offset);
     // Only HTTPS and HTTP. A redirect from HTTPS must stay on HTTPS. The tests serve plain
     // HTTP on 127.0.0.1.
-    const bool secure = request.url.starts_with("https://");
+    const bool secure = is_https_url(request.url);
     curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https,http");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, secure ? "https" : "https,http");
@@ -204,6 +228,20 @@ Result<HttpResponse> perform(const HttpRequest& request, DownloadSink* sink) {
 }
 
 } // namespace
+
+bool starts_with_scheme(std::string_view url, std::string_view scheme) {
+    return url.size() > scheme.size() + 3 && lowercase(url.substr(0, scheme.size())) == scheme &&
+           url.substr(scheme.size(), 3) == "://";
+}
+
+bool is_https_url(std::string_view url) {
+    return starts_with_scheme(url, "https");
+}
+
+bool is_loopback_url(std::string_view url) {
+    const std::string host = host_of(url);
+    return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+}
 
 std::optional<std::string> HttpResponse::header(std::string_view name) const {
     const std::string wanted = lowercase(name);

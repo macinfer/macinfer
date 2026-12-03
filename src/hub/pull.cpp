@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <expected>
 #include <format>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -29,6 +30,20 @@ constexpr double kGB = 1e9;
 
 double gb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / kGB;
+}
+
+// a + b, or the largest value when the sum does not fit. Sizes come from the Hub, so a sum
+// of them must never wrap around to a small number.
+std::uint64_t add_bytes(std::uint64_t a, std::uint64_t b) {
+    return b > std::numeric_limits<std::uint64_t>::max() - a
+               ? std::numeric_limits<std::uint64_t>::max()
+               : a + b;
+}
+
+// A file that macinfer-repack reads: a .safetensors file, the index or config.json.
+bool is_repack_input(std::string_view path) {
+    return path.ends_with(".safetensors") || path == "model.safetensors.index.json" ||
+           path == "config.json";
 }
 
 // A size for a line of text, in KB, MB or GB, so a small file does not show as "0.0 GB".
@@ -343,22 +358,41 @@ Attempt download_attempt(const HubConfig& hub, std::string_view repo, std::strin
         }
     }
 
-    PartSink sink(file, *out, offset, hasher, done, stop);
-    const HttpRequest request{
-        .url = file_url(hub, repo, commit, file.path), .token = hub.token, .offset = offset};
-    auto response = http_download(request, sink);
-    if (!response) {
-        // A network failure can pass, a failure of the sink (disk, stop) cannot.
-        return attempt_failed(response.error(), !sink.failed());
+    // A part file can already hold every byte, when a pull stopped after the download and
+    // before the rename. A request for the bytes after its end would get HTTP 416, so the
+    // part file goes to the checksum without a request.
+    std::uint64_t received = offset;
+    if (offset < file.size || file.size == 0) {
+        PartSink sink(file, *out, offset, hasher, done, stop);
+        const HttpRequest request{
+            .url = file_url(hub, repo, commit, file.path), .token = hub.token, .offset = offset};
+        auto response = http_download(request, sink);
+        if (!response) {
+            // A network failure can pass, a failure of the sink (disk, stop) cannot.
+            return attempt_failed(response.error(), !sink.failed());
+        }
+        const long status = response->status;
+        if (status == 416) {
+            // The server cannot send the bytes after the end of the part file. The part file
+            // does not fit the file, so the next try starts at byte 0.
+            out = File();
+            fs::remove(part, fs_error);
+            done.fetch_sub(offset);
+            return attempt_failed(
+                Error{ErrorCode::Io, std::format("{}: the server refused the range from byte {} "
+                                                 "(HTTP 416)",
+                                                 file.path, offset)},
+                true);
+        }
+        if (status != 200 && status != 206) {
+            const bool passing = status == 408 || status == 429 || status >= 500;
+            return attempt_failed(hub_status_error(status, repo, file.path), passing);
+        }
+        received = sink.position();
     }
-    const long status = response->status;
-    if (status != 200 && status != 206) {
-        const bool passing = status == 408 || status == 429 || status >= 500;
-        return attempt_failed(hub_status_error(status, repo, file.path), passing);
-    }
-    if (sink.position() != file.size) {
+    if (received != file.size) {
         return attempt_failed(Error{ErrorCode::Io, std::format("{}: got {} of {} bytes", file.path,
-                                                               sink.position(), file.size)},
+                                                               received, file.size)},
                               true);
     }
     const std::string checksum = hasher.finish();
@@ -467,30 +501,58 @@ std::uint64_t repack_estimate(std::span<const RepoFile> files) {
     std::uint64_t bytes = 0;
     for (const RepoFile& file : files) {
         if (file.path.ends_with(".safetensors")) {
-            bytes += file.size;
+            bytes = add_bytes(bytes, file.size);
         }
     }
     return bytes;
 }
 
+bool repack_is_current(const std::filesystem::path& folder, std::span<const RepoFile> files) {
+    const fs::path repack = folder / "macinfer";
+    if (!experts::is_repacked(repack)) {
+        return false;
+    }
+    // macinfer-repack writes experts.json last. A repack that stopped early leaves the old
+    // experts.json, which is older than the new weights.
+    std::error_code error;
+    const auto repacked_at = fs::last_write_time(repack / "experts.json", error);
+    if (error) {
+        return false;
+    }
+    for (const RepoFile& file : files) {
+        if (!is_repack_input(file.path)) {
+            continue;
+        }
+        const auto written = fs::last_write_time(folder / file.path, error);
+        if (error || written > repacked_at) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Status check_free_space(std::uint64_t download_bytes, std::uint64_t repack_bytes,
                         std::uint64_t free_bytes) {
-    const std::uint64_t need = download_bytes + repack_bytes;
+    const std::uint64_t need = add_bytes(download_bytes, repack_bytes);
     const std::uint64_t margin = std::max<std::uint64_t>(need / 100, 1'000'000'000);
-    if (need == 0 || free_bytes >= need + margin) {
+    // free >= need + margin, written so that no sum can wrap around.
+    if (need == 0 || (free_bytes >= need && free_bytes - need >= margin)) {
         return {};
     }
     return fail(ErrorCode::OutOfMemory,
                 "the SSD has {:.1f} GB free, but the pull needs {:.1f} GB: {:.1f} GB for the "
                 "download, {:.1f} GB for the repack and {:.1f} GB to keep free. Free some space, "
                 "or pass --dir with a folder on another disk.",
-                gb(free_bytes), gb(need + margin), gb(download_bytes), gb(repack_bytes),
+                gb(free_bytes), gb(add_bytes(need, margin)), gb(download_bytes), gb(repack_bytes),
                 gb(margin));
 }
 
 Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, PullReporter& out) {
     SharedReporter reporter(out);
     const HubConfig& hub = options.hub;
+    if (auto endpoint = check_endpoint(hub.endpoint); !endpoint) {
+        return forward_error(endpoint);
+    }
 
     // 1. The commit, the file list and the config of the repo.
     auto info = fetch_repo_info(hub, ref.repo, ref.revision);
@@ -542,7 +604,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     }
     std::uint64_t total_bytes = 0;
     for (const RepoFile& file : choice->keep) {
-        total_bytes += file.size;
+        total_bytes = add_bytes(total_bytes, file.size);
     }
     const fs::path folder = options.models_dir / ref.folder;
     reporter.line(std::format("{} at commit {}, family {}{}{}", ref.repo,
@@ -555,7 +617,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
         std::uint64_t skipped = 0;
         for (const RepoFile& file : choice->skip) {
             names += (names.empty() ? "" : ", ") + file.path;
-            skipped += file.size;
+            skipped = add_bytes(skipped, file.size);
         }
         reporter.line(std::format("skips {} weight {} that MacInfer does not read ({}): {}",
                                   choice->skip.size(), choice->skip.size() == 1 ? "file" : "files",
@@ -597,7 +659,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     if (!to_check.empty()) {
         std::uint64_t check_bytes = 0;
         for (const RepoFile* file : to_check) {
-            check_bytes += file->size;
+            check_bytes = add_bytes(check_bytes, file->size);
         }
         reporter.line(std::format("checks {} that {} already there ({})",
                                   files_text(to_check.size()), to_check.size() == 1 ? "is" : "are",
@@ -644,14 +706,27 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
         if (part > file->size) {
             part = 0;
         }
-        part_bytes += part;
-        download_bytes += file->size - part;
+        part_bytes = add_bytes(part_bytes, part);
+        download_bytes = add_bytes(download_bytes, file->size - part);
     }
-    const bool repacked = experts::is_repacked(folder / "macinfer");
+    // macinfer-repack writes new files next to an old repack before it renames them, so a
+    // repack after new weights needs the full space too.
+    const bool inputs_change = std::ranges::any_of(
+        to_download, [](const RepoFile* file) { return is_repack_input(file->path); });
+    const bool repack_needed = inputs_change || !repack_is_current(folder, choice->keep);
     const std::uint64_t repack_bytes =
-        options.count_repack && !repacked ? repack_estimate(choice->keep) : 0;
-    const std::uint64_t free_bytes =
-        options.free_bytes ? options.free_bytes(folder) : fs::space(folder, fs_error).available;
+        options.count_repack && repack_needed ? repack_estimate(choice->keep) : 0;
+    std::uint64_t free_bytes = 0;
+    if (options.free_bytes) {
+        free_bytes = options.free_bytes(folder);
+    } else {
+        const auto space = fs::space(folder, fs_error);
+        if (fs_error) {
+            return fail(ErrorCode::Io, "cannot read the free space of {}: {}", folder.string(),
+                        fs_error.message());
+        }
+        free_bytes = space.available;
+    }
     if (auto space = check_free_space(download_bytes, repack_bytes, free_bytes); !space) {
         return forward_error(space);
     }
@@ -662,6 +737,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     result.commit = info->commit;
     if (to_download.empty()) {
         reporter.line("every file is there, and every checksum matches");
+        result.repack_due = !repack_is_current(folder, choice->keep);
         return result;
     }
 
@@ -676,7 +752,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     std::atomic<std::uint64_t> done{part_bytes};
     const auto start = Clock::now();
     {
-        const ProgressTicker ticker(reporter, done, download_bytes + part_bytes);
+        const ProgressTicker ticker(reporter, done, add_bytes(download_bytes, part_bytes));
         auto ran =
             run_parallel(to_download.size(), options.jobs, stop, [&](std::size_t i) -> Status {
                 const RepoFile& file = *to_download[i];
@@ -695,10 +771,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     result.download_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     result.downloaded_files = to_download.size();
     result.downloaded_bytes = download_bytes;
-    result.weights_changed = std::ranges::any_of(to_download, [](const RepoFile* file) {
-        return file->path.ends_with(".safetensors") ||
-               file->path == "model.safetensors.index.json" || file->path == "config.json";
-    });
+    result.repack_due = !repack_is_current(folder, choice->keep);
     const double rate = result.download_seconds > 0
                             ? static_cast<double>(download_bytes) / 1e6 / result.download_seconds
                             : 0.0;

@@ -3,15 +3,20 @@
 // (hub/digest.hpp, hub/hub_api.hpp, hub/catalog.hpp, hub/pull.hpp).
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "hub/catalog.hpp"
 #include "hub/digest.hpp"
+#include "hub/http.hpp"
 #include "hub/hub_api.hpp"
 #include "hub/pull.hpp"
+#include "server/model_folders.hpp"
 #include "test_support.hpp"
 
 namespace macinfer::test {
@@ -132,6 +137,69 @@ TEST(HubApi, ParsesAFileList) {
     EXPECT_NE(evil.error().message.find("../../.zshrc"), std::string::npos);
     EXPECT_FALSE(hub::parse_file_list(R"([{"type":"file","size":1,"path":"a"}])"));
     EXPECT_FALSE(hub::parse_file_list(R"({"files":[]})"));
+}
+
+TEST(HubApi, RefusesFieldsOfTheWrongTypeWithoutAnException) {
+    // nlohmann's value() throws for a field of another type. The parser must return an error.
+    const std::string sha1(40, 'b');
+    for (const std::string& json : std::vector<std::string>{
+             R"([{"type":null,"path":"a","size":1,"oid":")" + sha1 + R"("}])",
+             R"([{"type":"file","path":"a","size":1,"oid":5}])",
+             R"([{"type":"file","path":"a","size":1,"oid":null,"lfs":{"oid":null}}])",
+             R"([{"type":"file","path":7,"size":1,"oid":")" + sha1 + R"("}])",
+             R"([{"type":"file","path":"a","size":-1,"oid":")" + sha1 + R"("}])",
+             R"([7])",
+         }) {
+        auto files = hub::parse_file_list(json);
+        EXPECT_FALSE(files) << json;
+    }
+}
+
+TEST(HubApi, RefusesDuplicatePathsAndThePathsOfPull) {
+    const std::string sha1(40, 'b');
+    const auto entry = [&](const std::string& path) {
+        return R"({"type":"file","size":1,"oid":")" + sha1 + R"(","path":")" + path + R"("})";
+    };
+    auto twice = hub::parse_file_list("[" + entry("README.md") + "," + entry("readme.md") + "]");
+    ASSERT_FALSE(twice);
+    EXPECT_NE(twice.error().message.find("twice"), std::string::npos);
+    for (const char* reserved :
+         {"model.safetensors.part", "A.PART", "macinfer", "macinfer/experts.json", "MacInfer/x",
+          ".macinfer-pull.json", ".macinfer-pull.json.tmp"}) {
+        EXPECT_FALSE(hub::check_repo_path(reserved)) << reserved;
+        EXPECT_FALSE(hub::parse_file_list("[" + entry(reserved) + "]")) << reserved;
+    }
+    // The same names deeper in the repo, or as a part of a longer name, are fine.
+    for (const char* fine : {"docs/macinfer", "macinfer.md", "partial.json", "a.parts"}) {
+        EXPECT_TRUE(hub::check_repo_path(fine)) << fine;
+    }
+    EXPECT_FALSE(hub::parse_file_list(R"([{"type":"file","size":1000000000000001,"oid":")" + sha1 +
+                                      R"(","path":"big"}])"));
+}
+
+TEST(HubApi, AcceptsHttpsAndPlainHttpOnlyOnThisMac) {
+    for (const char* good :
+         {"https://huggingface.co", "HTTPS://hf-mirror.com", "http://127.0.0.1:8080",
+          "http://localhost", "HTTP://LocalHost:1", "http://[::1]:9000"}) {
+        EXPECT_TRUE(hub::check_endpoint(good)) << good;
+    }
+    for (const char* bad :
+         {"http://hf-mirror.com", "http://127.0.0.1.example.com", "http://localhost@evil.example",
+          "ftp://huggingface.co", "huggingface.co", ""}) {
+        EXPECT_FALSE(hub::check_endpoint(bad)) << bad;
+    }
+    EXPECT_TRUE(hub::is_loopback_url("http://user@127.0.0.1:1/x?y"));
+    EXPECT_FALSE(hub::is_loopback_url("http://127.0.0.1.example.com/"));
+    EXPECT_TRUE(hub::is_https_url("hTTps://x"));
+    EXPECT_FALSE(hub::is_https_url("https:/x"));
+}
+
+TEST(HubApi, NeverSendsATokenOverPlainHttpToAnotherHost) {
+    // The guard acts before any connection, so the test needs no network.
+    auto refused = hub::http_get({.url = "http://hf-mirror.invalid/api", .token = "hf_secret"});
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(refused.error().message.find("hf_secret"), std::string::npos);
 }
 
 TEST(HubApi, FindsTheNextPage) {
@@ -302,6 +370,35 @@ TEST(HubPull, ChecksFreeSpace) {
     EXPECT_EQ(short_of_space.error().code, ErrorCode::OutOfMemory);
     EXPECT_NE(short_of_space.error().message.find("300.0 GB free"), std::string::npos);
     EXPECT_NE(short_of_space.error().message.find("167.0 GB for the download"), std::string::npos);
+    // Sizes near the 64-bit limit must not wrap around to a small need.
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_FALSE(hub::check_free_space(kMax, 1, kMax));
+    EXPECT_FALSE(hub::check_free_space(std::uint64_t{1} << 63, std::uint64_t{1} << 63, kMax));
+    EXPECT_FALSE(hub::check_free_space(kMax - 10, 0, kMax));
+}
+
+TEST(HubPull, ARepackIsCurrentWhenItIsNewerThanItsInputs) {
+    TempDir dir;
+    const std::vector<RepoFile> files = {file("config.json"), file("model.safetensors"),
+                                         file("tokenizer.json")};
+    write_model_folder(dir.path(), "gpt_oss", false);
+    ASSERT_TRUE(write_text_file(dir / "model.safetensors", "w"));
+    ASSERT_TRUE(write_text_file(dir / "tokenizer.json", "t"));
+    EXPECT_FALSE(hub::repack_is_current(dir.path(), files)) << "no repack";
+
+    write_model_folder(dir.path(), "gpt_oss", true);
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (const char* name : {"config.json", "model.safetensors", "tokenizer.json"}) {
+        std::filesystem::last_write_time(dir / name, now - std::chrono::hours(2));
+    }
+    std::filesystem::last_write_time(dir / "macinfer" / "experts.json",
+                                     now - std::chrono::hours(1));
+    EXPECT_TRUE(hub::repack_is_current(dir.path(), files));
+    // A new tokenizer needs no repack. New weights do.
+    std::filesystem::last_write_time(dir / "tokenizer.json", now);
+    EXPECT_TRUE(hub::repack_is_current(dir.path(), files));
+    std::filesystem::last_write_time(dir / "model.safetensors", now);
+    EXPECT_FALSE(hub::repack_is_current(dir.path(), files));
 }
 
 } // namespace

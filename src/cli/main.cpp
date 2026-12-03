@@ -1523,25 +1523,46 @@ int run_repack(const std::filesystem::path& folder) {
         argv.push_back(word.data());
     }
     argv.push_back(nullptr);
+    // Ctrl-C reaches the whole process group. While the repack runs, this process ignores it,
+    // so it lives to clean up after the child. The child gets the default handling back.
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGTERM);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setsigdefault(&attributes, &defaults);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+    const auto old_int = std::signal(SIGINT, SIG_IGN);
+    const auto old_term = std::signal(SIGTERM, SIG_IGN);
     pid_t pid = -1;
     // posix_spawnp() looks a name without a "/" up in the PATH.
-    if (const int error = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
-        error != 0) {
+    const int spawned = ::posix_spawnp(&pid, argv[0], nullptr, &attributes, argv.data(), environ);
+    posix_spawnattr_destroy(&attributes);
+    int status = 0;
+    if (spawned == 0) {
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+    std::signal(SIGINT, old_int);
+    std::signal(SIGTERM, old_term);
+    if (spawned != 0) {
         std::println(stderr,
                      "error: cannot start {}: {}. Install it next to macinfer, or set "
                      "MACINFER_REPACK.",
-                     program.string(), std::strerror(error));
+                     program.string(), std::strerror(spawned));
         return 1;
-    }
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        // A repack that failed or stopped can leave new files next to old ones. Without
+        // experts.json, the folder counts as not repacked, so the next pull repacks again.
+        std::error_code ignored;
+        std::filesystem::remove(folder / "macinfer" / "experts.json", ignored);
         std::println(stderr,
-                     "error: macinfer-repack failed on {}. Run it again: it starts over "
-                     "and checks every byte.",
-                     folder.string());
-        return 1;
+                     "error: macinfer-repack {} on {}. Run macinfer pull again: it repacks and "
+                     "checks every byte.",
+                     WIFSIGNALED(status) ? "stopped" : "failed", folder.string());
+        return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
     }
     return 0;
 }
@@ -1612,8 +1633,8 @@ int cmd_pull(const std::vector<std::string>& args) {
         return report(pulled.error());
     }
     const std::filesystem::path& folder = pulled->folder;
-    // A repack is due when there is none, or when the weights changed under an old one.
-    const bool due = pulled->weights_changed || !experts::is_repacked(folder / "macinfer");
+    // A repack is due when there is none, or when a file that it reads is newer than it.
+    const bool due = pulled->repack_due;
     if (repack && due) {
         if (const int code = run_repack(folder); code != 0) {
             return code;

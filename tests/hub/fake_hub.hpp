@@ -68,8 +68,10 @@ public:
     std::size_t page_size = 1000;      // files per page of the file list
     std::atomic<int> failures_left{0}; // storage answers 503 this many times
     std::atomic<bool> ignore_range{false};
-    std::atomic<bool> corrupt{false};      // the storage changes the last byte of a file
-    std::atomic<std::size_t> cut_after{0}; // above 0: the storage sends only this many bytes
+    std::atomic<bool> refuse_ranges{false}; // the storage answers a Range request with 416
+    bool repeat_first_file = false;         // each later page of the list names it again
+    std::atomic<bool> corrupt{false};       // the storage changes the last byte of a file
+    std::atomic<std::size_t> cut_after{0};  // above 0: the storage sends only this many bytes
 
     // What the servers saw.
     int downloads(const std::string& path) {
@@ -153,6 +155,9 @@ private:
                 }
                 ++index;
             }
+            if (repeat_first_file && first > 0 && !files_.empty()) {
+                list.push_back(list_entry(files_.begin()->first, files_.begin()->second));
+            }
             if (first + page_size < files_.size()) {
                 response.set_header("Link",
                                     std::format("<{}/api/models/{}/tree/{}?recursive=true&cursor="
@@ -197,6 +202,10 @@ private:
                         return;
                     }
                     bytes = found->second.bytes;
+                }
+                if (refuse_ranges.load() && !request.get_header_value("Range").empty()) {
+                    response.status = 416;
+                    return;
                 }
                 if (failures_left.load() > 0) {
                     --failures_left;

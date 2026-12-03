@@ -88,6 +88,40 @@ TEST(PullCommand, SaysThatAnOldRepackIsDueAfterNewWeights) {
     ASSERT_EQ(run.exit_code, 0) << run.out << run.err;
     EXPECT_NE(run.out.find("repack later with"), std::string::npos) << run.out;
     EXPECT_EQ(run.out.find("is up to date"), std::string::npos) << run.out;
+
+    // The next pull downloads nothing, but the repack is older than the weights, so it repacks.
+    const auto later = run_macinfer(args, pull_env(hub));
+    ASSERT_EQ(later.exit_code, 0) << later.out << later.err;
+    EXPECT_NE(later.out.find("every file is there"), std::string::npos) << later.out;
+    EXPECT_NE(later.out.find("verify passed"), std::string::npos) << later.out;
+    EXPECT_EQ(later.out.find("is up to date"), std::string::npos) << later.out;
+}
+
+TEST(PullCommand, AFailedRepackLeavesTheFolderNotRepacked) {
+    FakeHub hub;
+    TempDir source;
+    serve_synthetic_gpt_oss(hub, source.path());
+    TempDir models;
+    const std::vector<std::string> args = {"pull", FakeHub::kRepo, "--dir", models.path().string()};
+    ASSERT_EQ(run_macinfer(args, pull_env(hub)).exit_code, 0);
+    const fs::path repack = models / "tiny-model" / "macinfer";
+    ASSERT_TRUE(experts::is_repacked(repack));
+    // New weights, and a repack program that fails.
+    const fs::path shard = source / "model-00000-of-00002.safetensors";
+    auto bytes = read_text_file(shard);
+    ASSERT_TRUE(bytes) << shard;
+    bytes->back() = static_cast<char>(bytes->back() ^ 1);
+    hub.add_file(shard.filename().string(), *bytes, true);
+    const auto failed =
+        run_macinfer(args, {"HF_ENDPOINT=" + hub.endpoint(), "MACINFER_REPACK=/usr/bin/false"});
+    EXPECT_EQ(failed.exit_code, 1) << failed.out << failed.err;
+    EXPECT_NE(failed.err.find("macinfer-repack failed"), std::string::npos) << failed.err;
+    EXPECT_FALSE(experts::is_repacked(repack));
+    // The next pull with the real program repacks.
+    const auto again = run_macinfer(args, pull_env(hub));
+    ASSERT_EQ(again.exit_code, 0) << again.out << again.err;
+    EXPECT_NE(again.out.find("verify passed"), std::string::npos) << again.out;
+    EXPECT_TRUE(experts::is_repacked(repack));
 }
 
 TEST(PullCommand, UsesTheModelsFolderOfTheEnvironment) {

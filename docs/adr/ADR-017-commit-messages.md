@@ -27,7 +27,7 @@ On 2026-11-20 the owner asked for a standard format with a type and a scope, suc
    | `revert` | A commit that undoes an earlier commit |
 
 3. The scope names the part of the repository that the commit is about:
-   - A folder in `src/`: `cli`, `core`, `cpu`, `experts`, `generate`, `kernels`, `metal`, `model`, `profile`, `sampler`, `tokenizer`.
+   - A folder in `src/`: `cli`, `core`, `cpu`, `experts`, `generate`, `hub`, `kernels`, `metal`, `model`, `profile`, `sampler`, `tokenizer`.
    - A tool in `tools/`: `repack`, `trace_sim`, `fixtures`, `prompts`.
    - `bench` for the benchmark programs, scripts and results.
    - `cmake` for the build files, and `deps` for `pyproject.toml` and `uv.lock`.
@@ -69,3 +69,4 @@ feat(repack)!: add a format version to experts.json
 ## Amendments
 
 - 2026-11-29: added the `ci` type for `.github/workflows/`, the `src/` scope `server`, the `tools/` scope `golden`, and the doc scopes `agents`, `contributing`, and `security`. `AGENTS.md` replaces `CLAUDE.md` as the public agent guide.
+- 2026-12-03: added the `src/` scope `hub` for the model downloads of `macinfer pull` ([ADR-087](ADR-087-macinfer-pull.md)).

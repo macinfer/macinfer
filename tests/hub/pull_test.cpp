@@ -1,0 +1,308 @@
+// Tests for `macinfer pull` against a fake Hub on 127.0.0.1 (hub/pull.hpp, tests/hub/
+// fake_hub.hpp). No test reaches the network.
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "core/file_io.hpp"
+#include "hub/catalog.hpp"
+#include "hub/fake_hub.hpp"
+#include "hub/pull.hpp"
+#include "test_support.hpp"
+
+namespace macinfer::test {
+namespace {
+
+namespace fs = std::filesystem;
+
+class RecordingReporter : public hub::PullReporter {
+public:
+    void line(std::string_view text) override {
+        const std::scoped_lock lock(mutex_);
+        lines_.emplace_back(text);
+    }
+    void progress(std::uint64_t done, std::uint64_t total) override { EXPECT_LE(done, total); }
+    bool has_line(std::string_view part) {
+        const std::scoped_lock lock(mutex_);
+        for (const auto& line : lines_) {
+            if (line.find(part) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::string all() {
+        const std::scoped_lock lock(mutex_);
+        std::string text;
+        for (const auto& line : lines_) {
+            text += line + "\n";
+        }
+        return text;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+// Bytes that differ at each position, so a byte in the wrong place shows.
+std::string pattern(std::size_t size, int seed) {
+    std::string bytes(size, '\0');
+    std::uint32_t state = static_cast<std::uint32_t>(seed) * 2654435761u + 1;
+    for (char& byte : bytes) {
+        state = state * 1664525u + 1013904223u;
+        byte = static_cast<char>(state >> 24);
+    }
+    return bytes;
+}
+
+class PullTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        hub_.set_config("gpt_oss");
+        hub_.add_file("tokenizer.json", R"({"model":{}})", false);
+        hub_.add_file("model.safetensors.index.json",
+                      R"({"weight_map":{"a":"model-00001-of-00002.safetensors",)"
+                      R"("b":"model-00002-of-00002.safetensors"}})",
+                      false);
+        hub_.add_file("model-00001-of-00002.safetensors", shard1_, true);
+        hub_.add_file("model-00002-of-00002.safetensors", shard2_, true);
+        // Weight files that the engine never reads.
+        hub_.add_file("mtp.safetensors", pattern(5000, 3), true);
+        hub_.add_file("original/model.safetensors", pattern(7000, 4), true);
+        hub_.add_file("docs/read me.txt", "spaces in the name\n", false);
+        hub_.add_file("empty.txt", "", false);
+    }
+
+    hub::PullOptions options() const {
+        hub::PullOptions options;
+        options.models_dir = dir_.path();
+        options.hub.endpoint = hub_.endpoint();
+        options.retry_delay = std::chrono::milliseconds(1);
+        options.free_bytes = [](const fs::path&) { return std::uint64_t{1} << 50; };
+        return options;
+    }
+
+    hub::ModelRef ref() const {
+        auto parsed = hub::parse_model_ref(FakeHub::kRepo);
+        EXPECT_TRUE(parsed);
+        return *parsed;
+    }
+
+    fs::path folder() const { return dir_.path() / "tiny-model"; }
+
+    std::string read(const std::string& relative) const {
+        auto text = read_text_file(folder() / relative);
+        EXPECT_TRUE(text) << relative;
+        return text.value_or("");
+    }
+
+    FakeHub hub_;
+    TempDir dir_;
+    RecordingReporter reporter_;
+    const std::string shard1_ = pattern(300'000, 1);
+    const std::string shard2_ = pattern(200'001, 2);
+};
+
+TEST_F(PullTest, DownloadsTheFilesThatTheEngineReads) {
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(result->folder, folder());
+    EXPECT_EQ(result->family, ModelFamily::GptOss);
+    EXPECT_EQ(result->commit, FakeHub::kCommit);
+    EXPECT_EQ(result->downloaded_files, 7u);
+    EXPECT_TRUE(result->weights_changed);
+
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
+    EXPECT_EQ(read("docs/read me.txt"), "spaces in the name\n");
+    EXPECT_TRUE(fs::exists(folder() / "empty.txt"));
+    EXPECT_EQ(fs::file_size(folder() / "empty.txt"), 0u);
+    EXPECT_FALSE(fs::exists(folder() / "mtp.safetensors"));
+    EXPECT_FALSE(fs::exists(folder() / "original"));
+    EXPECT_FALSE(fs::exists(folder() / "model-00001-of-00002.safetensors.part"));
+    EXPECT_TRUE(fs::exists(folder() / hub::kRecordName));
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 1);
+    EXPECT_EQ(hub_.downloads("mtp.safetensors"), 0);
+    EXPECT_TRUE(reporter_.has_line("skips 2 weight files")) << reporter_.all();
+    EXPECT_TRUE(reporter_.has_line("license apache-2.0")) << reporter_.all();
+}
+
+TEST_F(PullTest, DownloadsNothingTheSecondTime) {
+    ASSERT_TRUE(hub::pull_model(ref(), options(), reporter_));
+    RecordingReporter second;
+    auto again = hub::pull_model(ref(), options(), second);
+    ASSERT_TRUE(again) << again.error().describe();
+    EXPECT_EQ(again->downloaded_files, 0u);
+    EXPECT_FALSE(again->weights_changed);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 1);
+    EXPECT_TRUE(second.has_line("every file is there")) << second.all();
+    // The record vouches for the files, so the second pull reads none of them.
+    EXPECT_FALSE(second.has_line("already there")) << second.all();
+}
+
+TEST_F(PullTest, VerifyReadsEveryFileAgain) {
+    ASSERT_TRUE(hub::pull_model(ref(), options(), reporter_));
+    auto verify = options();
+    verify.verify = true;
+    RecordingReporter second;
+    auto again = hub::pull_model(ref(), verify, second);
+    ASSERT_TRUE(again) << again.error().describe();
+    EXPECT_EQ(again->downloaded_files, 0u);
+    EXPECT_TRUE(second.has_line("checks 7 files")) << second.all();
+}
+
+TEST_F(PullTest, ReplacesAFileWithOtherBytes) {
+    ASSERT_TRUE(hub::pull_model(ref(), options(), reporter_));
+    // Same size, other bytes: the time changes, so the record no longer vouches for it.
+    std::string broken = shard2_;
+    broken[1000] = static_cast<char>(broken[1000] ^ 1);
+    ASSERT_TRUE(write_text_file(folder() / "model-00002-of-00002.safetensors", broken));
+    RecordingReporter second;
+    auto again = hub::pull_model(ref(), options(), second);
+    ASSERT_TRUE(again) << again.error().describe();
+    EXPECT_EQ(again->downloaded_files, 1u);
+    EXPECT_TRUE(again->weights_changed);
+    EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
+    EXPECT_TRUE(second.has_line("checksum differs")) << second.all();
+}
+
+TEST_F(PullTest, ContinuesAPartFile) {
+    fs::create_directories(folder());
+    const std::size_t half = shard1_.size() / 2;
+    ASSERT_TRUE(write_text_file(folder() / "model-00001-of-00002.safetensors.part",
+                                shard1_.substr(0, half)));
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    const auto ranges = hub_.ranges();
+    EXPECT_NE(std::ranges::find(ranges, std::format("bytes={}-", half)), ranges.end());
+    EXPECT_TRUE(reporter_.has_line("more are in part files")) << reporter_.all();
+}
+
+TEST_F(PullTest, StartsAgainWhenTheServerIgnoresTheRange) {
+    fs::create_directories(folder());
+    ASSERT_TRUE(write_text_file(folder() / "model-00001-of-00002.safetensors.part",
+                                shard1_.substr(0, 1000)));
+    hub_.ignore_range = true;
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+}
+
+TEST_F(PullTest, StartsAgainWhenThePartFileHoldsWrongBytes) {
+    fs::create_directories(folder());
+    ASSERT_TRUE(write_text_file(folder() / "model-00001-of-00002.safetensors.part",
+                                std::string(1000, 'x')));
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_TRUE(reporter_.has_line("checksum")) << reporter_.all();
+}
+
+TEST_F(PullTest, StartsAgainWhenThePartFileIsTooLarge) {
+    // A part file of another version of the file. The progress never passes the total.
+    fs::create_directories(folder());
+    ASSERT_TRUE(write_text_file(folder() / "model-00002-of-00002.safetensors.part",
+                                std::string(shard2_.size() + 10, 'x')));
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
+    EXPECT_FALSE(reporter_.has_line("more are in part files")) << reporter_.all();
+}
+
+TEST_F(PullTest, RefusesBytesWithTheWrongChecksum) {
+    hub_.corrupt = true;
+    auto opts = options();
+    opts.attempts = 2;
+    auto result = hub::pull_model(ref(), opts, reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message.find("checksum"), std::string::npos)
+        << result.error().describe();
+    EXPECT_FALSE(fs::exists(folder() / "model-00001-of-00002.safetensors"));
+    EXPECT_FALSE(fs::exists(folder() / "model-00002-of-00002.safetensors"));
+}
+
+TEST_F(PullTest, TriesAgainAfterAServerError) {
+    hub_.failures_left = 2;
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
+    EXPECT_TRUE(reporter_.has_line("HTTP 503")) << reporter_.all();
+}
+
+TEST_F(PullTest, ContinuesAfterABrokenTransfer) {
+    hub_.cut_after = 50'000;
+    auto opts = options();
+    opts.jobs = 1;
+    auto result = hub::pull_model(ref(), opts, reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_EQ(read("model-00002-of-00002.safetensors"), shard2_);
+    const auto ranges = hub_.ranges();
+    EXPECT_NE(std::ranges::find(ranges, "bytes=50000-"), ranges.end()) << reporter_.all();
+}
+
+TEST_F(PullTest, SendsTheTokenToTheHubButNotToTheStorage) {
+    hub_.required_token = "hf_secret";
+    auto opts = options();
+    opts.hub.token = "hf_secret";
+    auto result = hub::pull_model(ref(), opts, reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    for (const std::string& header : hub_.hub_auth()) {
+        EXPECT_EQ(header, "Bearer hf_secret");
+    }
+    ASSERT_FALSE(hub_.storage_auth().empty());
+    for (const std::string& header : hub_.storage_auth()) {
+        EXPECT_EQ(header, "");
+    }
+}
+
+TEST_F(PullTest, ExplainsTheTokenAfterARefusal) {
+    hub_.required_token = "hf_secret";
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message.find("HF_TOKEN"), std::string::npos)
+        << result.error().describe();
+    EXPECT_NE(result.error().message.find("401"), std::string::npos);
+}
+
+TEST_F(PullTest, StopsBeforeTheWeightsForAnotherModelFamily) {
+    hub_.set_config("llama");
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
+    EXPECT_NE(result.error().message.find("\"llama\""), std::string::npos);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
+    EXPECT_FALSE(fs::exists(folder()));
+}
+
+TEST_F(PullTest, StopsWhenTheSsdIsTooSmall) {
+    auto opts = options();
+    opts.free_bytes = [](const fs::path&) { return std::uint64_t{1000}; };
+    auto result = hub::pull_model(ref(), opts, reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::OutOfMemory);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
+}
+
+TEST_F(PullTest, ReadsAFileListInPages) {
+    hub_.page_size = 2;
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(result->downloaded_files, 7u);
+}
+
+TEST_F(PullTest, RefusesAFilePathOutsideTheFolder) {
+    hub_.add_file("../outside.txt", "x", false);
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().message.find("../outside.txt"), std::string::npos);
+    EXPECT_FALSE(fs::exists(dir_.path() / "outside.txt"));
+}
+
+} // namespace
+} // namespace macinfer::test

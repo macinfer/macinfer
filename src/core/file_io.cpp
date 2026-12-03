@@ -35,6 +35,15 @@ Result<File> File::create(const std::filesystem::path& path) {
     return File(fd, path);
 }
 
+Result<File> File::open_write(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return fail(ErrorCode::Io, "cannot open {} for writing: {}", path.string(),
+                    errno_text(errno));
+    }
+    return File(fd, path);
+}
+
 File::File(File&& other) noexcept : fd_(other.fd_), path_(std::move(other.path_)) {
     other.fd_ = -1;
 }

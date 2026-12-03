@@ -51,6 +51,30 @@ The table lists release-build speeds on an Apple M5 Pro (24 GB RAM, macOS 27.2.1
 
 `gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731` run on the GPU with dynamic memory return when other apps need RAM. Pass `--help` to `macinfer` to list all commands and flags.
 
+## Download models with `macinfer pull`
+
+`macinfer pull` downloads a model from Hugging Face, checks every file, and repacks it. Builds from the `main` branch have the command. Each line below is one complete setup:
+
+```bash
+macinfer pull inkling-2-mini
+macinfer pull gpt-oss-20b
+macinfer pull deepseek-v4-flash-0731
+```
+
+Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run.
+
+The pull works in this order:
+
+1. It puts the folder in `--dir`, else in `$MACINFER_MODELS_DIR`, else in `~/.macinfer/models`.
+2. It skips weight files that MacInfer does not read. For `gpt-oss-20b`, it downloads 13.8 GB of the 41.3 GB repo.
+3. It makes sure that the SSD has space for the download and the repack.
+4. It compares the SHA-256 or git checksum of each file with the list of Hugging Face.
+5. It runs `macinfer-repack`, then prints the command that starts the model.
+
+If a download stops, run the same command again. Files that finished stay, and `.part` files continue where they stopped. A second pull of a complete folder reads nothing. Add `--verify` to read every file again. Add `--no-repack` to download only.
+
+For a gated or private repo, accept its terms on its Hugging Face page and set `HF_TOKEN` to an access token. To use a mirror of Hugging Face, set `HF_ENDPOINT`, for example `HF_ENDPOINT=https://hf-mirror.com`.
+
 ## Local API server
 
 `macinfer serve` exposes the Anthropic Messages API (`POST /v1/messages`) on `127.0.0.1:8740` for `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.

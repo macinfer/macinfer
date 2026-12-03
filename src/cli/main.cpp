@@ -11,6 +11,8 @@
 //   macinfer generate <model_dir> <prompt> [options] text for one prompt (options: see usage)
 //   macinfer chat <model_dir> [options]             a conversation with DeepSeek-V4 or Inkling
 //   macinfer serve [<model_dir>] [options]          the Anthropic Messages API for DeepSeek-V4
+//   macinfer models [--dir <models_dir>] [--json]   the model families and the model folders
+//   macinfer pull [<model>] [options]               a model from Hugging Face, checked and repacked
 //
 // generate runs the whole text path: the chat prompt, sampling, the streamed answer, the
 // statistics and the profile. The model folder's config.json picks the model: gpt-oss with
@@ -23,9 +25,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <editline/readline.h>
 #include <filesystem>
 #include <format>
@@ -37,21 +44,27 @@
 #include <print>
 #include <random>
 #include <span>
+#include <spawn.h>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 #include "core/chip_specs.hpp"
 #include "core/file_io.hpp"
+#include "core/metallib_path.hpp"
 #include "core/safetensors.hpp"
 #include "core/version.hpp"
 #include "experts/expert_file.hpp"
+#include "experts/repack.hpp"
 #include "generate/conversation.hpp"
 #include "generate/generation_config.hpp"
 #include "generate/inkling2_conversation.hpp"
 #include "generate/session.hpp"
 #include "generate/state_slots.hpp"
+#include "hub/catalog.hpp"
+#include "hub/pull.hpp"
 #include "metal/device.hpp"
 #include "metal/foundation.hpp"
 #include "model/deepseek_v4/runner.hpp"
@@ -70,6 +83,9 @@
 #include "tokenizer/chat_format.hpp"
 #include "tokenizer/deepseek_chat.hpp"
 #include "tokenizer/inkling2_chat.hpp"
+
+// The environment of this process, for the macinfer-repack child of `macinfer pull`.
+extern char** environ;
 
 namespace {
 
@@ -119,6 +135,8 @@ void print_usage() {
                  "[--prefetch-guesses <N>] [--prefill-chunk <N>]\n"
                  "        [--fixed-cache] [--trace <out.jsonl>]\n"
                  "  macinfer models [--dir <models_dir>] [--json]\n"
+                 "  macinfer pull [<model>] [--dir <models_dir>] [--no-repack] [--verify] "
+                 "[--jobs <N>]\n"
                  "serve listens on 127.0.0.1 (port 8740 by default) and answers POST /v1/messages "
                  "of the Anthropic API.\n"
                  "Its control API under /macinfer/v1/ gives the status (GET status, GET events) "
@@ -152,8 +170,14 @@ void print_usage() {
                  "server is DeepSeek-V4's.\n"
                  "models lists the model families that serve runs, whether each thinks by "
                  "default, its efforts and\ndefault context, and the model folders in --dir (or "
-                 "$MACINFER_MODELS_DIR): the family of each,\nwhether serve runs it, whether it "
-                 "is repacked, and its longest context.\n"
+                 "$MACINFER_MODELS_DIR, or ~/.macinfer/models): the\nfamily of each, whether "
+                 "serve runs it, whether it is repacked, and its longest context.\n"
+                 "pull downloads a model from Hugging Face into --dir (or $MACINFER_MODELS_DIR, "
+                 "or ~/.macinfer/models),\nchecks the checksum of every file and runs "
+                 "macinfer-repack. <model> is a name that `macinfer pull` lists,\nor a repo id "
+                 "owner/name[@revision]. A break leaves .part files, and the next pull "
+                 "continues them.\n--verify reads every file again. HF_TOKEN is a token for "
+                 "gated repos, and HF_ENDPOINT a mirror of\nHugging Face.\n"
                  "--json prints one JSON object, for an app.\n"
                  "generate takes the same DeepSeek-V4 options, with --prompt-file, --raw and "
                  "--show-reasoning.\n"
@@ -1278,10 +1302,26 @@ std::string slot_key(const std::filesystem::path& dir) {
     return std::format("deepseek-v4-{:016x}", hash);
 }
 
+// The folder of model folders: --dir, or else $MACINFER_MODELS_DIR, or else ~/.macinfer/models,
+// the folder that `macinfer pull` fills by default. Empty when HOME is not set.
+std::filesystem::path models_dir(const std::vector<std::string>& args) {
+    if (auto chosen = flag_value(args, "--dir")) {
+        return *chosen;
+    }
+    if (const char* from_env = std::getenv("MACINFER_MODELS_DIR");
+        from_env != nullptr && *from_env != '\0') {
+        return from_env;
+    }
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+        return std::filesystem::path(home) / ".macinfer" / "models";
+    }
+    return {};
+}
+
 // The model families that serve runs, and the model folders in a folder (server/catalog.hpp),
-// for an app that must not keep its own list of them. The folder is --dir, or else
-// $MACINFER_MODELS_DIR. Without either, the list of folders is empty. --json prints one JSON
-// object, and without it a table.
+// for an app that must not keep its own list of them. The folder is models_dir(). When none of
+// its three places names a folder that exists, the list of folders is empty. --json prints one
+// JSON object, and without it a table.
 int cmd_models(const std::vector<std::string>& args) {
     static constexpr std::array<std::string_view, 1> kWithValue = {"--dir"};
     static constexpr std::array<std::string_view, 1> kAlone = {"--json"};
@@ -1297,12 +1337,13 @@ int cmd_models(const std::vector<std::string>& args) {
                      positional->front());
         return 2;
     }
-    std::filesystem::path dir;
-    if (auto chosen = flag_value(args, "--dir")) {
-        dir = *chosen;
-    } else if (const char* from_env = std::getenv("MACINFER_MODELS_DIR");
-               from_env != nullptr && *from_env != '\0') {
-        dir = from_env;
+    std::filesystem::path dir = models_dir(args);
+    // The default folder exists only after the first pull. Before that, no folder is listed.
+    const char* from_env = std::getenv("MACINFER_MODELS_DIR");
+    const bool named =
+        flag_value(args, "--dir").has_value() || (from_env != nullptr && *from_env != '\0');
+    if (std::error_code error; !named && !std::filesystem::is_directory(dir, error)) {
+        dir.clear();
     }
     std::vector<server::ModelFolder> folders;
     if (!dir.empty()) {
@@ -1356,8 +1397,8 @@ int cmd_models(const std::vector<std::string>& args) {
     print_rows(rows);
     std::println("");
     if (dir.empty()) {
-        std::println("model folders: none listed; pass --dir <models_dir> or set "
-                     "MACINFER_MODELS_DIR");
+        std::println("model folders: none listed; pass --dir <models_dir>, set "
+                     "MACINFER_MODELS_DIR, or run macinfer pull");
         return 0;
     }
     if (folders.empty()) {
@@ -1373,6 +1414,221 @@ int cmd_models(const std::vector<std::string>& args) {
                         folder.max_context ? std::to_string(*folder.max_context) : "unknown"});
     }
     print_rows(rows);
+    return 0;
+}
+
+// Prints what a pull does. On a terminal, the progress is one line that rewrites itself. In a
+// pipe, for an app that reads the output, a progress line goes out every 10 seconds.
+class PullPrinter : public hub::PullReporter {
+public:
+    PullPrinter() : terminal_(isatty(STDOUT_FILENO) != 0) {}
+
+    void line(std::string_view text) override {
+        clear();
+        std::println("{}", text);
+    }
+
+    void progress(std::uint64_t done, std::uint64_t total) override {
+        const auto now = std::chrono::steady_clock::now();
+        if (total != total_) {
+            // A new phase: the check of old files, or the download.
+            total_ = total;
+            start_ = now;
+            start_done_ = done;
+            last_print_ = now;
+        }
+        if (done < start_done_) {
+            // A file started again at byte 0, so the count went down.
+            start_ = now;
+            start_done_ = done;
+        }
+        const double seconds = std::chrono::duration<double>(now - start_).count();
+        const double rate = seconds > 0 ? static_cast<double>(done - start_done_) / seconds : 0;
+        std::string text = std::format("  {:.2f} of {:.2f} GB", gb(done), gb(total));
+        if (rate > 0 && seconds >= 2 && done <= total) {
+            const auto left = static_cast<long>(static_cast<double>(total - done) / rate);
+            text += std::format(", {:.0f} MB/s, {}m{:02}s left", rate / 1e6, left / 60, left % 60);
+        }
+        if (terminal_) {
+            std::print("\r\033[K{}", text);
+            std::fflush(stdout);
+            shown_ = true;
+        } else if (now - last_print_ >= std::chrono::seconds(10)) {
+            std::println("{}", text);
+            last_print_ = now;
+        }
+    }
+
+    // Ends the progress line, so the next output starts on a line of its own.
+    void clear() {
+        if (shown_) {
+            std::print("\r\033[K");
+            shown_ = false;
+        }
+    }
+
+private:
+    bool terminal_;
+    bool shown_ = false;
+    std::uint64_t total_ = 0;
+    std::uint64_t start_done_ = 0;
+    std::chrono::steady_clock::time_point start_{};
+    std::chrono::steady_clock::time_point last_print_{};
+};
+
+// A path as a shell word: in single quotes when it holds a character that a shell reads.
+std::string shell_word(const std::string& text) {
+    const bool plain = std::ranges::all_of(text, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '/' || c == '.' ||
+               c == '_' || c == '-' || c == '~' || c == '+';
+    });
+    if (plain && !text.empty()) {
+        return text;
+    }
+    std::string quoted = "'";
+    for (const char c : text) {
+        quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    }
+    return quoted + "'";
+}
+
+// The macinfer-repack program: $MACINFER_REPACK, or the one next to this program (the install
+// and Homebrew layout), or the one of the build folder, or else a name for the PATH.
+std::filesystem::path repack_program() {
+    if (const char* from_env = std::getenv("MACINFER_REPACK");
+        from_env != nullptr && *from_env != '\0') {
+        return from_env;
+    }
+    const std::filesystem::path dir = current_executable_dir();
+    if (!dir.empty()) {
+        // build/<preset>/src/cli/macinfer and build/<preset>/tools/repack/macinfer-repack.
+        for (const auto& candidate : {dir / "macinfer-repack",
+                                      dir / ".." / ".." / "tools" / "repack" / "macinfer-repack"}) {
+            if (std::error_code error; std::filesystem::is_regular_file(candidate, error)) {
+                return candidate.lexically_normal();
+            }
+        }
+    }
+    return "macinfer-repack";
+}
+
+// Runs macinfer-repack on a folder. It prints its own progress to the same terminal or pipe.
+int run_repack(const std::filesystem::path& folder) {
+    const std::filesystem::path program = repack_program();
+    std::println("repack: {} {}", program.string(), folder.string());
+    std::fflush(stdout);
+    std::vector<std::string> words = {program.string(), folder.string()};
+    std::vector<char*> argv;
+    for (auto& word : words) {
+        argv.push_back(word.data());
+    }
+    argv.push_back(nullptr);
+    pid_t pid = -1;
+    // posix_spawnp() looks a name without a "/" up in the PATH.
+    if (const int error = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
+        error != 0) {
+        std::println(stderr,
+                     "error: cannot start {}: {}. Install it next to macinfer, or set "
+                     "MACINFER_REPACK.",
+                     program.string(), std::strerror(error));
+        return 1;
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::println(stderr,
+                     "error: macinfer-repack failed on {}. Run it again: it starts over "
+                     "and checks every byte.",
+                     folder.string());
+        return 1;
+    }
+    return 0;
+}
+
+// `macinfer pull <model>`: downloads a model folder from Hugging Face, checks the checksum of
+// every file, and repacks it (hub/pull.hpp, ADR-087). Without a model, it lists the names that
+// it knows.
+int cmd_pull(const std::vector<std::string>& args) {
+    // An app reads the lines through a pipe, so each line must go out when it is printed.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    static constexpr std::array<std::string_view, 2> kWithValue = {"--dir", "--jobs"};
+    static constexpr std::array<std::string_view, 2> kAlone = {"--no-repack", "--verify"};
+    std::vector<std::string> checked = {std::string()};
+    checked.insert(checked.end(), args.begin(), args.end());
+    const auto positional = positional_args(checked, kWithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    const std::filesystem::path dir = models_dir(args);
+    if (positional->empty()) {
+        std::println("models that pull knows by name (or pass a Hugging Face repo id, "
+                     "owner/name[@revision]):");
+        for (const hub::CatalogModel& model : hub::catalog_models()) {
+            std::println("  {:<24} {:<36} {:>6.1f} GB download, {:>6.1f} GB repack", model.id,
+                         model.repo, model.download_gb, model.repack_gb);
+        }
+        std::println("folder: {}",
+                     dir.empty() ? std::string("none (set HOME or pass --dir)") : dir.string());
+        return 0;
+    }
+    if (positional->size() > 1) {
+        std::println(stderr, "error: pull takes one model, got \"{}\" and \"{}\"", (*positional)[0],
+                     (*positional)[1]);
+        return 2;
+    }
+    if (dir.empty()) {
+        std::println(stderr, "error: no models folder: pass --dir <models_dir>");
+        return 2;
+    }
+    const auto jobs = number_flag(args, "--jobs", 4, 1, true);
+    if (!jobs) {
+        return 2;
+    }
+    auto ref = hub::parse_model_ref((*positional)[0]);
+    if (!ref) {
+        return report(ref.error());
+    }
+    const bool repack = !has_flag(args, "--no-repack");
+
+    hub::PullOptions options;
+    options.models_dir = dir;
+    options.hub = hub::hub_config_from_env();
+    options.verify = has_flag(args, "--verify");
+    options.count_repack = repack;
+    options.jobs = static_cast<int>(*jobs);
+    PullPrinter printer;
+    if (options.hub.endpoint != hub::kDefaultEndpoint) {
+        printer.line(std::format("mirror: {}", options.hub.endpoint));
+    }
+    auto pulled = hub::pull_model(*ref, options, printer);
+    printer.clear();
+    if (!pulled) {
+        // After a network failure, the next pull continues where this one stopped.
+        if (pulled.error().code == ErrorCode::Io || pulled.error().code == ErrorCode::Timeout) {
+            std::println(stderr, "Files that finished stay, and part files continue at the next "
+                                 "pull.");
+        }
+        return report(pulled.error());
+    }
+    const std::filesystem::path& folder = pulled->folder;
+    // A repack is due when there is none, or when the weights changed under an old one.
+    const bool due = pulled->weights_changed || !experts::is_repacked(folder / "macinfer");
+    if (repack && due) {
+        if (const int code = run_repack(folder); code != 0) {
+            return code;
+        }
+    } else if (due) {
+        std::println("repack later with: macinfer-repack {}", shell_word(folder.string()));
+    } else {
+        std::println("the repack in {} is up to date", (folder / "macinfer").string());
+    }
+    // gpt-oss runs one prompt at a time. The other families also chat.
+    if (pulled->family == ModelFamily::GptOss) {
+        std::println("run: macinfer generate {} \"Hello\"", shell_word(folder.string()));
+    } else {
+        std::println("run: macinfer chat {}", shell_word(folder.string()));
+    }
     return 0;
 }
 
@@ -1966,6 +2222,9 @@ int main(int argc, char** argv) {
     }
     if (command == "models") {
         return cmd_models(args);
+    }
+    if (command == "pull") {
+        return cmd_pull(args);
     }
     print_usage();
     return 2;

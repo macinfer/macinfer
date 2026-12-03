@@ -119,6 +119,11 @@ if(TARGET macinfer)
   add_dependencies(macinfer_tests macinfer)
 endif()
 
+# The tests of `macinfer pull` start macinfer, which starts macinfer-repack for the repack.
+if(TARGET macinfer AND TARGET macinfer-repack)
+  target_sources(macinfer_tests PRIVATE cli/pull_command_test.cpp)
+endif()
+
 include(GoogleTest)
 # PRE_TEST: ctest lists the tests when it runs, not when the program builds.
 gtest_discover_tests(macinfer_tests DISCOVERY_MODE PRE_TEST)

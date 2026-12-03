@@ -13,9 +13,9 @@ After ADR-083, each new Claude Code conversation read its whole prompt: 13,410 t
 
 ## Decision
 
-1. Both request parsers leave out a text block of `system` that starts with "x-anthropic-billing-header:". The other blocks keep their order.
+1. Both request parsers remove a leading "x-anthropic-billing-header:" line from `system` (in a text block or a plain string). If a block holds only that line, the block stays out. If real instructions follow after a newline, those instructions stay.
 2. The line is for the billing of Anthropic's API, not for the model, so the answers do not need it.
-3. The tests `AnthropicRequest.LeavesTheBillingBlockOutOfTheSystemPrompt` and `Inkling2Request.LeavesTheBillingBlockOutOfTheSystemMessage` give two billing lines and expect the same system text.
+3. The tests `AnthropicRequest.LeavesTheBillingBlockOutOfTheSystemPrompt` and `Inkling2Request.LeavesTheBillingBlockOutOfTheSystemMessage` check both billing lines, a billing-only system prompt, and a multi-line block.
 
 ## Alternatives Considered
 
@@ -33,6 +33,6 @@ The runs used the M5 Pro (24 GB) on 2026-12-03, with macOS 27.2.1 and Xcode 27.3
 | DeepSeek-V4-Flash | 93.2 s, 11,941 tokens read | 14.6 to 16.2 s, 1,673 tokens read, 10,240 reused |
 
 - The checkpoint is at the end of the last piece of 2,048 tokens before the end of the tools (ADR-061). So a new conversation reads up to 2,047 tokens of the system prompt again.
-- With Inkling-2-Mini, the system message of Claude Code comes after the first user turn (ADR-083), so each new conversation reads it again. With DeepSeek-V4, its text is part of the system prompt.
+- With Inkling-2-Mini, the system message of Claude Code comes after the first user turn (ADR-083), so each new conversation reads it again. With DeepSeek-V4, its text sits in the system prompt before the tool list. So a new conversation in another directory or with a changed git status reads the tool list again.
 - After Inkling-2-Mini loaded a deferred tool (ADR-084), new conversations still reused 10,240 tokens, in 8.5 and 7.9 s.
 - A client that puts other changing text into the system prompt still gets a full read. Only the billing block of Claude Code has a rule.

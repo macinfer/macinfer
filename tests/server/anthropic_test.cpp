@@ -203,6 +203,32 @@ TEST(AnthropicRequest, WritesReferencedToolsWhereTheReferenceStands) {
                               "\n</functions>\n\nDone.\n\n[Unknown tool Missing]");
     auto prompt = tokenizer::render_deepseek_v4(request->messages, request->chat);
     ASSERT_TRUE(prompt) << prompt.error().describe();
+
+    // The next turn keeps the same tool reference, so its prompt starts with this turn's prompt.
+    auto next = parse_messages_request(R"({
+      "max_tokens": 10,
+      "tools": [
+        {"name": "bash", "description": "Run a command.", "input_schema": {"type": "object"}},
+        {"name": "ToolSearch", "description": "Find tools.", "input_schema": {"type": "object"}},
+        {"name": "CronList", "description": "List jobs.", "defer_loading": true,
+         "input_schema": {"type": "object", "properties": {}}}],
+      "messages": [
+        {"role": "user", "content": "List the jobs."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1_0",
+          "name": "ToolSearch", "input": {"query": "select:CronList,bash"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1_0",
+          "content": [{"type": "tool_reference", "tool_name": "CronList"},
+                      {"type": "tool_reference", "tool_name": "bash"},
+                      {"type": "text", "text": "Done."},
+                      {"type": "tool_reference", "tool_name": "Missing"}]}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_2_0",
+          "name": "CronList", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2_0",
+          "content": "No jobs."}]}]})");
+    ASSERT_TRUE(next) << next.error().message;
+    auto next_prompt = tokenizer::render_deepseek_v4(next->messages, next->chat);
+    ASSERT_TRUE(next_prompt) << next_prompt.error().describe();
+    EXPECT_TRUE(next_prompt->starts_with(*prompt)) << *prompt << "\n---\n" << *next_prompt;
 }
 
 // Claude Code starts its system prompt with a billing block whose text changes from one
@@ -223,6 +249,65 @@ TEST(AnthropicRequest, LeavesTheBillingBlockOutOfTheSystemPrompt) {
         system_of("x-anthropic-billing-header: cc_version=2.1.329.0a6; cc_entrypoint=sdk-cli;"),
         "One.");
     EXPECT_EQ(system_of("Zero."), "Zero.\n\nOne.") << "other blocks stay";
+
+    // A billing-only system prompt leaves no empty system message.
+    auto only_billing = parse_messages_request(R"({"max_tokens": 10,
+      "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.329.56c;"}],
+      "messages": [{"role": "user", "content": "a"}]})");
+    ASSERT_TRUE(only_billing) << only_billing.error().message;
+    ASSERT_EQ(only_billing->messages.size(), 1U);
+    EXPECT_EQ(only_billing->messages[0].role, Role::User);
+
+    // If real instructions follow the billing line in the same block or string, only the first
+    // line leaves.
+    auto multiline = parse_messages_request(R"({"max_tokens": 10,
+      "system": [{"type": "text", "text": "x-anthropic-billing-header: v1\n\nKeep this."}],
+      "messages": [{"role": "user", "content": "a"}]})");
+    ASSERT_TRUE(multiline) << multiline.error().message;
+    ASSERT_EQ(multiline->messages.size(), 2U);
+    EXPECT_EQ(multiline->messages[0].content, "Keep this.");
+
+    auto plain_string = parse_messages_request(R"({"max_tokens": 10,
+      "system": "x-anthropic-billing-header: v1\n\nKeep this too.",
+      "messages": [{"role": "user", "content": "a"}]})");
+    ASSERT_TRUE(plain_string) << plain_string.error().message;
+    ASSERT_EQ(plain_string->messages.size(), 2U);
+    EXPECT_EQ(plain_string->messages[0].content, "Keep this too.");
+}
+
+// Null or wrong-typed optional JSON fields never throw nlohmann::json::type_error out of
+// parse_messages_request(): valid requests keep working, and bad fields return 400.
+TEST(AnthropicRequest, HandlesNullAndWrongTypedOptionalFields) {
+    auto request = parse_messages_request(R"({
+      "max_tokens": 10,
+      "stream": null,
+      "thinking": {"type": null},
+      "system": [{"type": "text", "text": null}, {"type": null}, {"type": "text", "text": "Ok."}],
+      "tools": [
+        {"name": "bash", "defer_loading": null, "input_schema": {"type": "object"}},
+        {"name": "", "input_schema": {"type": "object"}}],
+      "messages": [
+        {"role": "user", "content": [
+          {"type": "tool_result", "tool_use_id": null,
+           "content": [{"type": "tool_reference", "tool_name": null},
+                       {"type": "text", "text": null},
+                       {"type": 123}]}]}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    ASSERT_EQ(request->messages.size(), 2U);
+    EXPECT_EQ(request->messages[0].tools.size(), 1U) << "null defer_loading stays loaded";
+    EXPECT_EQ(request->messages[1].blocks[0].text, "[Unknown tool ]\n\n\n\n[Unsupported ]");
+
+    for (const char* body : {
+             R"({"max_tokens": 5, "messages": [{"role": null, "content": "a"}]})",
+             R"({"max_tokens": 5, "output_config": {"effort": null},
+               "messages": [{"role": "user", "content": "a"}]})",
+             R"({"max_tokens": 5, "stop_sequences": 123,
+               "messages": [{"role": "user", "content": "a"}]})",
+         }) {
+        auto refused = parse_messages_request(body);
+        ASSERT_FALSE(refused) << body;
+        EXPECT_EQ(refused.error().status, 400);
+    }
 }
 
 TEST(AnthropicRequest, RefusesWhatItCannotServe) {

@@ -50,6 +50,24 @@ TEST(Inkling2ChatFormat, EffortText) {
     EXPECT_FALSE(inkling2_effort_text(""));
 }
 
+TEST(Inkling2ChatFormat, ToolSpec) {
+    const auto direct = inkling2_tool_spec(
+        R"({"name": "get_time", "parameters": {"type": "object", "properties": {}}, "description": "Read the clock."})");
+    ASSERT_TRUE(direct) << direct.error().describe();
+    EXPECT_EQ(*direct, R"({"description":"Read the clock.","name":"get_time",)"
+                       R"("parameters":{"properties":{},"type":"object"},"type":"function"})");
+
+    const auto wrapped = inkling2_tool_spec(
+        R"({"type": "function", "function": {"name": "ping", "description": null}})");
+    ASSERT_TRUE(wrapped) << wrapped.error().describe();
+    EXPECT_EQ(*wrapped, R"({"description":"","name":"ping","parameters":{},"type":"function"})");
+
+    EXPECT_EQ(inkling2_tool_spec("not json").error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(inkling2_tool_spec("[1]").error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(inkling2_tool_spec("{}").error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(inkling2_tool_spec(R"({"name": 1})").error().code, ErrorCode::InvalidArgument);
+}
+
 TEST(Inkling2ChatFormat, RejectsWhatTheFormatCannotWrite) {
     const std::vector<ChatMessage> developer{{.role = Role::Developer, .content = "x"}};
     EXPECT_EQ(render_inkling2(developer, {}).error().code, ErrorCode::Unsupported);

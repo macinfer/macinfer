@@ -39,6 +39,7 @@ The runs used the M5 Pro (24 GB) on 2026-12-03, with macOS 27.2.1 and Xcode 27.3
 | Inkling-2-Mini | This ADR | CronList called, the right answer, 3 turns, 50.1 s |
 | DeepSeek-V4-Flash | This ADR | CronList called, the right answer, 3 turns, 252.3 s |
 
-- With Inkling-2-Mini, the request after the reference read the whole prompt again, in 20.9 s. Later requests read only their new part. New conversations after the load still started from the checkpoint of the system prompt (ADR-085).
+- With Inkling-2-Mini, each request that refers to a new deferred tool changes the tools' message at the start of the prompt and reads the whole prompt again (20.9 s in the CronList run). Later requests with the same tool set read only their new part. New conversations still started from the checkpoint of the system prompt (ADR-085).
+- With DeepSeek-V4-Flash, a request where every tool uses `defer_loading` leaves the system prompt without the `## Tools` instructions. Claude Code always sends non-deferred core tools, so it does not hit this case.
 - With DeepSeek-V4-Flash, the first request of the run took 233.6 s. The first request in ADR-083 took 93.2 s with the same configuration. Both came right after a server start, and the logs show no shrink of the cache. The cause is not known.
 - A keyword query of ToolSearch gives references too, so it takes the same path.

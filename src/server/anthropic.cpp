@@ -18,6 +18,38 @@ using Role = ChatMessage::Role;
 constexpr std::string_view kMessagePrefix = "msg_";
 constexpr std::string_view kToolPrefix = "toolu_";
 
+// Safe JSON field lookups. nlohmann::json::value() throws type_error when a key holds null or
+// another type, so request parsing reads optional fields through these helpers instead.
+std::string_view string_field(const Json& object, const char* key, std::string_view fallback = {}) {
+    if (!object.is_object()) {
+        return fallback;
+    }
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_string()) {
+        return fallback;
+    }
+    return it->get_ref<const std::string&>();
+}
+
+bool bool_field(const Json& object, const char* key, bool fallback = false) {
+    if (!object.is_object()) {
+        return fallback;
+    }
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_boolean()) {
+        return fallback;
+    }
+    return it->get<bool>();
+}
+
+const Json* field_ptr(const Json& object, const char* key) {
+    if (!object.is_object()) {
+        return nullptr;
+    }
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : &*it;
+}
+
 // A text or an array of text blocks, as `system` and tool results can be. A block that is not
 // text becomes "[Unsupported type]", and the blocks join with blank lines, as
 // render_message() of encoding_dsv4.py joins a tool result's parts.
@@ -35,8 +67,14 @@ std::string joined_text(const Json& content) {
             out += "\n\n";
         }
         first = false;
-        const std::string type = block.is_object() ? block.value("type", "") : "";
-        out += type == "text" ? block.value("text", "") : "[Unsupported " + type + "]";
+        const std::string_view type = string_field(block, "type");
+        if (type == "text") {
+            out += string_field(block, "text");
+        } else {
+            out += "[Unsupported ";
+            out += type;
+            out += ']';
+        }
     }
     return out;
 }
@@ -45,41 +83,84 @@ std::string joined_text(const Json& content) {
 // cc_version=2.1.329.56c; cc_entrypoint=sdk-cli;". The part after the version changes from
 // one conversation to the next. So a new conversation differs from the last one at its first
 // token, and the checkpoint after the system prompt (ADR-061) never serves it. The block is
-// for Anthropic's billing, not for the model, so it stays out of the prompt.
+// for Anthropic's billing, not for the model, so it stays out of the prompt. If real
+// instructions follow the billing line in the same block, only that first line leaves.
 constexpr std::string_view kBillingHeader = "x-anthropic-billing-header:";
 
+std::optional<std::string_view> strip_billing_header(std::string_view text) {
+    if (!text.starts_with(kBillingHeader)) {
+        return text;
+    }
+    const std::size_t newline = text.find('\n');
+    if (newline == std::string_view::npos) {
+        return std::nullopt;
+    }
+    std::string_view rest = text.substr(newline + 1);
+    while (!rest.empty() && (rest.front() == '\r' || rest.front() == '\n')) {
+        rest.remove_prefix(1);
+    }
+    if (rest.empty()) {
+        return std::nullopt;
+    }
+    return rest;
+}
+
 std::string system_text(const Json& system) {
+    if (system.is_string()) {
+        const auto kept = strip_billing_header(system.get_ref<const std::string&>());
+        return kept ? std::string(*kept) : std::string();
+    }
     if (!system.is_array()) {
-        return joined_text(system);
+        return {};
     }
-    Json kept = Json::array();
+    std::string out;
+    bool first = true;
     for (const Json& block : system) {
-        const bool billing = block.is_object() && block.value("type", "") == "text" &&
-                             block.value("text", "").starts_with(kBillingHeader);
-        if (!billing) {
-            kept.push_back(block);
+        const std::string_view type = string_field(block, "type");
+        if (type == "text") {
+            const auto kept = strip_billing_header(string_field(block, "text"));
+            if (!kept) {
+                continue;
+            }
+            if (!first) {
+                out += "\n\n";
+            }
+            first = false;
+            out += *kept;
+            continue;
         }
+        if (!first) {
+            out += "\n\n";
+        }
+        first = false;
+        out += "[Unsupported ";
+        out += type;
+        out += ']';
     }
-    return joined_text(kept);
+    return out;
 }
 
 // A tool of the request as DeepSeek-V4 shows it: the OpenAI function form with name,
 // description and parameters, as one line of Python's JSON. The API's own server tools have
 // no line.
 std::optional<std::string> function_line(const Json& tool) {
-    if (!tool.is_object() || !tool.contains("name") || !tool["name"].is_string()) {
+    const std::string_view name = string_field(tool, "name");
+    if (name.empty()) {
         return std::nullopt;
     }
-    if (tool.contains("type") && tool["type"] != "custom") {
+    if (const Json* type = field_ptr(tool, "type");
+        type != nullptr &&
+        (!type->is_string() || type->get_ref<const std::string&>() != "custom")) {
         return std::nullopt;
     }
     Json function = Json::object();
-    function["name"] = tool["name"];
-    if (tool.contains("description") && tool["description"].is_string()) {
-        function["description"] = tool["description"];
+    function["name"] = name;
+    if (const Json* description = field_ptr(tool, "description");
+        description != nullptr && description->is_string()) {
+        function["description"] = *description;
     }
-    if (tool.contains("input_schema")) {
-        function["parameters"] = tool["input_schema"];
+    if (const Json* schema = field_ptr(tool, "input_schema")) {
+        function["parameters"] = *schema;
     }
     return tokenizer::python_json(function);
 }
@@ -87,26 +168,44 @@ std::optional<std::string> function_line(const Json& tool) {
 // The line of a tool in the system prompt. A tool that the client marks for later
 // (defer_loading) is not there: its line comes where a tool result refers to it.
 std::optional<std::string> tool_line(const Json& tool) {
-    if (!tool.is_object() || tool.value("defer_loading", false)) {
+    if (!tool.is_object() || bool_field(tool, "defer_loading", false)) {
         return std::nullopt;
     }
     return function_line(tool);
 }
 
-// The line of each tool of the request by name, deferred tools too.
-using ToolLines = std::map<std::string, std::string, std::less<>>;
+// The line of each tool of the request by name, deferred tools too, built on first lookup so
+// requests without tool_reference blocks do not serialize deferred tools.
+class ToolLineLookup {
+public:
+    explicit ToolLineLookup(const Json* tools) : tools_(tools) {}
 
-ToolLines all_tool_lines(const Json& json) {
-    ToolLines lines;
-    if (json.contains("tools") && json["tools"].is_array()) {
-        for (const Json& tool : json["tools"]) {
-            if (auto line = function_line(tool)) {
-                lines.emplace(tool["name"].get<std::string>(), std::move(*line));
+    std::optional<std::string_view> find(std::string_view name) {
+        if (name.empty()) {
+            return std::nullopt;
+        }
+        if (!built_) {
+            built_ = true;
+            if (tools_ != nullptr && tools_->is_array()) {
+                for (const Json& tool : *tools_) {
+                    if (auto line = function_line(tool)) {
+                        lines_.emplace(std::string(string_field(tool, "name")), std::move(*line));
+                    }
+                }
             }
         }
+        const auto it = lines_.find(name);
+        if (it == lines_.end()) {
+            return std::nullopt;
+        }
+        return std::string_view(it->second);
     }
-    return lines;
-}
+
+private:
+    const Json* tools_ = nullptr;
+    bool built_ = false;
+    std::map<std::string, std::string, std::less<>> lines_;
+};
 
 // The text of a tool result. Claude Code's ToolSearch tool answers with tool_reference blocks,
 // and the client sends each referenced tool with defer_loading. The API puts the definition of
@@ -114,7 +213,7 @@ ToolLines all_tool_lines(const Json& json) {
 // row become one <functions> block with a <function>...</function> line for each tool, as the
 // description of ToolSearch says. Each line has the encoding of the tool list in the system
 // prompt. A result without references gives the same text as joined_text().
-std::string tool_result_text(const Json& content, const ToolLines& tools) {
+std::string tool_result_text(const Json& content, ToolLineLookup& tools) {
     if (!content.is_array()) {
         return joined_text(content);
     }
@@ -127,19 +226,25 @@ std::string tool_result_text(const Json& content, const ToolLines& tools) {
         }
     };
     for (const Json& block : content) {
-        const std::string type = block.is_object() ? block.value("type", "") : "";
+        const std::string_view type = string_field(block, "type");
         if (type == "tool_reference") {
-            const std::string name = block.value("tool_name", "");
-            if (const auto tool = tools.find(name); tool != tools.end()) {
-                functions += "\n<function>" + tool->second + "</function>";
+            const std::string_view name = string_field(block, "tool_name");
+            if (const auto tool = tools.find(name)) {
+                functions += "\n<function>";
+                functions += *tool;
+                functions += "</function>";
                 continue;
             }
             close_functions();
-            parts.push_back("[Unknown tool " + name + "]");
+            parts.push_back("[Unknown tool " + std::string(name) + "]");
             continue;
         }
         close_functions();
-        parts.push_back(type == "text" ? block.value("text", "") : "[Unsupported " + type + "]");
+        if (type == "text") {
+            parts.emplace_back(string_field(block, "text"));
+        } else {
+            parts.push_back("[Unsupported " + std::string(type) + "]");
+        }
     }
     close_functions();
     std::string out;
@@ -151,22 +256,27 @@ std::string tool_result_text(const Json& content, const ToolLines& tools) {
 
 // A user turn's content as blocks: text, tool results and the blocks that the format has no
 // place for.
-std::vector<ContentBlock> user_blocks(const Json& content, const ToolLines& tools) {
+std::vector<ContentBlock> user_blocks(const Json& content, ToolLineLookup& tools) {
     std::vector<ContentBlock> blocks;
     if (content.is_string()) {
         blocks.push_back({ContentBlock::Kind::Text, content.get<std::string>(), ""});
         return blocks;
     }
+    if (!content.is_array()) {
+        return blocks;
+    }
     for (const Json& block : content) {
-        const std::string type = block.is_object() ? block.value("type", "") : "";
+        const std::string_view type = string_field(block, "type");
         if (type == "text") {
-            blocks.push_back({ContentBlock::Kind::Text, block.value("text", ""), ""});
+            blocks.push_back(
+                {ContentBlock::Kind::Text, std::string(string_field(block, "text")), ""});
         } else if (type == "tool_result") {
+            const Json* result = field_ptr(block, "content");
             blocks.push_back({ContentBlock::Kind::ToolResult,
-                              tool_result_text(block.value("content", Json("")), tools),
-                              block.value("tool_use_id", "")});
+                              result != nullptr ? tool_result_text(*result, tools) : std::string(),
+                              std::string(string_field(block, "tool_use_id"))});
         } else {
-            blocks.push_back({ContentBlock::Kind::Unsupported, type, ""});
+            blocks.push_back({ContentBlock::Kind::Unsupported, std::string(type), ""});
         }
     }
     return blocks;
@@ -239,7 +349,7 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         return std::unexpected(max_tokens.error());
     }
     request.max_tokens = *max_tokens;
-    request.stream = json.value("stream", false);
+    request.stream = bool_field(json, "stream", false);
     for (const char* field : {"temperature", "top_p"}) {
         if (json.contains(field) && !json[field].is_null()) {
             if (!json[field].is_number() || json[field].get<double>() < 0) {
@@ -250,25 +360,32 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
                 json[field].get<double>();
         }
     }
-    if (json.contains("stop_sequences")) {
-        for (const Json& stop : json["stop_sequences"]) {
-            if (!stop.is_string() || stop.get<std::string>().empty()) {
+    if (const Json* stops = field_ptr(json, "stop_sequences")) {
+        if (!stops->is_null()) {
+            if (!stops->is_array()) {
                 return std::unexpected(invalid_request("stop_sequences: non-empty strings"));
             }
-            request.stop_sequences.push_back(stop.get<std::string>());
+            for (const Json& stop : *stops) {
+                if (!stop.is_string() || stop.get_ref<const std::string&>().empty()) {
+                    return std::unexpected(invalid_request("stop_sequences: non-empty strings"));
+                }
+                request.stop_sequences.push_back(stop.get<std::string>());
+            }
         }
     }
 
     // Thinking mode and its effort. DeepSeek-V4 has three efforts: medium becomes high.
-    if (json.contains("thinking") && json["thinking"].is_object()) {
-        const std::string type = json["thinking"].value("type", "disabled");
+    if (const Json* thinking = field_ptr(json, "thinking");
+        thinking != nullptr && thinking->is_object()) {
+        const std::string_view type = string_field(*thinking, "type", "disabled");
         request.chat.thinking = type == "enabled" || type == "adaptive";
     }
-    if (json.contains("output_config") && json["output_config"].is_object() &&
-        json["output_config"].contains("effort")) {
-        const std::string effort = json["output_config"].value("effort", "");
+    if (const Json* output_config = field_ptr(json, "output_config");
+        output_config != nullptr && output_config->is_object() &&
+        output_config->contains("effort")) {
+        const std::string_view effort = string_field(*output_config, "effort");
         if (effort == "low" || effort == "high" || effort == "max") {
-            request.chat.reasoning_effort = effort;
+            request.chat.reasoning_effort = std::string(effort);
         } else if (effort == "medium") {
             request.chat.reasoning_effort = "high";
         } else {
@@ -280,10 +397,15 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
     // reads only the new part of each request.
     request.chat.drop_thinking = false;
 
-    const ToolLines tools = all_tool_lines(json);
+    const Json* tools_json = field_ptr(json, "tools");
+    ToolLineLookup tools(tools_json);
     ChatMessage system{.role = Role::System};
-    if (json.contains("system")) {
-        system.content = system_text(json["system"]);
+    if (const Json* system_field = field_ptr(json, "system")) {
+        system.content = system_text(*system_field);
+    }
+    const Json* messages_json = field_ptr(json, "messages");
+    if (messages_json == nullptr || !messages_json->is_array() || messages_json->empty()) {
+        return std::unexpected(invalid_request("messages: a non-empty array"));
     }
     // Claude Code sends a part of its system prompt as a message with the role "system" after
     // the first user turn. The DeepSeek-V4 format has one system prompt, at the start:
@@ -291,19 +413,18 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
     // system message follows. So the text of each such message joins the system prompt.
     // Claude Code sends the same text in every request, so the prompt still grows only at its
     // end, and the server reads only the new part.
-    if (json.contains("messages") && json["messages"].is_array()) {
-        for (const Json& message : json["messages"]) {
-            if (!message.is_object() || message.value("role", "") != "system") {
-                continue;
-            }
-            const std::string text = joined_text(message.value("content", Json("")));
-            if (!text.empty()) {
-                system.content += system.content.empty() ? text : "\n\n" + text;
-            }
+    for (const Json& message : *messages_json) {
+        if (string_field(message, "role") != "system") {
+            continue;
+        }
+        const Json* content = field_ptr(message, "content");
+        const std::string text = content != nullptr ? joined_text(*content) : std::string();
+        if (!text.empty()) {
+            system.content += system.content.empty() ? text : "\n\n" + text;
         }
     }
-    if (json.contains("tools") && json["tools"].is_array()) {
-        for (const Json& tool : json["tools"]) {
+    if (tools_json != nullptr && tools_json->is_array()) {
+        for (const Json& tool : *tools_json) {
             if (auto line = tool_line(tool)) {
                 system.tools.push_back(std::move(*line));
             }
@@ -314,14 +435,13 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         request.answer_keys.emplace_back();
     }
 
-    if (!json.contains("messages") || !json["messages"].is_array() || json["messages"].empty()) {
-        return std::unexpected(invalid_request("messages: a non-empty array"));
-    }
-    for (const Json& message : json["messages"]) {
-        const std::string role = message.is_object() ? message.value("role", "") : "";
-        const Json content = message.is_object() ? message.value("content", Json("")) : Json("");
+    for (const Json& message : *messages_json) {
+        const std::string_view role = string_field(message, "role");
+        const Json* content = field_ptr(message, "content");
         if (role == "user") {
-            auto blocks = user_blocks(content, tools);
+            auto blocks = content != nullptr
+                              ? user_blocks(*content, tools)
+                              : std::vector<ContentBlock>{{ContentBlock::Kind::Text, "", ""}};
             // User turns in a row become one, as merge_tool_messages() does.
             if (!request.messages.empty() && request.messages.back().role == Role::User) {
                 auto& turn = request.messages.back().blocks;
@@ -346,26 +466,30 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         ChatMessage turn{.role = Role::Assistant};
         std::string signature;
         std::vector<std::string> tool_ids;
-        if (content.is_string()) {
-            turn.content = content.get<std::string>();
+        if (content != nullptr && content->is_string()) {
+            turn.content = content->get<std::string>();
         }
-        for (const Json& block : content.is_array() ? content : Json::array()) {
-            const std::string type = block.is_object() ? block.value("type", "") : "";
-            if (type == "thinking") {
-                turn.thinking += block.value("thinking", "");
-                if (signature.empty()) {
-                    signature = block.value("signature", "");
+        if (content != nullptr && content->is_array()) {
+            for (const Json& block : *content) {
+                const std::string_view type = string_field(block, "type");
+                if (type == "thinking") {
+                    turn.thinking += string_field(block, "thinking");
+                    if (signature.empty()) {
+                        signature = std::string(string_field(block, "signature"));
+                    }
+                } else if (type == "text") {
+                    turn.content += string_field(block, "text");
+                } else if (type == "tool_use") {
+                    std::string id(string_field(block, "id"));
+                    const Json* input = field_ptr(block, "input");
+                    const Json empty_input = Json::object();
+                    turn.tool_calls.push_back(
+                        {id, std::string(string_field(block, "name")),
+                         tokenizer::python_json(input != nullptr ? *input : empty_input)});
+                    tool_ids.push_back(std::move(id));
                 }
-            } else if (type == "text") {
-                turn.content += block.value("text", "");
-            } else if (type == "tool_use") {
-                const std::string id = block.value("id", "");
-                const Json input = block.value("input", Json::object());
-                turn.tool_calls.push_back(
-                    {id, block.value("name", ""), tokenizer::python_json(input)});
-                tool_ids.push_back(id);
+                // redacted_thinking and the API's server blocks have no place in the format.
             }
-            // redacted_thinking and the API's server blocks have no place in the format.
         }
         request.answer_keys.push_back(answer_key(signature, tool_ids));
         request.messages.push_back(std::move(turn));

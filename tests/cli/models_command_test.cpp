@@ -2,101 +2,19 @@
 // an app runs it, and read its output as an app reads it.
 #include <gtest/gtest.h>
 
-#include <array>
-#include <cerrno>
-#include <cstring>
 #include <filesystem>
 #include <nlohmann/json.hpp>
-#include <spawn.h>
 #include <string>
 #include <string_view>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <vector>
 
+#include "cli/run_macinfer.hpp"
 #include "server/catalog.hpp"
 #include "server/model_folders.hpp"
 #include "test_support.hpp"
 
-extern char** environ;
-
 namespace macinfer::test {
 namespace {
-
-struct ProgramRun {
-    int exit_code = -1;
-    std::string out;
-    std::string err;
-};
-
-// Reads a pipe to its end.
-std::string read_all(int fd) {
-    std::string text;
-    std::array<char, 4096> buffer{};
-    for (ssize_t got; (got = ::read(fd, buffer.data(), buffer.size())) > 0;) {
-        text.append(buffer.data(), static_cast<std::size_t>(got));
-    }
-    ::close(fd);
-    return text;
-}
-
-// Runs `macinfer <args>` to its end. The environment is the test's without MACINFER_MODELS_DIR,
-// plus `env` ("NAME=value" entries). The outputs are small, so reading stdout first and then
-// stderr cannot fill a pipe.
-ProgramRun run_macinfer(const std::vector<std::string>& args,
-                        const std::vector<std::string>& env = {}) {
-    std::vector<std::string> environment;
-    for (char** entry = environ; *entry != nullptr; ++entry) {
-        if (!std::string_view(*entry).starts_with("MACINFER_MODELS_DIR=")) {
-            environment.emplace_back(*entry);
-        }
-    }
-    environment.insert(environment.end(), env.begin(), env.end());
-    std::vector<std::string> words = {MACINFER_CLI_PATH};
-    words.insert(words.end(), args.begin(), args.end());
-    const auto pointers = [](std::vector<std::string>& texts) {
-        std::vector<char*> out;
-        out.reserve(texts.size() + 1);
-        for (auto& text : texts) {
-            out.push_back(text.data());
-        }
-        out.push_back(nullptr);
-        return out;
-    };
-    auto argv = pointers(words);
-    auto envp = pointers(environment);
-
-    ProgramRun run;
-    std::array<int, 2> out{};
-    std::array<int, 2> err{};
-    if (::pipe(out.data()) != 0 || ::pipe(err.data()) != 0) {
-        ADD_FAILURE() << "pipe: " << std::strerror(errno);
-        return run;
-    }
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
-    for (const int fd : {out[0], out[1], err[0], err[1]}) {
-        posix_spawn_file_actions_addclose(&actions, fd);
-    }
-    pid_t pid = -1;
-    const int spawned = ::posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), envp.data());
-    posix_spawn_file_actions_destroy(&actions);
-    ::close(out[1]);
-    ::close(err[1]);
-    run.out = read_all(out[0]);
-    run.err = read_all(err[0]);
-    if (spawned != 0) {
-        ADD_FAILURE() << "cannot start " << words[0] << ": " << std::strerror(spawned);
-        return run;
-    }
-    int status = 0;
-    if (::waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
-        run.exit_code = WEXITSTATUS(status);
-    }
-    return run;
-}
 
 // Two model folders: DeepSeek-V4, repacked, and gpt-oss, which serve does not run.
 void write_models(const TempDir& root) {

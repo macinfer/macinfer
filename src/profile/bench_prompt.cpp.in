@@ -1,0 +1,13 @@
+// The prompt of `macinfer bench` (ADR-086; design doc: Profiling and benchmarks). CMake writes
+// this file from bench_prompt.cpp.in and bench/prompts/p1024.txt at configure time, so the
+// program needs no file at run time. Edit the template, never the written copy.
+#include "profile/bench.hpp"
+
+namespace macinfer::profile {
+
+std::string_view bench_prompt() {
+    // A raw string delimiter has at most 16 characters, and p1024.txt never holds this one.
+    return R"MI_BENCH(@MACINFER_BENCH_PROMPT@)MI_BENCH";
+}
+
+} // namespace macinfer::profile

@@ -12,6 +12,7 @@ cmake --build --preset release
 
 | Program or folder | What it measures | Needs |
 | --- | --- | --- |
+| `macinfer bench <model_dir>` | The same run on every Mac: `prompts/p1024.txt` as raw text, then 256 greedy tokens with no stop token. It prints the prompt and decode speeds and one summary line to post, or JSON with `--json` (ADR-086). It works from a Homebrew install | A repacked model |
 | `day_one.sh` | Every measurement that works without the kernels, on a new Mac. See "Day one" below | The release build and the gpt-oss-20b repack |
 | `bench_ssd_read` | SSD bandwidth through the engine's own reader, with expert-size reads. `--cold` drops the file from the macOS cache first | Any large file |
 | `bench_file_cache` | How much of each file the macOS cache holds. `--drop` drops it, with no root | Any file |

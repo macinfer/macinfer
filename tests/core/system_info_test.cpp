@@ -1,5 +1,6 @@
 // Tests for the RAM size and the macOS version of this Mac (core/system_info.hpp): both are
-// there on every supported Mac, and they have the form that `macinfer bench` prints.
+// there on every Mac, also a virtual one, and the version has the form that `macinfer bench`
+// prints.
 #include <gtest/gtest.h>
 
 #include <regex>
@@ -9,12 +10,12 @@
 namespace macinfer {
 namespace {
 
-TEST(SystemInfo, RamIsAWholeNumberOfGigabytes) {
+// Only a lower bound: a virtual Mac gets any RAM size that its host gives it. The macOS runner
+// of GitHub Actions has 7 GB, less than any real Mac that MacInfer supports.
+TEST(SystemInfo, RamIsAtLeastOneGigabyte) {
     const auto bytes = physical_ram_bytes();
     ASSERT_TRUE(bytes);
-    constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
-    EXPECT_GE(*bytes, 8 * kGiB) << "every supported Mac has 8 GB or more";
-    EXPECT_EQ(*bytes % kGiB, 0U) << "Apple sells RAM in whole gigabytes";
+    EXPECT_GE(*bytes, std::uint64_t{1} << 30);
 }
 
 TEST(SystemInfo, MacosVersionIsDottedNumbers) {

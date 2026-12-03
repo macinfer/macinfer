@@ -29,6 +29,8 @@ TEST(ModelFamily, ReadsTheModelTypeOfConfigJson) {
     for (const auto& [text, family] : cases) {
         test::write_file(dir / "config.json", text);
         EXPECT_EQ(model_family(dir.path()), family) << text;
+        // `macinfer pull` asks with the text, before the folder exists.
+        EXPECT_EQ(model_family_from_config(text), family) << text;
     }
     std::filesystem::remove(dir / "config.json");
     EXPECT_EQ(model_family(dir.path()), ModelFamily::Unknown) << "no config.json";

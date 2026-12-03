@@ -16,7 +16,11 @@ ModelFamily model_family(const std::filesystem::path& dir) {
     if (!text) {
         return ModelFamily::Unknown;
     }
-    const auto root = nlohmann::json::parse(*text, nullptr, false);
+    return model_family_from_config(*text);
+}
+
+ModelFamily model_family_from_config(std::string_view config_json) {
+    const auto root = nlohmann::json::parse(config_json, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
         return ModelFamily::Unknown;
     }

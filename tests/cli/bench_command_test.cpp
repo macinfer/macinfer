@@ -43,6 +43,19 @@ TEST(BenchCommand, RefusesAPromptAndUnknownOptions) {
     EXPECT_NE(run.err.find("--cache-gb needs a value"), std::string::npos) << run.err;
 }
 
+// strtod() reads "inf" and "1e999" as infinity, and an infinite cache size turned into an
+// integer is undefined. The flags of every command share this check (number_flag).
+TEST(BenchCommand, RefusesNumbersThatAreNotFinite) {
+    TempDir root;
+    write_model_folder(root / "gpt-oss-20b", "gpt_oss", false);
+    for (const char* value : {"inf", "nan", "1e999"}) {
+        const auto run =
+            run_macinfer({"bench", (root / "gpt-oss-20b").string(), "--cache-gb", value});
+        EXPECT_EQ(run.exit_code, 2) << value;
+        EXPECT_NE(run.err.find("--cache-gb needs a number"), std::string::npos) << run.err;
+    }
+}
+
 TEST(BenchCommand, CacheBonusIsForDeepseekOnly) {
     TempDir root;
     write_model_folder(root / "gpt-oss-20b", "gpt_oss", false);

@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <editline/readline.h>
@@ -194,8 +195,9 @@ bool has_flag(const std::vector<std::string>& args, std::string_view flag) {
     return std::ranges::find(args, flag) != args.end();
 }
 
-// A number after a flag, or the default. A value that is not a number, or that is below
-// the minimum (or equal to it, when allow_minimum is false), is an error.
+// A number after a flag, or the default. A value that is not a finite number, or that is below
+// the minimum (or equal to it, when allow_minimum is false), is an error. strtod() reads "inf",
+// "nan" and "1e999" as numbers, and an infinite size turned into an integer is undefined.
 std::optional<double> number_flag(const std::vector<std::string>& args, std::string_view flag,
                                   double fallback, double minimum = 0.0,
                                   bool allow_minimum = false) {
@@ -206,7 +208,7 @@ std::optional<double> number_flag(const std::vector<std::string>& args, std::str
     char* end = nullptr;
     const double number = std::strtod(value->c_str(), &end);
     const bool in_range = allow_minimum ? number >= minimum : number > minimum;
-    if (end == value->c_str() || *end != '\0' || !in_range) {
+    if (end == value->c_str() || *end != '\0' || !std::isfinite(number) || !in_range) {
         std::println(stderr, "error: {} needs a number {} {}, got \"{}\"", flag,
                      allow_minimum ? "of at least" : "above", minimum, *value);
         return std::nullopt;

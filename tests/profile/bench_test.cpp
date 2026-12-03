@@ -39,6 +39,16 @@ TEST(BenchPrompt, IsTheBenchmarkPromptFile) {
     EXPECT_EQ(bench_prompt(), *file) << "a changed prompt makes old results incomparable";
 }
 
+// The summary line names the folder itself, also when the path is "." or ends with a slash.
+TEST(BenchModelName, IsTheNameOfTheFolder) {
+    EXPECT_EQ(bench_model_name("models/inkling-2-mini"), "inkling-2-mini");
+    EXPECT_EQ(bench_model_name("models/inkling-2-mini/"), "inkling-2-mini");
+    EXPECT_EQ(bench_model_name("models/inkling-2-mini/."), "inkling-2-mini");
+    EXPECT_EQ(bench_model_name("models/inkling-2-mini/tokenizer/.."), "inkling-2-mini");
+    EXPECT_EQ(bench_model_name("."), std::filesystem::current_path().filename().string())
+        << "not \".\"";
+}
+
 TEST(BenchReport, RatesMatchGenerateStats) {
     const BenchResult result = example_result();
     const generate::GenerateStats stats{.prompt_tokens = result.prompt_tokens,

@@ -2061,7 +2061,7 @@ int cmd_bench(const std::vector<std::string>& args) {
     }
     result.machine.ram_bytes = physical_ram_bytes().value_or(0);
     result.machine.macos = macos_version().value_or("");
-    result.model = (dir.has_filename() ? dir.filename() : dir.parent_path().filename()).string();
+    result.model = profile::bench_model_name(args[0]);
     result.family = std::string(*id);
 
     auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");

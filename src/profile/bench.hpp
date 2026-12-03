@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
@@ -55,6 +56,10 @@ struct BenchResult {
     int new_tokens = 0;
     double decode_seconds = 0; // every new token after the first
 };
+
+// The name of a model folder in the result: the last part of its absolute path. So "." and
+// "models/inkling-2-mini/" give the folder's own name, not "." or nothing.
+std::string bench_model_name(const std::filesystem::path& dir);
 
 // The rates as GenerateStats gives them: the prompt tokens over the time to first token, and
 // the new tokens after the first over their time. 0 when a time is 0.

@@ -21,6 +21,20 @@ double decimal_gb(std::uint64_t bytes) {
 
 } // namespace
 
+std::string bench_model_name(const std::filesystem::path& dir) {
+    std::error_code error;
+    std::filesystem::path path = std::filesystem::absolute(dir, error);
+    if (error) {
+        path = dir;
+    }
+    // "/m/x/." and "/m/x/" become "/m/x/", which has no file name: the folder is its parent.
+    path = path.lexically_normal();
+    if (!path.has_filename()) {
+        path = path.parent_path();
+    }
+    return path.filename().string();
+}
+
 double prompt_tokens_per_second(const BenchResult& result) {
     return result.prompt_seconds > 0 ? result.prompt_tokens / result.prompt_seconds : 0.0;
 }

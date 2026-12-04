@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <nlohmann/json.hpp>
+#include <set>
 #include <string>
 #include <unistd.h>
 
@@ -40,6 +42,34 @@ inline bool is_lfs_pointer(const std::filesystem::path& path) {
 // Downloaded model files, under models/.
 inline std::filesystem::path model_dir(const std::string& name) {
     return source_dir() / "models" / name;
+}
+
+// True when the checkpoint of a model folder is on disk: model.safetensors.index.json and
+// every shard that its weight_map names, or one model.safetensors. A folder can keep only its
+// repack (macinfer/) after the shards go to free space, because the runners read only the
+// repack. A test that reads the checkpoint then skips.
+inline bool checkpoint_on_disk(const std::filesystem::path& dir) {
+    std::ifstream in(dir / "model.safetensors.index.json");
+    if (!in) {
+        return std::filesystem::exists(dir / "model.safetensors");
+    }
+    const auto index = nlohmann::json::parse(in, nullptr, false);
+    if (!index.is_object() || !index.contains("weight_map") || !index["weight_map"].is_object()) {
+        return false;
+    }
+    std::set<std::string> shards;
+    for (const auto& [name, shard] : index["weight_map"].items()) {
+        if (!shard.is_string()) {
+            return false;
+        }
+        shards.insert(shard.get<std::string>());
+    }
+    for (const std::string& shard : shards) {
+        if (!std::filesystem::exists(dir / shard)) {
+            return false;
+        }
+    }
+    return !shards.empty();
 }
 
 // A new empty folder that is deleted with everything in it when the object dies.

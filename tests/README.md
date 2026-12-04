@@ -46,7 +46,7 @@ Each folder under `tests/` covers one subsystem and compares MacInfer outputs ag
 | `model/` | Model configuration, weights, RoPE (rotary position embeddings), KV cache (attention keys and values), and CPU and GPU runners for all three families | `transformers` and DeepSeek `inference/model.py` |
 | `sampler/` | Greedy, temperature, and top-p sampling | Statistical and deterministic invariants |
 | `generate/` | Token loop, sessions, multi-turn state, prefix checkpoints, SSD state slots | Scripted model and greedy gate |
-| `server/` | Anthropic Messages API, Server-Sent Events streams, control API, model catalog | Unit and loopback HTTP tests |
+| `server/` | Anthropic Messages API, OpenAI Chat Completions API, Server-Sent Events streams, control API, model catalog | Unit and loopback HTTP tests |
 | `profile/` | Profile row serialization and report calculations | Known bandwidth and timing formulas |
 | `cli/` and `tools/` | `macinfer models` and `macinfer-repack` subprocess behavior | Temporary synthetic model folders |
 | `end_to_end/` | Full-model greedy generation (always picking the highest-scoring token) and chat flows | Reference golden outputs (stored expected tokens) |

@@ -43,7 +43,7 @@ MacInfer compiles into one static library, `macinfer_engine`, linked by `macinfe
 - `src/tokenizer/`: PCRE2 JIT pre-split, flat-table byte-level BPE, streaming UTF-8 decoder, model chat formats, and output parsers for reasoning and tool calls.
 - `src/sampler/`: greedy, temperature, and top-p sampling.
 - `src/generate/`: token loop, single-prompt session, multi-turn conversation state, prefix checkpoints, and SSD conversation slots.
-- `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). See [ADR-062](adr/ADR-062-macinfer-serve.md) and [ADR-077](adr/ADR-077-inkling-2-mini-serve.md).
+- `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the OpenAI Chat Completions API (`POST /v1/chat/completions`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). Both APIs share the prompt tokens, the answer memory and the engine. See [ADR-062](adr/ADR-062-macinfer-serve.md), [ADR-077](adr/ADR-077-inkling-2-mini-serve.md) and [ADR-089](adr/ADR-089-serve-openai-chat-completions.md).
 - `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)).
 - `src/profile/`: per-token profile row types and `macinfer profile-report`.
 - `src/cli/`: the `macinfer` command-line interface.
@@ -147,7 +147,6 @@ Open roadmap items:
 
 - Unify `src/server/` and `src/server/inkling2/` behind a shared runner interface so one server process can switch across model families cleanly.
 - Publish prebuilt binary releases and a Homebrew formula on top of CMake `install()` and relocatable `engine.metallib` lookup.
-- Evaluate OpenAI Chat Completions (`/v1/chat/completions`) support alongside Anthropic Messages (`/v1/messages`).
 - Explore speculative decoding (DSpark / MTP) on Macs with 48 GB or more RAM where expert reads are not SSD-bound ([ADR-063](adr/ADR-063-v4-dspark-acceptance.md)).
 - Add newer 4-bit and 8-bit MoE model families such as DeepSeek-V4.1-Flash and Inkling-2-Small ([ADR-037](adr/ADR-037-target-models.md)).
 
@@ -176,3 +175,4 @@ Each item below records a measured result or architectural decision from real ha
 - `macinfer serve` accepts the messages with the role `system` that Claude Code sends after the first user turn. Inkling-2-Mini keeps them in place, and DeepSeek-V4 adds their text to its system prompt. On the M5 Pro, Claude Code fixed a failing test with each model. A follow-up turn with Inkling-2-Mini read only 874 of 94,030 input tokens ([ADR-083](adr/ADR-083-serve-system-role-messages.md)).
 - `macinfer serve` writes the definition of each tool that Claude Code loads with ToolSearch where the tool result refers to it. Inkling-2-Mini also adds the tool to its tool list. Both models then called a deferred tool on the M5 Pro ([ADR-084](adr/ADR-084-serve-tool-references.md)).
 - `macinfer serve` leaves the billing block of Claude Code out of the system prompt, so a new conversation starts from the checkpoint after the system prompt. On the M5 Pro, the first answer of a new conversation came after 6.7 to 9.7 s instead of 21.1 s with Inkling-2-Mini. With DeepSeek-V4-Flash it came after 14.6 to 16.2 s instead of 93.2 s ([ADR-085](adr/ADR-085-serve-billing-block.md)).
+- `macinfer serve` answers the OpenAI Chat Completions API too, with the reasoning in `reasoning_content`. An answer that a client sends back without its reasoning still finds the model's own tokens, by its text and the hash of the prompt before it. On the M5 Pro with Inkling-2-Mini and the official `openai` SDK, a tool round with a 14,545-token prompt got its first token after 20.6 s. The turn with the tool result reused 14,600 tokens, read 29, and got its first token after 0.59 s ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md)).

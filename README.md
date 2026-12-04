@@ -82,7 +82,7 @@ Post the summary line in the [benchmark results discussion](https://github.com/m
 
 ## Local API server
 
-`macinfer serve` exposes the Anthropic Messages API (`POST /v1/messages`) on `127.0.0.1:8740` for `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.
+`macinfer serve` exposes the Anthropic Messages API (`POST /v1/messages`) and the OpenAI Chat Completions API (`POST /v1/chat/completions`) on `127.0.0.1:8740` for `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.
 
 Start the server with a repacked model folder:
 
@@ -106,6 +106,22 @@ curl http://127.0.0.1:8740/v1/messages \
 Coding agents (apps that edit code and run tools with a language model) can use the server, for example Claude Code, Pi, OpenCode, Kilo Code, Zed and the DeepSeek Harness app. Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each one.
 
 Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (status, events, cancel, load, and unload). Read [ADR-062](docs/adr/ADR-062-macinfer-serve.md) for the control API specification.
+
+Tools that speak only the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and the key as a Bearer token. The answer gives the reasoning of the model in `reasoning_content`, as the DeepSeek API does. Set the effort with `reasoning_effort`, from `none` to `max`. The route has no images, no JSON output mode, no `logprobs` and no `n` above 1. For these, it answers 400. Read [ADR-089](docs/adr/ADR-089-serve-openai-chat-completions.md) for the details.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8740/v1", api_key="macinfer")
+reply = client.chat.completions.create(
+    model="inkling-2-mini",
+    reasoning_effort="low",
+    messages=[{"role": "user", "content": "Write a C++23 function that reverses a span."}],
+)
+print(reply.choices[0].message.content)
+```
+
+To check a running server with the official `openai` SDK, run `uv run tools/openai_check.py`.
 
 ## Memory and expert cache
 

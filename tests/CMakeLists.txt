@@ -41,6 +41,7 @@ add_executable(macinfer_tests
   server/inkling2_server_test.cpp
   server/inkling2_control_test.cpp
   hub/hub_test.cpp
+  hub/model_store_test.cpp
   hub/pull_test.cpp
   sampler/sampler_test.cpp
   generate/generate_test.cpp

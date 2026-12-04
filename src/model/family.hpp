@@ -16,6 +16,10 @@ enum class ModelFamily { GptOss, DeepseekV4, Inkling2, Unknown };
 // Unknown when config.json is missing, is not a JSON object, or names another model_type.
 ModelFamily model_family(const std::filesystem::path& dir);
 
+// The same answer for the text of a config.json. `macinfer pull` asks it before it downloads
+// the weights, so a repo of another model stops before the first large file.
+ModelFamily model_family_from_config(std::string_view config_json);
+
 // The id of a family in the output of `macinfer models` and in the control API:
 // "gpt-oss", "deepseek-v4" or "inkling-2-mini". Nothing for Unknown.
 std::optional<std::string_view> family_id(ModelFamily family);

@@ -7,7 +7,6 @@
 #include <string>
 
 namespace macinfer {
-namespace {
 
 // Directory of the running binary, following symlinks so Homebrew bin/ symlinks resolve into
 // their Cellar prefix and find ../share/macinfer/engine.metallib.
@@ -31,8 +30,6 @@ std::filesystem::path current_executable_dir() {
     const std::filesystem::path resolved = error ? std::filesystem::path(raw) : canonical;
     return resolved.parent_path();
 }
-
-} // namespace
 
 std::filesystem::path resolve_metallib_path(const std::filesystem::path& explicit_path,
                                             std::string_view env_path,

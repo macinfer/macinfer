@@ -25,6 +25,9 @@ public:
     static Result<File> open_read(const std::filesystem::path& path);
     // Creates a file for writing, or truncates an existing one.
     static Result<File> create(const std::filesystem::path& path);
+    // Opens a file for reading and writing, and creates it when it is missing. The bytes of an
+    // existing file stay, so a download can continue at the end of a part file.
+    static Result<File> open_write(const std::filesystem::path& path);
 
     File() = default;
     File(File&& other) noexcept;

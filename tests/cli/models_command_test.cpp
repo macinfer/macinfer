@@ -5,8 +5,6 @@
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include <string>
-#include <string_view>
-#include <vector>
 
 #include "cli/run_macinfer.hpp"
 #include "server/catalog.hpp"
@@ -70,6 +68,17 @@ TEST(ModelsCommand, WithoutAFolderListsOnlyTheFamilies) {
     const auto json = nlohmann::ordered_json::parse(run.out);
     EXPECT_EQ(json["supported_families"], server::supported_families_json());
     EXPECT_EQ(json["models"], nlohmann::ordered_json::array());
+}
+
+TEST(ModelsCommand, ListsTheFolderOfPullWithoutDir) {
+    // `macinfer pull` fills ~/.macinfer/models when no folder is named, and models lists it.
+    TempDir home;
+    write_model_folder(home / ".macinfer" / "models" / "gpt-oss-20b", "gpt_oss", false);
+    const auto run = run_macinfer({"models", "--json"}, {"HOME=" + home.path().string()});
+    ASSERT_EQ(run.exit_code, 0) << run.err;
+    const auto models = nlohmann::json::parse(run.out)["models"];
+    ASSERT_EQ(models.size(), 1u) << run.out;
+    EXPECT_EQ(models[0]["id"], "gpt-oss-20b");
 }
 
 TEST(ModelsCommand, PrintsATableWithoutJson) {

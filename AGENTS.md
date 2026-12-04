@@ -42,7 +42,7 @@ Commit format:
 
 - Subject: `<type>(<scope>): <summary>`, at most 72 characters, lowercase imperative verb, no final period
 - Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`, `revert`, `ci`
-- Scopes: a folder in `src/` (`cli`, `core`, `cpu`, `experts`, `generate`, `kernels`, `metal`, `model`, `profile`, `sampler`, `server`, `tokenizer`), a tool in `tools/` (`repack`, `golden`, `trace_sim`, `fixtures`, `prompts`), `bench`, `cmake`, `deps`, or a doc scope (`adr`, `design`, `readme`, `agents`, `contributing`, `security`)
+- Scopes: a folder in `src/` (`cli`, `core`, `cpu`, `experts`, `generate`, `hub`, `kernels`, `metal`, `model`, `profile`, `sampler`, `server`, `tokenizer`), a tool in `tools/` (`repack`, `golden`, `trace_sim`, `fixtures`, `prompts`), `bench`, `cmake`, `deps`, or a doc scope (`adr`, `design`, `readme`, `agents`, `contributing`, `security`)
 
 Commit rules:
 

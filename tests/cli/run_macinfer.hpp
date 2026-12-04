@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -35,16 +36,28 @@ inline std::string read_all(int fd) {
     return text;
 }
 
-// Runs `macinfer <args>` to its end. The environment is the test's without MACINFER_MODELS_DIR,
-// plus `env` ("NAME=value" entries). The outputs are small, so reading stdout first and then
+// Runs `macinfer <args>` to its end. The environment is the test's without the variables that
+// pick model folders, Hugging Face servers and tokens, plus `env` ("NAME=value" entries). HOME
+// names a folder that does not exist, unless `env` sets it, so no test reads the folders or
+// the Hugging Face token of the user. The outputs are small, so reading stdout first and then
 // stderr cannot fill a pipe.
 inline ProgramRun run_macinfer(const std::vector<std::string>& args,
                                const std::vector<std::string>& env = {}) {
+    static constexpr std::array<std::string_view, 7> kRemoved = {
+        "MACINFER_MODELS_DIR=", "MACINFER_REPACK=", "HF_ENDPOINT=", "HF_TOKEN=",
+        "HF_TOKEN_PATH=",       "HF_HOME=",         "HOME="};
     std::vector<std::string> environment;
     for (char** entry = environ; *entry != nullptr; ++entry) {
-        if (!std::string_view(*entry).starts_with("MACINFER_MODELS_DIR=")) {
-            environment.emplace_back(*entry);
+        const std::string_view text(*entry);
+        if (std::ranges::none_of(kRemoved,
+                                 [&](std::string_view name) { return text.starts_with(name); })) {
+            environment.emplace_back(text);
         }
+    }
+    const bool home_given = std::ranges::any_of(
+        env, [](const std::string& entry) { return entry.starts_with("HOME="); });
+    if (!home_given) {
+        environment.emplace_back("HOME=/nonexistent/macinfer-test-home");
     }
     environment.insert(environment.end(), env.begin(), env.end());
     std::vector<std::string> words = {MACINFER_CLI_PATH};

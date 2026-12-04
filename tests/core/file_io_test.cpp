@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <numeric>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "core/file_io.hpp"
@@ -39,6 +41,24 @@ TEST(FileIo, WriteThenReadAtOffsets) {
     std::vector<std::byte> middle(1000);
     ASSERT_TRUE(file->read_exact(4321, middle));
     EXPECT_TRUE(std::equal(middle.begin(), middle.end(), bytes.begin() + 4321));
+}
+
+TEST(FileIo, OpenWriteKeepsTheBytesOfAFile) {
+    test::TempDir dir;
+    const auto path = dir.path() / "part";
+    {
+        auto created = File::open_write(path); // a missing file is created
+        ASSERT_TRUE(created) << created.error().describe();
+        const std::string head = "first";
+        ASSERT_TRUE(created->write_exact(0, std::as_bytes(std::span(head))));
+    }
+    // A download continues at the end of its part file.
+    auto reopened = File::open_write(path);
+    ASSERT_TRUE(reopened) << reopened.error().describe();
+    ASSERT_EQ(reopened->size().value_or(0), 5u);
+    const std::string tail = " second";
+    ASSERT_TRUE(reopened->write_exact(5, std::as_bytes(std::span(tail))));
+    EXPECT_EQ(read_text_file(path).value_or(""), "first second");
 }
 
 TEST(FileIo, ReadPastEndIsAnError) {

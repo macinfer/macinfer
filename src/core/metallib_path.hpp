@@ -14,6 +14,10 @@
 
 namespace macinfer {
 
+// The folder of the running binary, with links followed. A Homebrew link in bin/ resolves to
+// the Cellar folder, which also holds macinfer-repack. Empty when macOS gives no path.
+std::filesystem::path current_executable_dir();
+
 // Resolves engine.metallib using explicit_path, MACINFER_METALLIB, the running executable's
 // directory, and finally MACINFER_METALLIB_PATH.
 std::filesystem::path find_metallib(const std::filesystem::path& explicit_path = {});

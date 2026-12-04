@@ -69,7 +69,7 @@ Commit format:
 
 - Subject line: `<type>(<scope>): <summary>`, at most 72 characters, lowercase imperative verb, no final period
 - Allowed types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`, `revert`, `ci`
-- Allowed scopes: a folder in `src/` (`cli`, `core`, `cpu`, `experts`, `generate`, `kernels`, `metal`, `model`, `profile`, `sampler`, `server`, `tokenizer`), a tool in `tools/` (`repack`, `golden`, `trace_sim`, `fixtures`, `prompts`), `bench`, `cmake`, `deps`, or a doc scope (`adr`, `design`, `readme`, `agents`, `contributing`, `security`)
+- Allowed scopes: a folder in `src/` (`cli`, `core`, `cpu`, `experts`, `generate`, `hub`, `kernels`, `metal`, `model`, `profile`, `sampler`, `server`, `tokenizer`), a tool in `tools/` (`repack`, `golden`, `trace_sim`, `fixtures`, `prompts`), `bench`, `cmake`, `deps`, or a doc scope (`adr`, `design`, `readme`, `agents`, `contributing`, `security`)
 
 Pull request rules:
 

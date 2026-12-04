@@ -44,6 +44,7 @@ MacInfer compiles into one static library, `macinfer_engine`, linked by `macinfe
 - `src/sampler/`: greedy, temperature, and top-p sampling.
 - `src/generate/`: token loop, single-prompt session, multi-turn conversation state, prefix checkpoints, and SSD conversation slots.
 - `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). See [ADR-062](adr/ADR-062-macinfer-serve.md) and [ADR-077](adr/ADR-077-inkling-2-mini-serve.md).
+- `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)).
 - `src/profile/`: per-token profile row types and `macinfer profile-report`.
 - `src/cli/`: the `macinfer` command-line interface.
 
@@ -88,6 +89,16 @@ MacInfer currently supports three MoE model families. Each model family runs tex
 | `gpt-oss` | `openai/gpt-oss-20b` | 20B / 3.6B | 24 layers, 32 routed (4 active) | Experts MXFP4, dense weights BF16 | 13.8 GB (3.6 GB fixed + 10.2 GB experts) |
 | `deepseek-v4` | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | 43 layers, 256 routed (6 active) + 1 shared | Experts FP4 E2M1 + E8M0, attention and shared FP8 E4M3 (128x128), embed and head BF16 | 156.0 GB (8.85 GB fixed + 147.17 GB experts) |
 | `inkling-2-mini` | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | 24 layers (layers 6 to 17 loop 3 times), 128 routed (8 active) | Layers 0 to 19 experts NVFP4, layers 20 to 23 experts MXFP8, dense BF16 | 18.9 GB (3.22 GB fixed + 15.70 GB experts) |
+
+## Model downloads
+
+`macinfer pull <model>` downloads a model folder from Hugging Face, checks every file, and runs `macinfer-repack` ([ADR-087](adr/ADR-087-macinfer-pull.md)). `<model>` is a short name from the built-in catalog, or a repo id `owner/name[@revision]`. Each catalog entry pins the commit that MacInfer was tested with. A pull reads every file at one commit.
+
+The pull reads `config.json` first. If no supported family has its `model_type`, the pull stops. It skips weight files that `model.safetensors.index.json` does not list, for example the copies for other engines in `gpt-oss-20b` and the drafter of `Inkling-2-Mini`. Before the first large file, it makes sure that the SSD has space for the download and the repack.
+
+Each file downloads into `<name>.part`. After a break, the next pull continues at the end of the part file with an HTTP Range request. When the size and the checksum match the file list of the Hub, the file gets its final name. The checksum is the SHA-256 of a large file, or the git object id of a small file. The record `.macinfer-pull.json` keeps the checked files, so a second pull reads nothing. libcurl and CommonCrypto, both part of macOS, do the transfer and the checksums.
+
+The folder of model folders is `--dir`, else `MACINFER_MODELS_DIR`, else `~/.macinfer/models`. `HF_TOKEN` gives a token for gated repos, and `HF_ENDPOINT` names a mirror of the Hub.
 
 ## Toolchain
 

@@ -40,6 +40,8 @@ add_executable(macinfer_tests
   server/server_test.cpp
   server/inkling2_server_test.cpp
   server/inkling2_control_test.cpp
+  hub/hub_test.cpp
+  hub/pull_test.cpp
   sampler/sampler_test.cpp
   generate/generate_test.cpp
   generate/session_test.cpp
@@ -117,6 +119,11 @@ if(TARGET macinfer)
   target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp cli/bench_command_test.cpp)
   target_compile_definitions(macinfer_tests PRIVATE MACINFER_CLI_PATH="$<TARGET_FILE:macinfer>")
   add_dependencies(macinfer_tests macinfer)
+endif()
+
+# The tests of `macinfer pull` start macinfer, which starts macinfer-repack for the repack.
+if(TARGET macinfer AND TARGET macinfer-repack)
+  target_sources(macinfer_tests PRIVATE cli/pull_command_test.cpp)
 endif()
 
 include(GoogleTest)

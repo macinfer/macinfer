@@ -3,15 +3,25 @@
 #include <httplib.h>
 
 #include <format>
+#include <optional>
 
 #include "server/catalog.hpp"
+#include "server/chat_completions.hpp"
+#include "server/openai.hpp"
 
 namespace macinfer::server {
 namespace {
 
+constexpr std::string_view kChatCompletions = "/v1/chat/completions";
+
 void reply_error(httplib::Response& res, const ApiError& error) {
     res.status = error.status;
     res.set_content(error_body(error), "application/json");
+}
+
+void reply_openai_error(httplib::Response& res, const ApiError& error) {
+    res.status = error.status;
+    res.set_content(openai_error_body(error), "application/json");
 }
 
 // The Host header of a client on this Mac: 127.0.0.1 or localhost, with the server's port.
@@ -47,7 +57,95 @@ std::string apply(MessageStream& stream, const Update& update, bool& ended) {
     return {};
 }
 
+// The same for a Chat Completions answer.
+std::string apply(CompletionStream& stream, const Update& update, bool& ended) {
+    switch (update.kind) {
+    case Update::Kind::Started:
+        return stream.start(update.input_tokens, update.cached_tokens);
+    case Update::Kind::Reasoning:
+        return stream.reasoning(update.text);
+    case Update::Kind::Answer:
+        return stream.answer(update.text);
+    case Update::Kind::ToolCalls:
+        return stream.tool_calls(update.tool_calls);
+    case Update::Kind::Finished:
+        ended = true;
+        return stream.finish(update.stop_reason, update.output_tokens);
+    case Update::Kind::Failed:
+        ended = true;
+        return stream.error(update.error);
+    }
+    return {};
+}
+
+std::int64_t unix_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 } // namespace
+
+struct HttpServer::JobSettings {
+    std::optional<int> max_tokens;     // nothing: the answer can run to the end of the context
+    std::optional<std::uint64_t> seed; // nothing: the server's seed plus the request's number
+    ToolChoice tool_choice;
+};
+
+std::expected<std::shared_ptr<Job>, ApiError> HttpServer::submit(const MessagesRequest& request,
+                                                                 const JobSettings& settings) {
+    auto job = std::make_shared<Job>();
+    JobRequest& run = job->request;
+    // The model, held until the job is in its engine's queue. Then the job's channel carries
+    // the rest, and an unload need not wait for this request.
+    const ModelHost::Lease model = host_.acquire(options_.load_wait);
+    if (!model) {
+        const std::string error = status_.snapshot().error;
+        return std::unexpected(
+            ApiError{503, "api_error",
+                     "no model is loaded: POST /macinfer/v1/model loads one" +
+                         (error.empty() ? std::string() : "; the last load failed: " + error)});
+    }
+    auto prompt = prompt_tokens(request, model.tokenizer(), model.answers());
+    if (!prompt) {
+        return std::unexpected(invalid_request(prompt.error().describe()));
+    }
+    const auto tokens = static_cast<std::int64_t>(prompt->tokens.size());
+    const std::int64_t limit = model.engine().max_context();
+    if (tokens >= limit) {
+        return std::unexpected(invalid_request(
+            std::format("prompt is too long: {} tokens > {} maximum", tokens, limit - 1)));
+    }
+    run.message_id = new_message_id();
+    run.prompt = std::move(prompt->tokens);
+    run.base = prompt->base;
+    // The answer ends before the context does.
+    run.max_new_tokens = static_cast<int>(
+        std::min<std::int64_t>(settings.max_tokens.value_or(limit - tokens), limit - tokens));
+    run.sampling = options_.sampling;
+    if (request.temperature) {
+        run.sampling.temperature = static_cast<float>(*request.temperature);
+    }
+    if (request.top_p) {
+        run.sampling.top_p = static_cast<float>(*request.top_p);
+    }
+    const std::uint64_t number = requests_++;
+    run.sampling.seed = settings.seed ? *settings.seed : options_.sampling.seed + number;
+    run.thinking = request.chat.thinking;
+    run.stop_sequences = request.stop_sequences;
+    if (settings.tool_choice.mode == ToolChoice::Mode::Function) {
+        auto forced = forced_call_tokens(model.tokenizer(), settings.tool_choice.name);
+        if (!forced) {
+            return std::unexpected(api_error(forced.error().describe()));
+        }
+        run.forced_call = std::move(*forced);
+    }
+    run.tool_calls = settings.tool_choice.mode != ToolChoice::Mode::None;
+    if (!model.engine().submit(job)) {
+        return std::unexpected(overloaded_error("the server is busy: too many requests wait"));
+    }
+    return job;
+}
 
 HttpServer::HttpServer(ModelHost& host, StatusBoard& status, ServerOptions options)
     : host_(host), status_(status), options_(std::move(options)),
@@ -104,20 +202,26 @@ void HttpServer::stop() {
 void HttpServer::routes() {
     server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         using Handler = httplib::Server::HandlerResponse;
-        if (req.has_header("Origin")) {
-            reply_error(res, {403, "permission_error",
-                              "this server does not answer web pages (the request has an Origin)"});
+        // Each API's clients read the error in their own shape.
+        const auto refuse = [&](const ApiError& error) {
+            if (req.path == kChatCompletions) {
+                reply_openai_error(res, error);
+            } else {
+                reply_error(res, error);
+            }
             return Handler::Handled;
+        };
+        if (req.has_header("Origin")) {
+            return refuse({403, "permission_error",
+                           "this server does not answer web pages (the request has an Origin)"});
         }
         if (!local_host(req.get_header_value("Host"), port_)) {
-            reply_error(res, {403, "permission_error",
-                              "this server answers only requests to 127.0.0.1 or localhost"});
-            return Handler::Handled;
+            return refuse({403, "permission_error",
+                           "this server answers only requests to 127.0.0.1 or localhost"});
         }
         if (!options_.api_key.empty() && req.get_header_value("x-api-key") != options_.api_key &&
             req.get_header_value("Authorization") != "Bearer " + options_.api_key) {
-            reply_error(res, {401, "authentication_error", "a valid API key is required"});
-            return Handler::Handled;
+            return refuse({401, "authentication_error", "a valid API key is required"});
         }
         return Handler::Unhandled;
     });
@@ -138,53 +242,13 @@ void HttpServer::routes() {
         if (!request) {
             return reply_error(res, request.error());
         }
-        auto job = std::make_shared<Job>();
-        JobRequest& run = job->request;
-        {
-            // The model, held until the job is in its engine's queue. Then the job's channel
-            // carries the rest, and an unload need not wait for this request.
-            const ModelHost::Lease model = host_.acquire(options_.load_wait);
-            if (!model) {
-                const std::string error = status_.snapshot().error;
-                return reply_error(res, {503, "api_error",
-                                         "no model is loaded: POST /macinfer/v1/model loads one" +
-                                             (error.empty() ? std::string()
-                                                            : "; the last load failed: " + error)});
-            }
-            auto prompt = prompt_tokens(*request, model.tokenizer(), model.answers());
-            if (!prompt) {
-                return reply_error(res, invalid_request(prompt.error().describe()));
-            }
-            const auto tokens = static_cast<std::int64_t>(prompt->tokens.size());
-            const std::int64_t limit = model.engine().max_context();
-            if (tokens >= limit) {
-                return reply_error(
-                    res, invalid_request(std::format("prompt is too long: {} tokens > {} maximum",
-                                                     tokens, limit - 1)));
-            }
-            run.message_id = new_message_id();
-            run.prompt = std::move(prompt->tokens);
-            run.base = prompt->base;
-            // The answer ends before the context does.
-            run.max_new_tokens =
-                static_cast<int>(std::min<std::int64_t>(request->max_tokens, limit - tokens));
-            run.sampling = options_.sampling;
-            if (request->temperature) {
-                run.sampling.temperature = static_cast<float>(*request->temperature);
-            }
-            if (request->top_p) {
-                run.sampling.top_p = static_cast<float>(*request->top_p);
-            }
-            run.sampling.seed = options_.sampling.seed + requests_++;
-            run.thinking = request->chat.thinking;
-            run.stop_sequences = request->stop_sequences;
-            if (!model.engine().submit(job)) {
-                return reply_error(res,
-                                   overloaded_error("the server is busy: too many requests wait"));
-            }
+        auto submitted = submit(*request, {.max_tokens = request->max_tokens});
+        if (!submitted) {
+            return reply_error(res, submitted.error());
         }
+        const std::shared_ptr<Job> job = std::move(*submitted);
         auto stream = std::make_shared<MessageStream>(
-            run.message_id, request->model.empty() ? options_.model_name : request->model);
+            job->request.message_id, request->model.empty() ? options_.model_name : request->model);
 
         if (!request->stream) {
             // The whole answer, then one JSON body.
@@ -223,6 +287,76 @@ void HttpServer::routes() {
                 } else {
                     // Before message_start a comment, which strict clients skip, then pings.
                     out = *started ? MessageStream::ping() : MessageStream::keepalive();
+                }
+                if (!out.empty() && !sink.write(out.data(), out.size())) {
+                    job->cancel(Cancel::ClientLeft);
+                    return false;
+                }
+                if (ended) {
+                    sink.done();
+                }
+                return true;
+            },
+            [job](bool success) {
+                if (!success) {
+                    job->cancel(Cancel::ClientLeft);
+                }
+            });
+    });
+
+    server_->Post(std::string(kChatCompletions), [this](const httplib::Request& req,
+                                                        httplib::Response& res) {
+        auto chat = parse_chat_request(req.body);
+        if (!chat) {
+            return reply_openai_error(res, chat.error());
+        }
+        auto request = chat_messages_request(*chat);
+        if (!request) {
+            return reply_openai_error(res, request.error());
+        }
+        auto submitted = submit(
+            *request,
+            {.max_tokens = chat->max_tokens, .seed = chat->seed, .tool_choice = chat->tool_choice});
+        if (!submitted) {
+            return reply_openai_error(res, submitted.error());
+        }
+        const std::shared_ptr<Job> job = std::move(*submitted);
+        auto stream = std::make_shared<CompletionStream>(
+            job->request.message_id, chat->model.empty() ? options_.model_name : chat->model,
+            unix_seconds(), chat->include_usage);
+
+        if (!chat->stream) {
+            bool ended = false;
+            while (!ended) {
+                auto update = job->updates.pop(std::chrono::hours(1));
+                if (!update) {
+                    return reply_openai_error(res, api_error("the answer did not finish"));
+                }
+                if (update->kind == Update::Kind::Failed) {
+                    return reply_openai_error(res, update->error);
+                }
+                (void)apply(*stream, *update, ended);
+            }
+            res.set_content(stream->completion().dump(
+                                -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace),
+                            "application/json");
+            return;
+        }
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [job, stream, keep_alive = options_.keep_alive](std::size_t, httplib::DataSink& sink) {
+                std::string out;
+                bool ended = false;
+                if (auto update = job->updates.pop(keep_alive)) {
+                    out = apply(*stream, *update, ended);
+                } else if (job->updates.closed()) {
+                    // The engine stopped without an end: the server shuts down.
+                    out = stream->error(api_error("the server stopped"));
+                    ended = true;
+                } else {
+                    out = CompletionStream::keepalive();
                 }
                 if (!out.empty() && !sink.write(out.data(), out.size())) {
                     job->cancel(Cancel::ClientLeft);

@@ -15,7 +15,7 @@ macinfer serve ~/.macinfer/models/inkling-2-mini
 
 The model id is the name of the model folder, for example `inkling-2-mini` or `deepseek-v4-flash-0731`. Without `--api-key-file`, the server accepts any API key, so the examples below use the key `macinfer`. The server keeps 65,536 tokens of context for Inkling-2-Mini by default. Change it with `--context`.
 
-The server has no OpenAI Chat Completions route yet. Agents that speak only the OpenAI API cannot use it.
+Agents that speak only the OpenAI Chat Completions API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md)). The setups below use the Anthropic API.
 
 ## The base URL: with or without /v1
 
@@ -151,4 +151,3 @@ Zed reads the key from the `MACINFER_API_KEY` variable or from its settings page
 
 - Cursor sends every request through its own servers, so it cannot reach a server on your Mac.
 - Cline and Roo Code accept a custom Anthropic base URL, but their model list holds only Claude model ids.
-- Agents that speak only the OpenAI Chat Completions API need a route that `macinfer serve` does not have yet.

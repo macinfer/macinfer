@@ -145,7 +145,7 @@ void print_usage() {
                  "[--jobs <N>]\n"
                  "  macinfer bench <model_dir> [--json] [--cache-gb <GB>] [--cache-bonus <B>]\n"
                  "serve listens on 127.0.0.1 (port 8740 by default) and answers POST /v1/messages "
-                 "of the Anthropic API.\n"
+                 "of the Anthropic API\nand POST /v1/chat/completions of the OpenAI API.\n"
                  "Its control API under /macinfer/v1/ gives the status (GET status, GET events) "
                  "and what it runs\n(GET capabilities), cancels a request (POST cancel), and "
                  "loads or unloads the model (POST or\nDELETE model). GET /v1/models lists the "
@@ -1809,8 +1809,9 @@ int cmd_serve(const std::vector<std::string>& given) {
     }
     const auto served = server::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
-                     "Serving on http://127.0.0.1:{}: POST /v1/messages, and the control API "
-                     "under /macinfer/v1/; {}. {} Ctrl-C stops.",
+                     "Serving on http://127.0.0.1:{}: POST /v1/messages, POST "
+                     "/v1/chat/completions, and the control API under /macinfer/v1/; {}. {} "
+                     "Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key",
                      first ? "The model loads now."
                            : "No model: POST /macinfer/v1/model loads one.");
@@ -1993,8 +1994,9 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
     const server::inkling2::ModelRequest first{.path = dir};
     const auto served = server::inkling2::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
-                     "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, and the "
-                     "control API under /macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
+                     "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, POST "
+                     "/v1/chat/completions, and the control API under /macinfer/v1/; {}. The "
+                     "model loads now. Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key");
     });
     if (!served) {

@@ -75,6 +75,16 @@ If a download stops, run the same command again. Files that finished stay, and `
 
 For a gated or private repo, accept its terms on its Hugging Face page and set `HF_TOKEN` to an access token. To use a mirror of Hugging Face, set `HF_ENDPOINT`, for example `HF_ENDPOINT=https://hf-mirror.com`.
 
+## Benchmark your Mac
+
+`macinfer bench` does the same work on every Mac: it reads a fixed prompt of 1,024 gpt-oss tokens, then writes 256 tokens with greedy sampling. It prints the prompt and decode speeds and one summary line. Close other apps and use the power adapter before you run it:
+
+```bash
+macinfer bench models/inkling-2-mini
+```
+
+Post the summary line in Show and tell on [GitHub Discussions](https://github.com/macinfer/macinfer/discussions). That adds your Mac to the results. `--json` prints the same facts as one JSON object ([ADR-086](docs/adr/ADR-086-macinfer-bench.md)).
+
 ## Local API server
 
 `macinfer serve` exposes the Anthropic Messages API (`POST /v1/messages`) on `127.0.0.1:8740` for `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.

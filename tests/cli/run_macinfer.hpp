@@ -1,12 +1,13 @@
-// Runs the macinfer program in a test, as an app runs it, and gives its exit code and output
-// (tests of src/cli/main.cpp).
+// Runs the macinfer program in a test, as an app runs it, and keeps its exit code and both
+// outputs. The CLI tests share it (tests/cli/). MACINFER_CLI_PATH is the built program.
 #pragma once
+
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <spawn.h>
 #include <string>
 #include <string_view>

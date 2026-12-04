@@ -13,6 +13,7 @@
 //   macinfer serve [<model_dir>] [options]          the Anthropic Messages API for DeepSeek-V4
 //   macinfer models [--dir <models_dir>] [--json]   the model families and the model folders
 //   macinfer pull [<model>] [options]               a model from Hugging Face, checked and repacked
+//   macinfer bench <model_dir> [--json]             the same fixed run on every Mac (ADR-086)
 //
 // generate runs the whole text path: the chat prompt, sampling, the streamed answer, the
 // statistics and the profile. The model folder's config.json picks the model: gpt-oss with
@@ -29,6 +30,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +39,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -53,8 +56,10 @@
 
 #include "core/chip_specs.hpp"
 #include "core/file_io.hpp"
+#include "core/memory_stats.hpp"
 #include "core/metallib_path.hpp"
 #include "core/safetensors.hpp"
+#include "core/system_info.hpp"
 #include "core/version.hpp"
 #include "experts/expert_file.hpp"
 #include "experts/repack.hpp"
@@ -75,6 +80,7 @@
 #include "model/gpt_oss/weights.hpp"
 #include "model/inkling2/runner.hpp"
 #include "model/kv_cache.hpp"
+#include "profile/bench.hpp"
 #include "profile/profile.hpp"
 #include "server/catalog.hpp"
 #include "server/inkling2/serve.hpp"
@@ -137,6 +143,7 @@ void print_usage() {
                  "  macinfer models [--dir <models_dir>] [--json]\n"
                  "  macinfer pull [<model>] [--dir <models_dir>] [--no-repack] [--verify] "
                  "[--jobs <N>]\n"
+                 "  macinfer bench <model_dir> [--json] [--cache-gb <GB>] [--cache-bonus <B>]\n"
                  "serve listens on 127.0.0.1 (port 8740 by default) and answers POST /v1/messages "
                  "of the Anthropic API.\n"
                  "Its control API under /macinfer/v1/ gives the status (GET status, GET events) "
@@ -179,6 +186,9 @@ void print_usage() {
                  "continues them.\n--verify reads every file again. HF_TOKEN is a token for "
                  "gated repos, and HF_ENDPOINT a mirror of\nHugging Face.\n"
                  "--json prints one JSON object, for an app.\n"
+                 "bench reads a fixed prompt of 1,024 gpt-oss tokens and writes 256 tokens with "
+                 "greedy sampling, the same\non every Mac, then prints the speeds and one summary "
+                 "line to post. --json prints one JSON object instead.\n"
                  "generate takes the same DeepSeek-V4 options, with --prompt-file, --raw and "
                  "--show-reasoning.\n"
                  "--bandwidth is the RAM bandwidth for the time estimates. Without it, Apple's "
@@ -209,8 +219,9 @@ bool has_flag(const std::vector<std::string>& args, std::string_view flag) {
     return std::ranges::find(args, flag) != args.end();
 }
 
-// A number after a flag, or the default. A value that is not a number, or that is below
-// the minimum (or equal to it, when allow_minimum is false), is an error.
+// A number after a flag, or the default. A value that is not a finite number, or that is below
+// the minimum (or equal to it, when allow_minimum is false), is an error. strtod() reads "inf",
+// "nan" and "1e999" as numbers, and an infinite size turned into an integer is undefined.
 std::optional<double> number_flag(const std::vector<std::string>& args, std::string_view flag,
                                   double fallback, double minimum = 0.0,
                                   bool allow_minimum = false) {
@@ -221,7 +232,7 @@ std::optional<double> number_flag(const std::vector<std::string>& args, std::str
     char* end = nullptr;
     const double number = std::strtod(value->c_str(), &end);
     const bool in_range = allow_minimum ? number >= minimum : number > minimum;
-    if (end == value->c_str() || *end != '\0' || !in_range) {
+    if (end == value->c_str() || *end != '\0' || !std::isfinite(number) || !in_range) {
         std::println(stderr, "error: {} needs a number {} {}, got \"{}\"", flag,
                      allow_minimum ? "of at least" : "above", minimum, *value);
         return std::nullopt;
@@ -2197,6 +2208,194 @@ int cmd_generate(const std::vector<std::string>& args) {
     return 0;
 }
 
+// ----- bench (ADR-086) -----
+
+// What a bench run needs from a runner. The step function points into the runner, so the
+// runner must stay alive for the whole run.
+struct BenchRunner {
+    const generate::ModelStep* step = nullptr;
+    std::string description;
+    std::function<std::string()> stats;         // empty when the runner has none
+    std::function<std::uint64_t()> cache_bytes; // empty when the runner has no figure
+};
+
+// Runs the fixed prompt and the fixed number of tokens, then prints the result.
+int run_bench(const BenchRunner& runner, const tokenizer::BpeTokenizer& tokenizer,
+              profile::BenchResult& result, bool json) {
+    std::println(stderr, "{}", runner.description);
+    std::println(stderr,
+                 "bench: the fixed prompt, then {} tokens. For numbers that compare, close other "
+                 "apps and use the power adapter.",
+                 profile::kBenchNewTokens);
+    // Raw text, greedy sampling and no stop token: every Mac does the same work, and every run
+    // writes all its tokens.
+    generate::SessionOptions options;
+    options.chat = false;
+    options.generate.max_new_tokens = profile::kBenchNewTokens;
+    options.generate.sampling = {.temperature = 0.0F, .top_p = 1.0F, .seed = 0};
+    generate::SessionOutput output;
+    output.answer = [](std::string_view) {}; // the text is not part of the result
+    if (runner.cache_bytes) {
+        result.cache_start_bytes = runner.cache_bytes();
+    }
+    // The swap counters of the whole Mac before and after the run show memory pressure.
+    const auto before = read_memory_counters();
+    auto run = generate::run_prompt(tokenizer, *runner.step, std::string(profile::bench_prompt()),
+                                    options, output);
+    if (!run) {
+        return report(run.error());
+    }
+    if (const auto after = read_memory_counters(); before && after) {
+        const auto grown = [](std::uint64_t from, std::uint64_t to) {
+            return to > from ? to - from : std::uint64_t{0};
+        };
+        result.swap_in_bytes = after->bytes(grown(before->swapins, after->swapins));
+        result.swap_out_bytes = after->bytes(grown(before->swapouts, after->swapouts));
+    }
+    const auto& stats = run->generation.stats;
+    result.prompt_tokens = stats.prompt_tokens;
+    result.prompt_seconds = stats.prefill_seconds;
+    result.new_tokens = stats.new_tokens;
+    result.decode_seconds = stats.decode_seconds;
+    if (runner.cache_bytes) {
+        result.cache_bytes = runner.cache_bytes();
+    }
+    if (runner.stats) {
+        std::println(stderr, "{}", runner.stats());
+    }
+    if (result.new_tokens != profile::kBenchNewTokens) {
+        std::println(stderr, "warning: the run wrote {} tokens, not {}", result.new_tokens,
+                     profile::kBenchNewTokens);
+    }
+    if (const std::string pressure = profile::memory_pressure_text(result); !pressure.empty()) {
+        std::println(stderr,
+                     "warning: memory pressure: {}, because other apps needed RAM. For numbers "
+                     "that compare, close other apps, wait a minute, and run again.",
+                     pressure);
+    }
+    if (json) {
+        std::println("{}", profile::bench_json(result).dump(2));
+        return 0;
+    }
+    std::println("Mac:     {}", profile::machine_text(result.machine));
+    std::println("Model:   {} ({}{})", result.model, result.family,
+                 result.routing.empty() ? "" : ", " + result.routing);
+    std::println("Prompt:  {} tokens, first token after {:.2f} s ({:.0f} tokens/s)",
+                 result.prompt_tokens, result.prompt_seconds,
+                 profile::prompt_tokens_per_second(result));
+    std::println("Decode:  {} tokens, {:.1f} tokens/s", result.new_tokens,
+                 profile::decode_tokens_per_second(result));
+    std::println("Memory:  macOS swapped {:.2f} GB in and {:.2f} GB out during the run{}",
+                 gb(result.swap_in_bytes), gb(result.swap_out_bytes),
+                 result.cache_start_bytes > 0
+                     ? std::format("; expert cache {:.2f} GB, then {:.2f} GB",
+                                   gb(result.cache_start_bytes), gb(result.cache_bytes))
+                     : std::string());
+    std::println("Summary: {}", profile::bench_summary(result));
+    return 0;
+}
+
+// `macinfer bench`: the same prompt and the same number of greedy tokens on every Mac
+// (profile/bench.hpp), with one summary line to post. The runners get the options that
+// `generate` gives them by default, with the context of profile::kBenchContext.
+int cmd_bench(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = std::filesystem::path(args[0]).lexically_normal();
+    static constexpr std::array<std::string_view, 2> kWithValue = {"--cache-gb", "--cache-bonus"};
+    static constexpr std::array<std::string_view, 1> kAlone = {"--json"};
+    const auto positional = positional_args(args, kWithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: bench takes only a model folder: its prompt is fixed");
+        return 2;
+    }
+    const Family family = model_family(dir);
+    const auto id = family_id(family);
+    if (!id) {
+        std::println(stderr, "error: {} has no config.json of a model that MacInfer runs",
+                     dir.string());
+        return 1;
+    }
+    if (family != Family::DeepseekV4 && flag_value(args, "--cache-bonus")) {
+        std::println(stderr, "error: --cache-bonus is for DeepSeek-V4 only");
+        return 2;
+    }
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto cache_bonus = number_flag(args, "--cache-bonus", kCacheBonus, 0, true);
+    if (!cache_gb || !cache_bonus) {
+        return 2;
+    }
+    const auto cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+
+    profile::BenchResult result;
+    result.version = std::string(version());
+    {
+        const metal::ScopedPool pool;
+        if (auto device = metal::Device::create_default()) {
+            const auto info = device->info();
+            result.machine.chip = info.name;
+            result.machine.gpu_cores = info.gpu_cores;
+        }
+    }
+    result.machine.ram_bytes = physical_ram_bytes().value_or(0);
+    result.machine.macos = macos_version().value_or("");
+    result.model = profile::bench_model_name(args[0]);
+    result.family = std::string(*id);
+
+    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    const bool json = has_flag(args, "--json");
+    if (family == Family::DeepseekV4) {
+        deepseek_v4::RunnerOptions options;
+        options.max_context = profile::kBenchContext;
+        options.expert_cache_bytes = cache_bytes;
+        options.prefetch = true;
+        options.shrink_cache = true;
+        options.cache_bonus = static_cast<float>(*cache_bonus);
+        auto model = deepseek_v4::open_runner(dir, options);
+        if (!model) {
+            return report(model.error());
+        }
+        result.routing = *cache_bonus > 0 ? std::format("cache bonus {:g}", *cache_bonus)
+                                          : std::string("exact routing");
+        return run_bench({.step = &model->step,
+                          .description = model->description,
+                          .stats = model->stats,
+                          .cache_bytes = [&] { return model->cache_use().bytes; }},
+                         *tokenizer, result, json);
+    }
+    if (family == Family::Inkling2) {
+        inkling2::RunnerOptions options;
+        options.max_context = profile::kBenchContext;
+        options.expert_cache_bytes = cache_bytes;
+        options.prefetch = true;
+        options.shrink_cache = true;
+        auto model = inkling2::open_runner(dir, options);
+        if (!model) {
+            return report(model.error());
+        }
+        return run_bench({.step = &model->step,
+                          .description = model->description,
+                          .stats = model->stats,
+                          .cache_bytes = [&] { return model->cache_use().bytes; }},
+                         *tokenizer, result, json);
+    }
+    gpt_oss::RunnerOptions options;
+    options.max_context = profile::kBenchContext;
+    options.expert_cache_bytes = cache_bytes;
+    options.prefetch = true;
+    auto model = gpt_oss::open_runner(dir, options);
+    if (!model) {
+        return report(model.error());
+    }
+    return run_bench(
+        {.step = &model->step, .description = model->description, .stats = model->stats},
+        *tokenizer, result, json);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2246,6 +2445,9 @@ int main(int argc, char** argv) {
     }
     if (command == "pull") {
         return cmd_pull(args);
+    }
+    if (command == "bench" && !args.empty()) {
+        return cmd_bench(args);
     }
     print_usage();
     return 2;

@@ -9,6 +9,7 @@ add_executable(macinfer_tests
   core/chip_specs_test.cpp
   core/memory_stats_test.cpp
   core/metallib_path_test.cpp
+  core/system_info_test.cpp
   cpu/ops_test.cpp
   metal/metal_test.cpp
   kernels/calibrate_test.cpp
@@ -50,6 +51,7 @@ add_executable(macinfer_tests
   generate/prefix_state_test.cpp
   generate/state_slots_test.cpp
   profile/profile_test.cpp
+  profile/bench_test.cpp
   experts/repack_test.cpp
   experts/reader_test.cpp
   experts/cache_policy_test.cpp
@@ -112,9 +114,9 @@ if(TARGET macinfer-repack)
   add_dependencies(macinfer_tests macinfer-repack)
 endif()
 
-# The tests of `macinfer models` start the macinfer program.
+# The tests of `macinfer models` and `macinfer bench` start the macinfer program.
 if(TARGET macinfer)
-  target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp)
+  target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp cli/bench_command_test.cpp)
   target_compile_definitions(macinfer_tests PRIVATE MACINFER_CLI_PATH="$<TARGET_FILE:macinfer>")
   add_dependencies(macinfer_tests macinfer)
 endif()

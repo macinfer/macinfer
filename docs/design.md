@@ -132,6 +132,8 @@ MacInfer tests every layer of the stack bottom-up ([`tests/README.md`](../tests/
 
 `bench/day_one.sh` captures a full baseline on a new Mac ([ADR-015](adr/ADR-015-day-one-kit.md)). `bench/competitors/compare.py` compares MacInfer against llama.cpp, MLX, and Ollama on fixed prompts (`bench/prompts/p32.txt`, `p1024.txt`, `p8192.txt`, see [ADR-035](adr/ADR-035-engine-comparison.md)). `bench/cache_hit_rate.cpp` replays recorded routing traces through the engine's exact cache policy in milliseconds.
 
+`macinfer bench <model_dir>` does the same run on every Mac, also from a Homebrew install: `p1024.txt` as raw text, then 256 greedy tokens with no stop token. It prints both speeds, the Mac, the swap traffic and the expert cache, and one summary line to post. When the memory watch made the cache smaller, the line names the memory pressure ([ADR-086](adr/ADR-086-macinfer-bench.md)).
+
 ## Milestones and roadmap
 
 Completed milestones:

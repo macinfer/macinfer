@@ -76,7 +76,7 @@ For a gated or private repo, accept its terms on its Hugging Face page and set `
 macinfer bench ~/.macinfer/models/inkling-2-mini
 ```
 
-Post the summary line in Show and tell on [GitHub Discussions](https://github.com/macinfer/macinfer/discussions). That adds your Mac to the results. `--json` prints the same facts as one JSON object ([ADR-086](docs/adr/ADR-086-macinfer-bench.md)).
+Post the summary line in the [benchmark results discussion](https://github.com/macinfer/macinfer/discussions/14), or use the "Benchmark result" issue form. That adds your Mac to the results. `--json` prints the same facts as one JSON object ([ADR-086](docs/adr/ADR-086-macinfer-bench.md)).
 
 ## Local API server
 

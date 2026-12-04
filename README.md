@@ -101,6 +101,8 @@ curl http://127.0.0.1:8740/v1/messages \
   }'
 ```
 
+Coding agents such as Claude Code, Pi, OpenCode, Crush, Goose, Zed, Continue, Aider and the DeepSeek Harness app can use the server. Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each one.
+
 Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (status, events, cancel, load, and unload). Read [ADR-062](docs/adr/ADR-062-macinfer-serve.md) for the control API specification.
 
 ## Memory and expert cache

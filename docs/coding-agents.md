@@ -23,8 +23,8 @@ The server answers at `http://127.0.0.1:8740/v1/messages`. Agents differ in what
 
 | Agent | Base URL to enter |
 | --- | --- |
-| Claude Code, Pi, Crush, Goose, Zed, Aider | `http://127.0.0.1:8740` |
-| OpenCode, Kilo Code, Continue | `http://127.0.0.1:8740/v1` |
+| Claude Code, Pi, Zed | `http://127.0.0.1:8740` |
+| OpenCode, Kilo Code | `http://127.0.0.1:8740/v1` |
 
 If the agent reports HTTP 404, try the other form.
 
@@ -116,38 +116,6 @@ Keep the `limit` values. Without them, OpenCode guesses the context size of a mo
 
 Kilo Code uses the OpenCode configuration format. Put the OpenCode provider above in `~/.config/kilo/kilo.json` or `./kilo.json`, and change `$schema` to `https://app.kilo.ai/config.json`. Keep the `limit` values. Without them, Kilo Code turns off its automatic context management.
 
-## Crush
-
-Add a provider to `~/.config/crush/crush.json`:
-
-```json
-{
-  "providers": {
-    "macinfer": {
-      "type": "anthropic",
-      "base_url": "http://127.0.0.1:8740",
-      "api_key": "macinfer",
-      "models": [
-        { "id": "inkling-2-mini", "name": "Inkling 2 Mini", "context_window": 65536, "default_max_tokens": 16384 }
-      ]
-    }
-  }
-}
-```
-
-Do not add `/v1` here, although the Crush documentation shows it for Anthropic. Crush sends custom providers through the Anthropic Go SDK, which adds `/v1/messages` itself.
-
-## Goose
-
-Set these variables, then start `goose session`:
-
-```bash
-export GOOSE_PROVIDER=anthropic
-export GOOSE_MODEL=inkling-2-mini
-export ANTHROPIC_HOST=http://127.0.0.1:8740
-export ANTHROPIC_API_KEY=macinfer
-```
-
 ## Zed
 
 Add a provider to the Zed `settings.json`:
@@ -174,40 +142,6 @@ Add a provider to the Zed `settings.json`:
 ```
 
 Zed reads the key from the `MACINFER_API_KEY` variable or from its settings page.
-
-## Continue
-
-Add a model to `~/.continue/config.yaml`:
-
-```yaml
-models:
-  - name: Inkling 2 Mini
-    provider: anthropic
-    model: inkling-2-mini
-    apiBase: http://127.0.0.1:8740/v1/
-    apiKey: macinfer
-```
-
-## Aider
-
-```bash
-export ANTHROPIC_API_BASE=http://127.0.0.1:8740
-export ANTHROPIC_API_KEY=macinfer
-aider --model anthropic/inkling-2-mini
-```
-
-To stop the warning about an unknown context size, put this in `.aider.model.metadata.json`:
-
-```json
-{
-  "anthropic/inkling-2-mini": {
-    "max_input_tokens": 65536,
-    "max_output_tokens": 16384,
-    "litellm_provider": "anthropic",
-    "mode": "chat"
-  }
-}
-```
 
 ## Agents that cannot use MacInfer yet
 

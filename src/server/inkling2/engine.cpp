@@ -361,32 +361,36 @@ void Engine::serve(Job& job) {
                           "does not see it",
                           request.message_id));
     }
-    end(job, {.kind = Update::Kind::Finished,
-              .output_tokens = static_cast<std::int64_t>(generated.size()),
-              .stop_reason = stop_reason,
-              .stop_sequence = stop_sequence});
+    const Update finished{.kind = Update::Kind::Finished,
+                          .output_tokens = static_cast<std::int64_t>(generated.size()),
+                          .stop_reason = stop_reason,
+                          .stop_sequence = stop_sequence};
 
     // 4. The answer's tokens, as the client's copy of it renders: a turn that stopped early
     // gets the tokens that close it in the template's form (Inkling2Parser::closing_tokens).
     // An answer cut at a stop sequence is not kept: the client's copy lacks the sequence that
-    // the model wrote. A kept answer also gets a checkpoint at its end, where the client's
-    // next message starts.
-    if (!stop_sequence.empty()) {
-        return;
+    // the model wrote. The tokens go into the answer memory before the end goes out: a client
+    // can send its next request as soon as it reads the end, and that request must find them
+    // (ADR-089).
+    const bool keep = stop_sequence.empty();
+    if (keep) {
+        std::vector<std::int32_t> body = std::move(generated);
+        if (!done) {
+            const auto closing = parser->closing_tokens();
+            body.insert(body.end(), closing.begin(), closing.end());
+        }
+        tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
+                                    .content = parser->answer(),
+                                    .thinking = parser->reasoning(),
+                                    .tool_calls = parser->tool_calls()};
+        answers_.remember(request.message_id, canonical_answer(turn), std::move(body));
     }
-    if (prefix_.tokens().size() > prompt.size()) {
+    end(job, finished);
+    // A kept answer also gets a checkpoint at its end, where the client's next message
+    // starts. The next job waits for this one, so the copy can follow the end.
+    if (keep && prefix_.tokens().size() > prompt.size()) {
         prefix_.checkpoint();
     }
-    std::vector<std::int32_t> body = std::move(generated);
-    if (!done) {
-        const auto closing = parser->closing_tokens();
-        body.insert(body.end(), closing.begin(), closing.end());
-    }
-    tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
-                                .content = parser->answer(),
-                                .thinking = parser->reasoning(),
-                                .tool_calls = parser->tool_calls()};
-    answers_.remember(request.message_id, canonical_answer(turn), std::move(body));
 }
 
 } // namespace macinfer::server::inkling2

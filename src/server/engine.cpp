@@ -359,34 +359,38 @@ void Engine::serve(Job& job) {
     if (!done) {
         send(parser->finish());
     }
-    end(job, {.kind = Update::Kind::Finished,
-              .output_tokens = static_cast<std::int64_t>(generated.size()),
-              .stop_reason = stop_reason,
-              .stop_sequence = stop_sequence});
+    const Update finished{.kind = Update::Kind::Finished,
+                          .output_tokens = static_cast<std::int64_t>(generated.size()),
+                          .stop_reason = stop_reason,
+                          .stop_sequence = stop_sequence};
 
     // 4. The answer's tokens, as the client's copy of it renders: a turn that stopped early
     // gets the </think> of open reasoning and the end token, which the format writes. An
     // answer cut at a stop sequence is not kept: the client's copy lacks the sequence that
-    // the model wrote. A kept answer also gets a checkpoint at its end, where the client's
-    // next message starts.
-    if (!stop_sequence.empty()) {
-        return;
+    // the model wrote. The tokens go into the answer memory before the end goes out: a
+    // client can send its next request as soon as it reads the end, and that request must
+    // find them (ADR-089).
+    const bool keep = stop_sequence.empty();
+    if (keep) {
+        AnswerMemory::Answer answer{request.thinking, std::move(generated)};
+        if (!done) {
+            if (request.thinking && !parser->reasoning_closed() && think_end_ >= 0) {
+                answer.body.push_back(think_end_);
+            }
+            answer.body.push_back(eos_);
+        }
+        tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
+                                    .content = parser->answer(),
+                                    .thinking = parser->reasoning(),
+                                    .tool_calls = parser->tool_calls()};
+        answers_.remember(request.message_id, canonical_answer(turn), std::move(answer));
     }
-    if (prefix_.tokens().size() > prompt.size()) {
+    end(job, finished);
+    // A kept answer also gets a checkpoint at its end, where the client's next message
+    // starts. The next job waits for this one, so the copy can follow the end.
+    if (keep && prefix_.tokens().size() > prompt.size()) {
         prefix_.checkpoint();
     }
-    AnswerMemory::Answer answer{request.thinking, std::move(generated)};
-    if (!done) {
-        if (request.thinking && !parser->reasoning_closed() && think_end_ >= 0) {
-            answer.body.push_back(think_end_);
-        }
-        answer.body.push_back(eos_);
-    }
-    tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
-                                .content = parser->answer(),
-                                .thinking = parser->reasoning(),
-                                .tool_calls = parser->tool_calls()};
-    answers_.remember(request.message_id, canonical_answer(turn), std::move(answer));
 }
 
 } // namespace macinfer::server

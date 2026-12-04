@@ -322,8 +322,15 @@ void Engine::serve(Job& job) {
     std::string stop_reason = "max_tokens";
     std::string stop_sequence;
     bool done = false;
+    // A named function of tool_choice: its opening goes in once the reasoning is closed, at
+    // once in chat mode. A forced token takes the place of a sampled one.
+    std::size_t forced = 0;
+    // tool_choice none: the answer stopped where the model started a call.
+    bool call_cut = false;
     for (int n = 0; n < request.max_new_tokens && !job.cancelled; ++n) {
-        auto token = sampler.sample(logits);
+        const bool force = forced < request.forced_call.size() && parser->reasoning_closed();
+        auto token =
+            force ? Result<std::int32_t>(request.forced_call[forced++]) : sampler.sample(logits);
         if (!token) {
             return fail(job, api_error(token.error().describe()));
         }
@@ -334,6 +341,13 @@ void Engine::serve(Job& job) {
         }
         send(*step);
         progress(generated.size(), generated.size() - 1);
+        if (!request.tool_calls && parser->part() == tokenizer::DeepseekParser::Part::ToolCalls) {
+            // The parser keeps the block's text, so no part of the call reached the client.
+            done = true;
+            call_cut = true;
+            stop_reason = "end_turn";
+            break;
+        }
         if (step->done) {
             done = true;
             stop_reason = !step->stop_sequence.empty()    ? "stop_sequence"
@@ -367,10 +381,10 @@ void Engine::serve(Job& job) {
     // 4. The answer's tokens, as the client's copy of it renders: a turn that stopped early
     // gets the </think> of open reasoning and the end token, which the format writes. An
     // answer cut at a stop sequence is not kept: the client's copy lacks the sequence that
-    // the model wrote. The tokens go into the answer memory before the end goes out: a
-    // client can send its next request as soon as it reads the end, and that request must
-    // find them (ADR-089).
-    const bool keep = stop_sequence.empty();
+    // the model wrote. Nor is an answer cut where a call started (tool_choice none). The
+    // tokens go into the answer memory before the end goes out: a client can send its next
+    // request as soon as it reads the end, and that request must find them (ADR-089).
+    const bool keep = stop_sequence.empty() && !call_cut;
     if (keep) {
         AnswerMemory::Answer answer{request.thinking, std::move(generated)};
         if (!done) {
@@ -383,7 +397,10 @@ void Engine::serve(Job& job) {
                                     .content = parser->answer(),
                                     .thinking = parser->reasoning(),
                                     .tool_calls = parser->tool_calls()};
-        answers_.remember(request.message_id, canonical_answer(turn), std::move(answer));
+        TokenHash prompt_hash;
+        prompt_hash.add(request.prompt);
+        answers_.remember(request.message_id, canonical_answer(turn), std::move(answer),
+                          visible_answer(turn), prompt_hash.value());
     }
     end(job, finished);
     // A kept answer also gets a checkpoint at its end, where the client's next message

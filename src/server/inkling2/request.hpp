@@ -49,6 +49,10 @@ struct MessagesRequest {
     // For each message, the key of the answer that this server wrote, if the client sent back
     // one of its own answers (server::answer_key()). Empty for the other messages.
     std::vector<std::string> answer_keys;
+    // Chat Completions (ADR-089): an OpenAI client often sends an answer back without its
+    // reasoning. prompt_tokens() then also finds the server's answer by its text and calls,
+    // where the prompt before it is the prompt that the model answered.
+    bool find_answers_by_text = false;
 };
 
 std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view body);

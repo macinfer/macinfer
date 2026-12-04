@@ -5,6 +5,7 @@
 #include <format>
 
 #include "metal/foundation.hpp"
+#include "tokenizer/inkling2_chat.hpp"
 #include "tokenizer/inkling2_parser.hpp"
 
 namespace macinfer::server::inkling2 {
@@ -64,6 +65,10 @@ Engine::Engine(EngineModel model, const tokenizer::BpeTokenizer& tokenizer, Answ
                .read_chunk = kReadChunk,
                .max_park_bytes = options.max_park_bytes,
                .slots = slots_ ? &*slots_ : nullptr}) {
+    model_id_ = tokenizer_.token_id(tokenizer::kInkling2Model).value_or(-1);
+    thinking_id_ = tokenizer_.token_id(tokenizer::kInkling2Thinking).value_or(-1);
+    tool_json_id_ = tokenizer_.token_id(tokenizer::kInkling2ToolJson).value_or(-1);
+    end_turn_id_ = tokenizer_.token_id(tokenizer::kInkling2EndTurn).value_or(-1);
     // The engine thread does not run yet, so this thread can read the cache.
     const CacheCounters counters = read_cache();
     publish([&](ServerStatus& status) {
@@ -319,18 +324,57 @@ void Engine::serve(Job& job) {
     std::string stop_reason = "max_tokens";
     std::string stop_sequence;
     bool done = false;
+    // A named function of tool_choice. The model writes its reasoning message first. Where it
+    // then picks the content token of another message, the call's name and the start of its
+    // JSON go in instead, after the role token that it wrote. A turn that would end without a
+    // call gets the role token too. Forced tokens take the place of sampled ones.
+    std::deque<std::int32_t> forced;
+    bool force_open = !request.forced_call.empty();
+    // tool_choice none: the answer stopped where the model started a call.
+    bool call_cut = false;
     for (int n = 0; n < request.max_new_tokens && !job.cancelled; ++n) {
-        auto token = sampler.sample(logits);
-        if (!token) {
-            return fail(job, api_error(token.error().describe()));
+        std::int32_t token = 0;
+        if (!forced.empty()) {
+            token = forced.front();
+            forced.pop_front();
+        } else {
+            auto sampled = sampler.sample(logits);
+            if (!sampled) {
+                return fail(job, api_error(sampled.error().describe()));
+            }
+            token = *sampled;
+            if (force_open) {
+                const bool after_role = !generated.empty() && generated.back() == model_id_ &&
+                                        parser->place() == Parser::Place::InHeader;
+                if (after_role && token != thinking_id_) {
+                    forced.assign(request.forced_call.begin(), request.forced_call.end());
+                } else if (parser->place() == Parser::Place::BetweenMessages &&
+                           token == end_turn_id_) {
+                    forced.push_back(model_id_);
+                    forced.insert(forced.end(), request.forced_call.begin(),
+                                  request.forced_call.end());
+                }
+                if (!forced.empty()) {
+                    force_open = false;
+                    token = forced.front();
+                    forced.pop_front();
+                }
+            }
         }
-        generated.push_back(*token);
-        auto step = parser->push(*token);
+        generated.push_back(token);
+        auto step = parser->push(token);
         if (!step) {
             return fail(job, api_error(step.error().describe()));
         }
         send(*step);
         progress(generated.size(), generated.size() - 1);
+        if (!request.tool_calls && token == tool_json_id_) {
+            // A call's name and JSON are the part Other, so no part of it reached the client.
+            done = true;
+            call_cut = true;
+            stop_reason = "end_turn";
+            break;
+        }
         if (step->done) {
             done = true;
             stop_reason = !step->stop_sequence.empty()    ? "stop_sequence"
@@ -344,7 +388,7 @@ void Engine::serve(Job& job) {
             static_cast<std::int64_t>(prefix_.tokens().size()) + 1 >= max_context_) {
             break;
         }
-        auto decoded = prefix_.decode(*token);
+        auto decoded = prefix_.decode(token);
         if (!decoded) {
             return fail(job, api_error("decoding failed: " + decoded.error().describe()));
         }
@@ -369,10 +413,10 @@ void Engine::serve(Job& job) {
     // 4. The answer's tokens, as the client's copy of it renders: a turn that stopped early
     // gets the tokens that close it in the template's form (Inkling2Parser::closing_tokens).
     // An answer cut at a stop sequence is not kept: the client's copy lacks the sequence that
-    // the model wrote. The tokens go into the answer memory before the end goes out: a client
-    // can send its next request as soon as it reads the end, and that request must find them
-    // (ADR-089).
-    const bool keep = stop_sequence.empty();
+    // the model wrote. Nor is an answer cut where a call started (tool_choice none). The
+    // tokens go into the answer memory before the end goes out: a client can send its next
+    // request as soon as it reads the end, and that request must find them (ADR-089).
+    const bool keep = stop_sequence.empty() && !call_cut;
     if (keep) {
         std::vector<std::int32_t> body = std::move(generated);
         if (!done) {
@@ -383,7 +427,10 @@ void Engine::serve(Job& job) {
                                     .content = parser->answer(),
                                     .thinking = parser->reasoning(),
                                     .tool_calls = parser->tool_calls()};
-        answers_.remember(request.message_id, canonical_answer(turn), std::move(body));
+        TokenHash prompt_hash;
+        prompt_hash.add(request.prompt);
+        answers_.remember(request.message_id, canonical_answer(turn), std::move(body),
+                          visible_answer(turn), prompt_hash.value());
     }
     end(job, finished);
     // A kept answer also gets a checkpoint at its end, where the client's next message

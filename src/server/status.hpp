@@ -53,7 +53,8 @@ struct ServerStatus {
     std::string model_name;
     std::int64_t model_max_context = 0; // the longest context of its config.json; 0: unknown
     std::int64_t context_window = 0;
-    float cache_bonus = 0.0f; // 0: the exact router
+    float cache_bonus = 0.0f;   // 0: the exact router
+    std::int64_t loaded_at = 0; // Unix seconds when the load ended, for GET /v1/models
 
     // While a model is loaded.
     std::int64_t context_used = 0; // the tokens that the model's state holds
@@ -80,8 +81,9 @@ std::string state_name(const ServerStatus& status);
 // The JSON object of GET /macinfer/v1/status. Fields that do not apply are left out. The model
 // object names the family of the model, its efforts and its default effort.
 nlohmann::ordered_json status_json(const ServerStatus& status);
-// The body of GET /v1/models, in the shape of Anthropic's list of models: the loaded model, or
-// an empty list. A model that still loads is not in the list yet.
+// The body of GET /v1/models: the loaded model, or an empty list. A model that still loads is
+// not in the list yet. The body has the fields of Anthropic's list of models and of OpenAI's,
+// so the clients of both APIs read it (ADR-089).
 nlohmann::ordered_json model_list_json(const ServerStatus& status);
 // One event of GET /macinfer/v1/events: "event: status", with the same object.
 std::string status_event(const ServerStatus& status);

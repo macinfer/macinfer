@@ -47,6 +47,9 @@ target_sources(macinfer_engine PRIVATE
   inkling2/gpu_runner.cpp
   inkling2/gpu_runner_prompt.cpp
   inkling2/runner.cpp
+
+  # Qwen 4 (milestone 11).
+  qwen4/config.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

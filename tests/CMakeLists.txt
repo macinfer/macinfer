@@ -93,6 +93,7 @@ add_executable(macinfer_tests
   model/inkling2_gpu_test.cpp
   model/inkling2_real_layer_test.cpp
   model/inkling2_real_gpu_test.cpp
+  model/qwen4_config_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp
   end_to_end/deepseek_v4_chat_test.cpp
   end_to_end/inkling2_chat_test.cpp

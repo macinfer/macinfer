@@ -19,6 +19,7 @@ models/*
 # Small synthetic fixtures stay in git as plain files:
 !tests/fixtures/deepseek_v4/*.safetensors
 !tests/fixtures/inkling2/*.safetensors
+!tests/fixtures/qwen4/*.safetensors
 
 # Benchmark and profile output. Raw runs and logs stay on the Mac that measured them,
 # and the ADRs in docs/adr/ hold the published numbers.
@@ -38,3 +39,5 @@ CLAUDE.local.md
 
 # Partial downloads from tools/fetch_test_data.py
 *.part
+
+.venv-*/

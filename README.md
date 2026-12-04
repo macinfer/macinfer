@@ -75,6 +75,15 @@ If a download stops, run the same command again. Files that finished stay, and `
 
 For a gated or private repo, accept its terms on its Hugging Face page and set `HF_TOKEN` to an access token. To use a mirror of Hugging Face, set `HF_ENDPOINT`, for example `HF_ENDPOINT=https://hf-mirror.com`.
 
+`macinfer models` lists the folders in the models folder. For each folder it shows the state, the size on the SSD and the repo that the folder came from. A model folder holds the checkpoint and its repack, so it takes about twice the size of the checkpoint. To delete a folder, run `macinfer rm` with an id from that list:
+
+```bash
+macinfer models
+macinfer rm gpt-oss-20b
+```
+
+`macinfer rm` asks before it deletes. In a script, add `--yes`. It deletes only folders inside the models folder, and only folders that hold a model ([ADR-088](docs/adr/ADR-088-model-folders-on-the-ssd.md)).
+
 ## Benchmark your Mac
 
 `macinfer bench` does the same work on every Mac: it reads a fixed prompt of 1,024 gpt-oss tokens, then writes 256 tokens with greedy sampling. It prints the prompt and decode speeds and one summary line. Close other apps and use the power adapter before you run it:

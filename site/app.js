@@ -312,7 +312,7 @@ const QUICKSTART = {
     },
     {
       title: "2. Download Inkling-2-Mini (20 GB)",
-      desc: "Download the official checkpoint from Hugging Face, compare every checksum, and repack the routed experts into ~/.macinfer/models.",
+      desc: "Pull downloads the official checkpoint from Hugging Face, compares every checksum, and repacks the routed experts into ~/.macinfer/models.",
       cmd: "macinfer pull inkling-2-mini"
     },
     {
@@ -329,7 +329,7 @@ const QUICKSTART = {
     },
     {
       title: "2. Download gpt-oss-20b (14 GB)",
-      desc: "Download only the MXFP4 and BF16 files that MacInfer reads (13.8 of 41.3 GB), check them, and repack.",
+      desc: "Pull downloads only the MXFP4 and BF16 files that MacInfer reads (13.8 of 41.3 GB), compares their checksums, and repacks them.",
       cmd: "macinfer pull gpt-oss-20b"
     },
     {
@@ -346,7 +346,7 @@ const QUICKSTART = {
     },
     {
       title: "2. Download DeepSeek-V4-Flash-0731 (167 GB)",
-      desc: "Pull checks first that the SSD has space for the download and the 156 GB repack. If the download stops, run it again to continue.",
+      desc: "Pull first makes sure that the SSD has space for the download and the 156 GB repack. If the download stops, run the command again. It continues where it stopped.",
       cmd: "macinfer pull deepseek-v4-flash-0731"
     },
     {

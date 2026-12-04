@@ -12,7 +12,7 @@ Visit the [project page](https://macinfer.github.io/macinfer/) for an overview a
 brew install macinfer/tap/macinfer
 ```
 
-2. Download, check and repack `Inkling-2-Mini` (about 20 GB). The model goes to `~/.macinfer/models/inkling-2-mini`:
+2. Get `Inkling-2-Mini` (about 20 GB) with `macinfer pull`. It downloads the model, compares each file with its checksum, and repacks it into `~/.macinfer/models/inkling-2-mini`:
 
 ```bash
 macinfer pull inkling-2-mini
@@ -101,7 +101,7 @@ curl http://127.0.0.1:8740/v1/messages \
   }'
 ```
 
-Coding agents such as Claude Code, Pi, OpenCode, Kilo Code, Zed and the DeepSeek Harness app can use the server. Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each one.
+Coding agents (apps that edit code and run tools with a language model) can use the server, for example Claude Code, Pi, OpenCode, Kilo Code, Zed and the DeepSeek Harness app. Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each one.
 
 Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (status, events, cancel, load, and unload). Read [ADR-062](docs/adr/ADR-062-macinfer-serve.md) for the control API specification.
 
@@ -118,7 +118,7 @@ For `DeepSeek-V4`, `chat`, `generate`, and `serve` apply `--cache-bonus 0.32` du
 MacInfer supports Apple silicon Macs from the M2 family onward ([ADR-081](docs/adr/ADR-081-supported-macs-m2-and-later.md)). CMake downloads `metal-cpp`, `nlohmann/json`, `PCRE2`, `cpp-httplib`, and `GoogleTest` automatically at configure time. The Metal 4 kernels use FP4 and FP8 TensorOps (Apple GPU matrix units) and require macOS 27 and Xcode 27.
 
 - Mac: Apple silicon, M2 or later.
-- macOS: 27 or later for Metal 4 GPU kernels (26.4 or later builds the C++ host code and CPU runner). The prebuilt Homebrew binary needs 27.2 or later, because the release is built with the macOS 27.2 SDK.
+- macOS: 27 or later for Metal 4 GPU kernels (26.4 or later builds the C++ host code and CPU runner). The prebuilt Homebrew binary needs 27.2 or later, because we build the release with the macOS 27.2 SDK.
 - Xcode: full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 - Build tools: Apple clang 21 or later, CMake 3.28 or later, Ninja (`brew install ninja`), and `uv`.
 

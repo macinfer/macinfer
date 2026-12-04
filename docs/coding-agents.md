@@ -59,7 +59,7 @@ DeepSeek Harness reads its configuration overrides from `~/Library/Application S
         maxTokens: 16384
 ```
 
-The app hides the route until it has an API key. Enter any key on its DeepSeek page, or the key in your `--api-key-file`. Start the server with the DeepSeek model and `--context 131072`, or lower `contextWindow` to the context of the server. The web search of DeepSeek Harness calls DeepSeek's own servers and does not work with a local model.
+The app hides the route until it has an API key. Enter any key on its DeepSeek page, or the key in your `--api-key-file`. Start the server with the DeepSeek model and `--context 131072`, or lower `contextWindow` to the context of the server. The web search of DeepSeek Harness sends its requests to the servers of DeepSeek, so it does not work with a local model.
 
 ## Pi (tested)
 
@@ -145,7 +145,7 @@ Add a provider to the Zed `settings.json`:
 }
 ```
 
-Zed reads the key from the `MACINFER_API_KEY` variable or from its settings page.
+Zed reads the key from the `MACINFER_API_KEY` variable or from its settings page. This setup has no end-to-end test with MacInfer yet.
 
 ## Agents that cannot use MacInfer yet
 

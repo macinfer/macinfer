@@ -1,0 +1,69 @@
+name: Benchmark result
+description: Share the macinfer bench result of your Mac
+title: "bench: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `macinfer bench` does the same work on every Mac, so results from different Macs compare. Close other apps and connect the power adapter before you run it:
+
+        ```bash
+        macinfer bench ~/.macinfer/models/inkling-2-mini
+        ```
+
+        You can also post the summary line in Show and tell on GitHub Discussions.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary line
+      description: Paste the line that starts with "MacInfer" from the end of the output.
+      placeholder: "MacInfer 0.2.0 | Apple M2, 10 GPU cores, 16 GB, macOS 27.2 | inkling-2-mini | prompt 300 tokens/s | decode 15.0 tokens/s"
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      options:
+        - inkling-2-mini
+        - gpt-oss-20b
+        - deepseek-v4-flash-0731
+        - other (name it below)
+    validations:
+      required: true
+
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model and SSD size
+      description: For example "MacBook Air M3, 1 TB internal SSD" or "Mac mini M4 Pro, external Thunderbolt 5 SSD".
+    validations:
+      required: true
+
+  - type: dropdown
+    id: conditions
+    attributes:
+      label: Conditions during the run
+      multiple: true
+      options:
+        - Other apps closed
+        - Power adapter connected
+        - Low Power Mode on
+        - Models folder on an external SSD
+
+  - type: textarea
+    id: json
+    attributes:
+      label: JSON output (optional)
+      description: The output of the same command with --json.
+      render: json
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes (optional)
+      description: Flags you added, such as --cache-gb, and anything unusual.

@@ -10,4 +10,5 @@ target_sources(macinfer_engine PRIVATE
   chip_specs.cpp
   memory_stats.cpp
   metallib_path.cpp
+  system_info.cpp
 )

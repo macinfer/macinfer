@@ -6,7 +6,7 @@ Visit the [project page](https://macinfer.github.io/macinfer/) for an overview a
 
 ## Quick start
 
-1. Install `macinfer` and `macinfer-repack` with Homebrew on an Apple silicon Mac (M2 or later, macOS 27 for GPU kernels):
+1. Install `macinfer` and `macinfer-repack` with Homebrew on an Apple silicon Mac (M2 or later, macOS 27.2 or later):
 
 ```bash
 brew install macinfer/tap/macinfer
@@ -118,7 +118,7 @@ For `DeepSeek-V4`, `chat`, `generate`, and `serve` apply `--cache-bonus 0.32` du
 MacInfer supports Apple silicon Macs from the M2 family onward ([ADR-081](docs/adr/ADR-081-supported-macs-m2-and-later.md)). CMake downloads `metal-cpp`, `nlohmann/json`, `PCRE2`, `cpp-httplib`, and `GoogleTest` automatically at configure time. The Metal 4 kernels use FP4 and FP8 TensorOps (Apple GPU matrix units) and require macOS 27 and Xcode 27.
 
 - Mac: Apple silicon, M2 or later.
-- macOS: 27 or later for Metal 4 GPU kernels (26.4 or later builds the C++ host code and CPU runner).
+- macOS: 27 or later for Metal 4 GPU kernels (26.4 or later builds the C++ host code and CPU runner). The prebuilt Homebrew binary needs 27.2 or later, because the release is built with the macOS 27.2 SDK.
 - Xcode: full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 - Build tools: Apple clang 21 or later, CMake 3.28 or later, Ninja (`brew install ninja`), and `uv`.
 

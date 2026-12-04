@@ -12,32 +12,25 @@ Visit the [project page](https://macinfer.github.io/macinfer/) for an overview a
 brew install macinfer/tap/macinfer
 ```
 
-2. Download `Inkling-2-Mini` (about 20 GB) into `models/`:
+2. Download, check and repack `Inkling-2-Mini` (about 20 GB). The model goes to `~/.macinfer/models/inkling-2-mini`:
 
 ```bash
-uvx --from huggingface_hub hf download thinkingmachines/Inkling-2-Mini --local-dir models/inkling-2-mini
+macinfer pull inkling-2-mini
 ```
 
-3. Make sure that your SSD has enough free space for both the checkpoint and the repack.
-4. Run `macinfer-repack` to group routed experts into page-aligned SSD records and compare every byte against the checkpoint:
+3. Start an interactive chat:
 
 ```bash
-macinfer-repack models/inkling-2-mini
+macinfer chat ~/.macinfer/models/inkling-2-mini
 ```
 
-5. Start an interactive chat:
+If you want `gpt-oss-20b` (about 14 GB) instead, run `macinfer pull gpt-oss-20b`. Then run one prompt with `generate`:
 
 ```bash
-macinfer chat models/inkling-2-mini
+macinfer generate ~/.macinfer/models/gpt-oss-20b "Explain hash tables in three sentences."
 ```
 
-If you want `gpt-oss-20b` (about 14 GB) instead, download `openai/gpt-oss-20b` into `models/gpt-oss-20b` and repack it. Then run one prompt with `generate`:
-
-```bash
-macinfer generate models/gpt-oss-20b "Explain hash tables in three sentences."
-```
-
-If you want `DeepSeek-V4-Flash-0731` (about 167 GB), download `deepseek-ai/DeepSeek-V4-Flash-0731` into `models/deepseek-v4-flash-0731`. Repack it, then run `macinfer chat models/deepseek-v4-flash-0731`.
+If you want `DeepSeek-V4-Flash-0731` (about 167 GB, plus 156 GB for its repack), run `macinfer pull deepseek-v4-flash-0731`. Then run `macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731`.
 
 ## Supported models
 
@@ -53,7 +46,7 @@ The table lists release-build speeds on an Apple M5 Pro (24 GB RAM, macOS 27.2.1
 
 ## Download models with `macinfer pull`
 
-`macinfer pull` downloads a model from Hugging Face, checks every file, and repacks it. Builds from the `main` branch have the command. Each line below is one complete setup:
+`macinfer pull` downloads a model from Hugging Face, checks every file, and repacks it. Each line below is one complete setup:
 
 ```bash
 macinfer pull inkling-2-mini
@@ -80,7 +73,7 @@ For a gated or private repo, accept its terms on its Hugging Face page and set `
 `macinfer bench` does the same work on every Mac: it reads a fixed prompt of 1,024 gpt-oss tokens, then writes 256 tokens with greedy sampling. It prints the prompt and decode speeds and one summary line. Close other apps and use the power adapter before you run it:
 
 ```bash
-macinfer bench models/inkling-2-mini
+macinfer bench ~/.macinfer/models/inkling-2-mini
 ```
 
 Post the summary line in Show and tell on [GitHub Discussions](https://github.com/macinfer/macinfer/discussions). That adds your Mac to the results. `--json` prints the same facts as one JSON object ([ADR-086](docs/adr/ADR-086-macinfer-bench.md)).
@@ -92,7 +85,7 @@ Post the summary line in Show and tell on [GitHub Discussions](https://github.co
 Start the server with a repacked model folder:
 
 ```bash
-macinfer serve models/inkling-2-mini --api-key-file ~/.macinfer-key
+macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key
 ```
 
 If you omit `--api-key-file`, the server accepts requests without an API key. Point `curl` or any Anthropic SDK to `http://127.0.0.1:8740`:

@@ -2,7 +2,7 @@
 
 `macinfer serve` speaks the Anthropic Messages API on `http://127.0.0.1:8740`. A coding agent is an app that edits code and runs tools with a language model. If an agent accepts a custom Anthropic base URL and a custom model id, it can use MacInfer. This page gives the setup for each agent that we know of.
 
-Two agents have end-to-end tests with MacInfer: Claude Code and DeepSeek Harness. The other setups come from the documentation and source code of each agent, as of 2026-12-04. If you test one, report the result in [issue #12](https://github.com/macinfer/macinfer/issues/12).
+Four agents have end-to-end tests with MacInfer: Claude Code, DeepSeek Harness, Pi and OpenCode. The setups for Kilo Code and Zed come from the documentation and source code of each agent, as of 2026-12-04. If you test one, report the result in [issue #12](https://github.com/macinfer/macinfer/issues/12).
 
 ## Start the server
 
@@ -61,9 +61,9 @@ DeepSeek Harness reads its configuration overrides from `~/Library/Application S
 
 The app hides the route until it has an API key. Enter any key on its DeepSeek page, or the key in your `--api-key-file`. Start the server with the DeepSeek model and `--context 131072`, or lower `contextWindow` to the context of the server. The web search of DeepSeek Harness calls DeepSeek's own servers and does not work with a local model.
 
-## Pi
+## Pi (tested)
 
-Add a provider to `~/.pi/agent/models.json`:
+Install Pi with `npm install -g @earendil-works/pi-coding-agent`. The older package `@mariozechner/pi-coding-agent` is deprecated. Add a provider to `~/.pi/agent/models.json`:
 
 ```json
 {
@@ -87,11 +87,13 @@ Add a provider to `~/.pi/agent/models.json`:
 }
 ```
 
-Pick the model with `/model` in Pi. Pi needs an `apiKey`, or it hides the model.
+Pick the model with `/model` in Pi, or start Pi with `--model macinfer/inkling-2-mini`. Pi needs an `apiKey`, or it hides the model.
 
-## OpenCode
+Test on an M5 Pro with 24 GB, with Pi 1.8.0 and Inkling-2-Mini: a one-word answer took 6.1 s. A task that read, fixed and ran a Python file took 21.5 s.
 
-Add a provider to `opencode.json` in your project:
+## OpenCode (tested)
+
+Install OpenCode with `npm install -g opencode-ai`. Add a provider to `opencode.json` in your project:
 
 ```json
 {
@@ -110,7 +112,9 @@ Add a provider to `opencode.json` in your project:
 }
 ```
 
-Keep the `limit` values. Without them, OpenCode guesses the context size of a model that it does not know. Newer OpenCode releases also document a `providers` schema with `"package": "@opencode/ai/providers/anthropic-compatible"`. If your release refuses the form above, use that schema.
+Keep the `limit` values. Without them, OpenCode guesses the context size of a model that it does not know. OpenCode 1.19.6 accepts the form above. Newer OpenCode releases also document a `providers` schema with `"package": "@opencode/ai/providers/anthropic-compatible"`. If your release refuses the form above, use that schema.
+
+Test on an M5 Pro with 24 GB, with OpenCode 1.19.6 and Inkling-2-Mini: OpenCode sends about 20,700 tokens of system prompt and tool definitions. The first answer took 43 s. A later session reused 20,480 of those tokens and answered in 18 s. A task that read, fixed and ran a Python file took 49 s.
 
 ## Kilo Code
 

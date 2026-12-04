@@ -80,7 +80,7 @@ TEST(DeepseekV4RealModel, MatchesTheReference) {
 #endif
     const auto dir = test::model_dir("deepseek-v4-flash-0731");
     const auto fixture_path = test::test_data("deepseek-v4-flash/model.safetensors");
-    if (!std::filesystem::exists(dir / "config.json") || !std::filesystem::exists(fixture_path)) {
+    if (!test::checkpoint_on_disk(dir) || !std::filesystem::exists(fixture_path)) {
         GTEST_SKIP() << "needs the checkpoint in " << dir << " and " << fixture_path
                      << "; run uv run --group fixtures "
                         "tools/fixtures/make_deepseek_v4_fixtures.py --model";

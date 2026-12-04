@@ -1,5 +1,7 @@
 # MacInfer
 
+MacInfer runs DeepSeek-V4-Flash, a model with 284B parameters and 156 GB of weights, on a MacBook Pro with 24 GB of RAM. It writes 7.7 tokens per second with the official weights ([ADR-056](docs/adr/ADR-056-v4-cache-gives-memory-back.md)).
+
 MacInfer is an inference engine for mixture-of-experts language models on Apple silicon. A mixture-of-experts model splits each feed-forward layer into specialist subnetworks (experts) and activates only a few per token. MacInfer keeps hot experts in unified RAM (memory shared by the CPU and GPU) and streams cold experts from the SSD. It runs official 4-bit and 8-bit weights with no re-quantization (no conversion to a different number format).
 
 Visit the [project page](https://macinfer.github.io/macinfer/) for an overview and Mac sizing calculator, or read [docs/design.md](docs/design.md) for the full architecture.

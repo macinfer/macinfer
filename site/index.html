@@ -120,7 +120,7 @@
           <span>Serve Inkling-2-Mini and send one request</span>
           <button type="button" class="copy-btn" id="copy-server-cmd">Copy</button>
         </div>
-        <pre><code id="server-snippet">macinfer serve models/inkling-2-mini --api-key-file ~/.macinfer-key
+        <pre><code id="server-snippet">macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key
 
 curl http://127.0.0.1:8740/v1/messages \
   -H "content-type: application/json" \

@@ -31,7 +31,7 @@ const MODELS = {
     repackGb: 156.0,
     marginGb: 2.0,
     commands: "chat / serve",
-    defaultCmd: "macinfer chat models/deepseek-v4-flash-0731"
+    defaultCmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731"
   },
   "inkling-2-mini": {
     name: "Inkling-2-Mini",
@@ -41,7 +41,7 @@ const MODELS = {
     repackGb: 18.9,
     marginGb: 2.0,
     commands: "chat / serve",
-    defaultCmd: "macinfer chat models/inkling-2-mini"
+    defaultCmd: "macinfer chat ~/.macinfer/models/inkling-2-mini"
   },
   "gpt-oss-20b": {
     name: "gpt-oss-20b",
@@ -51,13 +51,13 @@ const MODELS = {
     repackGb: 13.8,
     marginGb: 1.0,
     commands: "generate",
-    defaultCmd: 'macinfer generate models/gpt-oss-20b "Explain hash tables."'
+    defaultCmd: 'macinfer generate ~/.macinfer/models/gpt-oss-20b "Explain hash tables."'
   }
 };
 
 const HERO_DEMOS = {
   chat: {
-    cmd: "macinfer chat models/deepseek-v4-flash-0731",
+    cmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731",
     output: [
       "device: Apple M5 Pro (24 GB unified, Metal 4, 307 GB/s)",
       "repack: 8.85 GB fixed + 147.17 GB experts (F_NOCACHE)",
@@ -66,7 +66,7 @@ const HERO_DEMOS = {
     ].join("\n")
   },
   serve: {
-    cmd: "macinfer serve models/inkling-2-mini --api-key-file ~/.macinfer-key",
+    cmd: "macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key",
     output: [
       '<span class="o-strong">Serving Inkling-2-Mini on http://127.0.0.1:8740</span>',
       "routes: POST /v1/messages · GET /v1/models · /macinfer/v1/*",
@@ -312,18 +312,13 @@ const QUICKSTART = {
     },
     {
       title: "2. Download Inkling-2-Mini (20 GB)",
-      desc: "Fetch the official checkpoint from Hugging Face.",
-      cmd: "uvx --from huggingface_hub hf download \\\n  thinkingmachines/Inkling-2-Mini \\\n  --local-dir models/inkling-2-mini"
+      desc: "Download the official checkpoint from Hugging Face, compare every checksum, and repack the routed experts into ~/.macinfer/models.",
+      cmd: "macinfer pull inkling-2-mini"
     },
     {
-      title: "3. Repack routed experts",
-      desc: "Write page-aligned NVFP4 and MXFP8 records and compare every byte against the checkpoint.",
-      cmd: "macinfer-repack models/inkling-2-mini"
-    },
-    {
-      title: "4. Start a chat",
+      title: "3. Start a chat",
       desc: "Keep conversation state across turns in the terminal.",
-      cmd: "macinfer chat models/inkling-2-mini"
+      cmd: "macinfer chat ~/.macinfer/models/inkling-2-mini"
     }
   ],
   gptoss: [
@@ -334,18 +329,13 @@ const QUICKSTART = {
     },
     {
       title: "2. Download gpt-oss-20b (14 GB)",
-      desc: "Fetch the official MXFP4 and BF16 checkpoint from Hugging Face.",
-      cmd: "uvx --from huggingface_hub hf download \\\n  openai/gpt-oss-20b \\\n  --local-dir models/gpt-oss-20b"
+      desc: "Download only the MXFP4 and BF16 files that MacInfer reads (13.8 of 41.3 GB), check them, and repack.",
+      cmd: "macinfer pull gpt-oss-20b"
     },
     {
-      title: "3. Repack routed experts",
-      desc: "Write fixed.safetensors (3.6 GB) and experts.bin (10.2 GB) and compare every byte.",
-      cmd: "macinfer-repack models/gpt-oss-20b"
-    },
-    {
-      title: "4. Generate text",
+      title: "3. Generate text",
       desc: "Runs on the GPU by default. Add --cache-gb 4 on 16 GB Macs or --cpu for CPU math.",
-      cmd: 'macinfer generate models/gpt-oss-20b "Explain hash tables in three sentences."'
+      cmd: 'macinfer generate ~/.macinfer/models/gpt-oss-20b "Explain hash tables in three sentences."'
     }
   ],
   deepseek: [
@@ -356,18 +346,13 @@ const QUICKSTART = {
     },
     {
       title: "2. Download DeepSeek-V4-Flash-0731 (167 GB)",
-      desc: "Fetch the official checkpoint from Hugging Face (make sure you have at least 160 GB free for the repack).",
-      cmd: "uvx --from huggingface_hub hf download \\\n  deepseek-ai/DeepSeek-V4-Flash-0731 \\\n  --local-dir models/deepseek-v4-flash-0731"
+      desc: "Pull checks first that the SSD has space for the download and the 156 GB repack. If the download stops, run it again to continue.",
+      cmd: "macinfer pull deepseek-v4-flash-0731"
     },
     {
-      title: "3. Repack routed experts",
-      desc: "Write 11,008 contiguous FP4 expert records (147.17 GB) and 8.85 GB fixed weights.",
-      cmd: "macinfer-repack models/deepseek-v4-flash-0731"
-    },
-    {
-      title: "4. Start a chat",
+      title: "3. Start a chat",
       desc: "Uses automatic cache sizing, memory watch, and --cache-bonus 0.32 (pass 0 for exact routing).",
-      cmd: "macinfer chat models/deepseek-v4-flash-0731"
+      cmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731"
     }
   ]
 };

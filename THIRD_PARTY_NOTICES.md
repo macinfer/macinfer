@@ -37,7 +37,7 @@ The small models in `tests/fixtures/` have random weights, with the tensor names
 
 ## Build dependencies
 
-CMake downloads these projects when it configures a build (`cmake/dependencies.cmake`). They are not in this repository. A binary release of MacInfer must include the notices of the projects that it links.
+When CMake configures a build, it downloads these projects (`cmake/dependencies.cmake`). They are not in this repository. A binary release of MacInfer must include the notices of the projects that it links.
 
 | Project | Version | License | Use |
 | --- | --- | --- | --- |
@@ -46,6 +46,10 @@ CMake downloads these projects when it configures a build (`cmake/dependencies.c
 | PCRE2 | 10.49 | BSD-3-Clause, with the PCRE2 exception | the pre-split of the tokenizers |
 | cpp-httplib | 0.65.0 | MIT License | `macinfer serve` |
 | GoogleTest | 1.18.0 | BSD-3-Clause | the tests only |
+
+## Logo font
+
+The MacInfer logo files in `site/brand/` and `site/favicon.svg` use the letter shapes of Varela Round, converted to SVG paths. The repository does not contain the font itself. Varela Round is copyright 2023 The Varela Round Project Authors (https://github.com/alefalefalef/Varela-Round-Hebrew/), with the Reserved Font Names "Varela" and "Varela Round". It is licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org).
 
 ## MIT License of the DeepSeek code
 

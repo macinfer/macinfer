@@ -63,17 +63,24 @@ struct Qwen4RmsNormParams {
     float eps;
 };
 
-// x = silu(x * scale), for the low-rank gate of the gated residual.
-struct Qwen4SiluScaleParams {
-    u32 count;
+// The down product of the gated residual and its inject product, which read the same normed
+// streams x [cols] (qwen4_mix_down): low = silu((D x) * scale) with D [rank][cols], then
+// inject = I x with I [inject_rows][cols]. inject_rows is 0 for the final mix.
+struct Qwen4MixDownParams {
+    u32 rank;
+    u32 inject_rows;
+    u32 cols;
     float scale;
 };
 
-// The gated residual (residual.cpp): mixed[j] = mean over the streams of
-// sigmoid(gate[s][j]) * normed[s][j], for `hidden` values and `streams` streams.
-struct Qwen4StreamMixParams {
+// The up product and the stream mix of the gated residual (qwen4_mix_up):
+// mixed[j] = mean over s of sigmoid(U[s * hidden + j] . low) * normed[s][j], with
+// U [streams * hidden][rank] BF16 and low [rank] from qwen4_mix_down.
+struct Qwen4MixUpParams {
     u32 hidden;
     u32 streams;
+    u32 rank;
+    u32 pad;
 };
 
 // streams[s][j] += 2 * sigmoid(inject[s] / streams) * out[j] (residual.cpp: add_injection).

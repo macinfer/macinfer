@@ -120,33 +120,6 @@ kernel void qwen4_rms_norm(device const float* x [[buffer(0)]],
     }
 }
 
-// x = silu(x * scale), one thread per value (residual.cpp: the low-rank gate).
-kernel void qwen4_silu_scale(device float* x [[buffer(0)]],
-                             constant Qwen4SiluScaleParams& p [[buffer(1)]],
-                             uint i [[thread_position_in_grid]]) {
-    if (i < p.count) {
-        x[i] = qwen4_silu(x[i] * p.scale);
-    }
-}
-
-// The block input of the gated residual (residual.cpp: gated_mix): the mean over the streams
-// of sigmoid(gate) * normed, one thread per hidden value, the streams summed in order.
-kernel void qwen4_stream_mix(device const float* normed [[buffer(0)]],
-                             device const float* gate [[buffer(1)]],
-                             device float* mixed [[buffer(2)]],
-                             constant Qwen4StreamMixParams& p [[buffer(3)]],
-                             uint j [[thread_position_in_grid]]) {
-    if (j >= p.hidden) {
-        return;
-    }
-    float sum = 0.0f;
-    for (uint s = 0; s < p.streams; ++s) {
-        const uint i = s * p.hidden + j;
-        sum += qwen4_sigmoid(gate[i]) * normed[i];
-    }
-    mixed[j] = sum / float(p.streams);
-}
-
 // streams[s][j] += 2 * sigmoid(inject[s] / streams) * out[j], one thread per stream value
 // (residual.cpp: the injection weights and add_injection).
 kernel void qwen4_inject(device float* streams [[buffer(0)]],
@@ -524,5 +497,86 @@ kernel void qwen4_experts_down(device const float* h [[buffer(0)]],
     }
     if (lane == 0) {
         out[row] = qwen4_sigmoid(shared_gate[0]) * shared_y[row] + total;
+    }
+}
+
+// The down product of the gated residual and its inject product (residual.cpp), a threadgroup
+// of 256 threads per output row: `rank` rows of D, whose outputs become silu(y * scale) for
+// qwen4_mix_up, then `inject_rows` rows of I. Both read the same normed streams, so one
+// dispatch does both, and the silu runs once per value.
+kernel void qwen4_mix_down(device const ushort4* down [[buffer(0)]],
+                           device const ushort4* inject_w [[buffer(1)]],
+                           device const float4* x [[buffer(2)]],
+                           device float* low [[buffer(3)]],
+                           device float* inject [[buffer(4)]],
+                           constant Qwen4MixDownParams& p [[buffer(5)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint simdgroup [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p.rank + p.inject_rows) {
+        return;
+    }
+    const uint quads = p.cols / 4;
+    const bool is_down = row < p.rank;
+    device const ushort4* w_row =
+        is_down ? down + ulong(row) * quads : inject_w + ulong(row - p.rank) * quads;
+    float sum = 0.0f;
+    for (uint q = tid; q < quads; q += kQwen4Threads) {
+        sum += metal::dot(qwen4_bf16x4(w_row[q]), x[q]);
+    }
+    threadgroup float partial[kQwen4SimdGroups];
+    sum = metal::simd_sum(sum);
+    if (lane == 0) {
+        partial[simdgroup] = sum;
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint g = 0; g < kQwen4SimdGroups; ++g) {
+            total += partial[g];
+        }
+        if (is_down) {
+            low[row] = qwen4_silu(total * p.scale);
+        } else {
+            inject[row - p.rank] = total;
+        }
+    }
+}
+
+// The up product and the stream mix of the gated residual (residual.cpp), one SIMD group per
+// hidden value j. The SIMD group's lanes split into `streams` groups of 32 / streams lanes,
+// and lane group s computes row s * hidden + j of U against `low`. A lane group adds up its
+// row with shuffles, then the SIMD group adds sigmoid(row) * normed[s][j] over the streams.
+// With qwen4_mix_down, two dispatches do what four did: the down product, the silu, the up
+// product and the stream mix. 32 must be a multiple of streams, and rank of 4.
+kernel void qwen4_mix_up(device const ushort4* up [[buffer(0)]],
+                         device const float4* low [[buffer(1)]],
+                         device const float* normed [[buffer(2)]],
+                         device float* mixed [[buffer(3)]],
+                         constant Qwen4MixUpParams& p [[buffer(4)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simdgroup [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint j = group * kQwen4RowsPerGroup + simdgroup;
+    if (j >= p.hidden) {
+        return; // the whole SIMD group leaves together, so the shuffles see every lane
+    }
+    const uint width = 32 / p.streams; // lanes per row
+    const uint s = lane / width;
+    const uint sub = lane % width;
+    const uint quads = p.rank / 4;
+    device const ushort4* w_row = up + (ulong(s) * p.hidden + j) * quads;
+    float sum = 0.0f;
+    for (uint q = sub; q < quads; q += width) {
+        sum += metal::dot(qwen4_bf16x4(w_row[q]), low[q]);
+    }
+    for (uint offset = width / 2; offset > 0; offset /= 2) {
+        sum += metal::simd_shuffle_xor(sum, ushort(offset));
+    }
+    const float weighted = sub == 0 ? qwen4_sigmoid(sum) * normed[s * p.hidden + j] : 0.0f;
+    const float total = metal::simd_sum(weighted);
+    if (lane == 0) {
+        mixed[j] = total / float(p.streams);
     }
 }

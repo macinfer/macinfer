@@ -142,7 +142,6 @@ struct GpuRunner::Impl {
     MTL::Buffer* streams = nullptr;
     MTL::Buffer* normed = nullptr;
     MTL::Buffer* low = nullptr;
-    MTL::Buffer* gate = nullptr;
     MTL::Buffer* mixed = nullptr;
     MTL::Buffer* inject = nullptr;
     MTL::Buffer* out = nullptr;
@@ -462,7 +461,7 @@ struct GpuRunner::Impl {
         };
         const std::size_t f = sizeof(float);
         Status status;
-        for (auto* to : {&streams, &normed, &low, &gate, &mixed, &inject, &out, &attn_out}) {
+        for (auto* to : {&streams, &normed, &low, &mixed, &inject, &out, &attn_out}) {
             if (!(status = make(*to, wide * f, "qwen4 scratch"))) {
                 return status;
             }
@@ -642,21 +641,27 @@ struct GpuRunner::Impl {
         return b->gpuAddress() + floats * sizeof(float);
     }
 
+    // The gated residual in three dispatches: the norm of the streams, qwen4_mix_down (the down
+    // product with its silu, and the inject product, which reads the same normed streams), and
+    // qwen4_mix_up (the up product and the stream mix). Six dispatches with a barrier each took
+    // 4 ms per token for 80 mixes, against about 2.4 ms for their bytes.
     void mix(Encoder* e, const GpuResidual& r, bool with_inject) {
         const std::size_t hidden = sz(config.hidden_size);
         const std::size_t hc = sz(config.hc_count);
         norm(e, addr(streams), r.norm, addr(normed), hidden, hc, hidden * hc);
-        matvec(e, r.down, addr(normed), addr(low));
-        const Qwen4SiluScaleParams s{.count = u32(r.down.rows),
-                                     .scale = 1.0f / static_cast<float>(hc)};
-        elementwise(e, "qwen4_silu_scale", {addr(low), param(s)}, r.down.rows);
-        matvec(e, r.up, addr(low), addr(gate));
-        const Qwen4StreamMixParams m{.hidden = u32(hidden), .streams = u32(hc)};
-        elementwise(e, "qwen4_stream_mix", {addr(normed), addr(gate), addr(mixed), param(m)},
-                    hidden);
-        if (with_inject) {
-            matvec(e, r.inject, addr(normed), addr(inject));
-        }
+        const std::size_t inject_rows = with_inject ? r.inject.rows : 0;
+        const Qwen4MixDownParams d{.rank = u32(r.down.rows),
+                                   .inject_rows = u32(inject_rows),
+                                   .cols = u32(r.down.cols),
+                                   .scale = 1.0f / static_cast<float>(hc)};
+        step(e, "qwen4_mix_down",
+             {r.down.address, with_inject ? r.inject.address : r.down.address, addr(normed),
+              addr(low), addr(inject), param(d)},
+             r.down.rows + inject_rows, kThreads);
+        const Qwen4MixUpParams u{
+            .hidden = u32(hidden), .streams = u32(hc), .rank = u32(r.down.rows), .pad = 0};
+        step(e, "qwen4_mix_up", {r.up.address, addr(low), addr(normed), addr(mixed), param(u)},
+             groups_of(hidden, kRowsPerGroup), kThreads);
     }
     void add_block(Encoder* e, MTL::Buffer* block_out) {
         const std::size_t hidden = sz(config.hidden_size);
@@ -1174,12 +1179,13 @@ Result<std::unique_ptr<GpuRunner>> GpuRunner::open(const std::filesystem::path& 
         c.linear_key_dim % MACINFER_QWEN4_DELTANET_PARTS != 0 ||
         c.head_dim > MACINFER_QWEN4_MAX_HEAD_DIM || c.head_dim % 32 != 0 ||
         c.experts_per_token > MACINFER_QWEN4_MAX_TOP_K ||
-        c.num_experts > MACINFER_QWEN4_ROUTER_THREADS) {
+        c.num_experts > MACINFER_QWEN4_ROUTER_THREADS || c.hc_count <= 0 || 32 % c.hc_count != 0 ||
+        c.hc_lowrank % 4 != 0) {
         return fail(ErrorCode::Unsupported,
                     "the Qwen 4 kernels cannot run this config: DeltaNet heads of {} keys and {} "
-                    "values, attention heads of {}, {} of {} experts",
+                    "values, attention heads of {}, {} of {} experts, {} streams of rank {}",
                     c.linear_key_dim, c.linear_value_dim, c.head_dim, c.experts_per_token,
-                    c.num_experts);
+                    c.num_experts, c.hc_count, c.hc_lowrank);
     }
     auto impl = std::make_unique<Impl>();
     impl->config = *config;

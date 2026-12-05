@@ -153,17 +153,24 @@ protected:
     void mix(Encoder* e, Table* t, const Residual& r) {
         const std::size_t streams = static_cast<std::size_t>(config_.stream_size());
         norm(e, t, streams_, r.norm, normed_, hidden_, hc_, streams);
-        matvec(e, t, r.down, r.w->down, normed_, low_);
-        const Qwen4SiluScaleParams s{.count = u32(r.w->down.rows),
-                                     .scale = 1.0f / static_cast<float>(hc_)};
-        elementwise(e, t, "qwen4_silu_scale", {low_->gpuAddress(), param(s)}, r.w->down.rows);
-        matvec(e, t, r.up, r.w->up, low_, gate_);
-        const Qwen4StreamMixParams m{.hidden = u32(hidden_), .streams = u32(hc_)};
-        elementwise(e, t, "qwen4_stream_mix",
-                    {normed_->gpuAddress(), gate_->gpuAddress(), mixed_->gpuAddress(), param(m)},
-                    hidden_);
-        matvec(e, t, r.inject, r.w->inject, normed_, inject_);
+        // The down product with its silu and the inject product in one dispatch, then the up
+        // product with the stream mix, as the runner does.
+        const Qwen4MixDownParams d{.rank = u32(r.w->down.rows),
+                                   .inject_rows = u32(r.w->inject.rows),
+                                   .cols = u32(r.w->down.cols),
+                                   .scale = 1.0f / static_cast<float>(hc_)};
+        step(e, t, "qwen4_mix_down",
+             {r.down->gpuAddress(), r.inject->gpuAddress(), normed_->gpuAddress(),
+              low_->gpuAddress(), inject_->gpuAddress(), param(d)},
+             r.w->down.rows + r.w->inject.rows, kThreads);
+        const Qwen4MixUpParams u{
+            .hidden = u32(hidden_), .streams = u32(hc_), .rank = u32(r.w->down.rows), .pad = 0};
+        step(e, t, "qwen4_mix_up",
+             {r.up->gpuAddress(), low_->gpuAddress(), normed_->gpuAddress(), mixed_->gpuAddress(),
+              param(u)},
+             groups_of(hidden_, kRowsPerGroup), kThreads);
     }
+
     void add_block(Encoder* e, Table* t, MTL::Buffer* out) {
         const Qwen4InjectParams p{.hidden = u32(hidden_), .streams = u32(hc_)};
         elementwise(e, t, "qwen4_inject",
@@ -188,7 +195,6 @@ protected:
         streams_ = zeros(wide);
         normed_ = zeros(wide);
         low_ = zeros(wide);
-        gate_ = zeros(wide);
         mixed_ = zeros(wide);
         inject_ = zeros(wide);
         out_ = zeros(wide);
@@ -608,7 +614,6 @@ private:
     MTL::Buffer* streams_ = nullptr;
     MTL::Buffer* normed_ = nullptr;
     MTL::Buffer* low_ = nullptr;
-    MTL::Buffer* gate_ = nullptr;
     MTL::Buffer* mixed_ = nullptr;
     MTL::Buffer* inject_ = nullptr;
     MTL::Buffer* out_ = nullptr;

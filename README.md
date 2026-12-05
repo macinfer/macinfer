@@ -6,8 +6,11 @@ MacInfer is made for mixture-of-experts models. Such a model splits its knowledg
 
 ## Why MacInfer
 
+Large AI models must not belong only to the companies that rent them out. Today most people use large models through a paid online service. That service receives every prompt, and it usually asks for an account with a name, an email address and a payment card. MacInfer takes the other path. It is free software (Apache-2.0), and it runs large open-weight models (models whose weights anyone can download) on a Mac that you own. Access to a large model must not cost your personal data.
+
 - Large models on ordinary Macs. For example, a MacBook Pro with 24 GB of RAM runs DeepSeek-V4-Flash, a 156 GB model, at 7.7 tokens per second.
 - The official weights, unchanged. MacInfer runs the files that the model makers publish, and it does not convert them to a smaller number format.
+- Your data stays with you. You need no account to run a model. `macinfer serve` accepts connections only from 127.0.0.1, and MacInfer sends no telemetry. The only network traffic is the model download from Hugging Face.
 - A Mac that stays usable. If other apps need memory, MacInfer gives RAM back to macOS.
 - Your own tools. A local server lets coding agents such as Claude Code, Codex, OpenCode, Pi, and Zed use the model on your Mac.
 

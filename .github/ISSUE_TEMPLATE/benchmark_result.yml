@@ -67,3 +67,12 @@ body:
     attributes:
       label: Notes (optional)
       description: Flags you added, such as --cache-gb, and anything unusual.
+
+  - type: checkboxes
+    id: ai-policy
+    attributes:
+      label: AI usage policy
+      description: Read the [AI usage policy](https://github.com/macinfer/macinfer/blob/main/AI_POLICY.md).
+      options:
+        - label: I wrote this issue myself. If I quote AI output, it is in a `<details>` block with the name of the tool.
+          required: true

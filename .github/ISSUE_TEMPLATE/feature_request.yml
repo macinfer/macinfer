@@ -24,3 +24,12 @@ body:
     attributes:
       label: Alternatives or tradeoffs
       description: Optionally note constraints, RAM or SSD limits, or compatibility with M2 and newer Macs.
+
+  - type: checkboxes
+    id: ai-policy
+    attributes:
+      label: AI usage policy
+      description: Read the [AI usage policy](https://github.com/macinfer/macinfer/blob/main/AI_POLICY.md).
+      options:
+        - label: I wrote this issue myself. If I quote AI output, it is in a `<details>` block with the name of the tool.
+          required: true

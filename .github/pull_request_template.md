@@ -2,6 +2,10 @@
 
 Explain why you need this change and what it does. Link any related issue or Architecture Decision Record (ADR). Include any constraints or assumptions.
 
+## AI use
+
+External contributors: name the AI tools that you used and the part of the work that they did, or write "None". Read the [AI usage policy](https://github.com/macinfer/macinfer/blob/main/AI_POLICY.md).
+
 ## Testing
 
 - [ ] `cmake --build --preset debug` succeeds with zero warnings

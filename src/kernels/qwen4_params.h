@@ -190,6 +190,37 @@ struct Qwen4PleGateParams {
     u32 streams;
 };
 
+// The parts of one routed expert in its slot: FP8 E4M3 codes and float32 block scales of the
+// gate and up matrices [inter][hidden] and of the down matrix [hidden][inter].
+struct Qwen4ExpertProduct {
+    MACINFER_DEVICE_POINTER(uchar) gate;
+    MACINFER_DEVICE_POINTER(float) gate_scales;
+    MACINFER_DEVICE_POINTER(uchar) up;
+    MACINFER_DEVICE_POINTER(float) up_scales;
+    MACINFER_DEVICE_POINTER(uchar) down;
+    MACINFER_DEVICE_POINTER(float) down_scales;
+};
+
+// The experts of one token in two dispatches (moe.cpp). The gate and up matrices have scale
+// blocks of in_block_rows x in_block_cols values, the down matrix of out_block_rows x
+// out_block_cols. groups_per_product: threadgroups per expert in qwen4_experts_gate_up.
+struct Qwen4ExpertParams {
+    u32 hidden;
+    u32 inter;
+    u32 products;
+    u32 groups_per_product;
+    u32 in_block_rows;
+    u32 in_block_cols;
+    u32 out_block_rows;
+    u32 out_block_cols;
+};
+
+// h = silu(gate x) * up x for BF16 gate and up matrices [rows][cols] (the shared expert).
+struct Qwen4GateUpParams {
+    u32 rows;
+    u32 cols;
+};
+
 // Copies `size` values into row `row` of a float32 table, rounded to bfloat16 first with
 // round_bf16: the indexer's raw keys of the unfinished group (attention.cpp).
 struct Qwen4StoreRowParams {

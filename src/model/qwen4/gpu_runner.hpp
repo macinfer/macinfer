@@ -16,6 +16,7 @@
 // bfloat16, as the CPU reference does with bf16_kv_cache.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -36,6 +37,38 @@ struct GpuRunnerOptions {
     std::int64_t max_context = 8192;
     // engine.metallib. Empty: find_metallib().
     std::filesystem::path metallib;
+    // Prefetch: each layer also runs the next layer's router on its own expert input, and the
+    // CPU starts the reads of those guessed experts a layer early. Off by default: on the M5
+    // Pro it cut the misses by a third but slowed decode down, because the guessed reads wait
+    // ahead of the real misses.
+    bool prefetch = false;
+    // Encode ahead: the CPU encodes the next command buffer while the GPU runs one, and
+    // releases it once the experts are in their slots.
+    bool encode_ahead = true;
+    // GPU timestamps between the parts of each layer, for DecodeProfile::part_seconds. They
+    // need one command buffer at a time, so they turn encode_ahead off.
+    bool profile_parts = false;
+};
+
+// The parts of a decode step that DecodeProfile::part_seconds times.
+enum class DecodePart { Experts, Ngram, Mix, DeltaNet, Attention, Inject, Router, Head, Count };
+const char* part_name(DecodePart part);
+
+// Where decode time goes, summed over the tokens since the last reset_profile().
+struct DecodeProfile {
+    std::uint64_t tokens = 0;
+    std::uint64_t submits = 0;
+    double wall_seconds = 0;        // inside decode()
+    double gpu_busy_seconds = 0;    // the GPU ran the submits
+    double gpu_idle_seconds = 0;    // the GPU had nothing to run between two submits
+    double gpu_wait_seconds = 0;    // the CPU waited for the GPU
+    double expert_wait_seconds = 0; // the CPU waited for expert reads
+    double encode_seconds = 0;      // the CPU encoded and submitted
+    double prefetch_seconds = 0;    // the CPU started the reads of guessed experts
+    std::uint64_t expert_misses = 0;
+    std::uint64_t expert_hits = 0;
+    // GPU seconds of each DecodePart, with GpuRunnerOptions::profile_parts.
+    std::array<double, static_cast<std::size_t>(DecodePart::Count)> part_seconds{};
 };
 
 class GpuRunner {
@@ -60,6 +93,8 @@ public:
     std::uint64_t fixed_bytes() const;
     std::uint64_t cache_bytes() const;
     experts::StoreStats store_stats() const;
+    DecodeProfile profile() const;
+    void reset_profile();
 
 private:
     struct Impl;

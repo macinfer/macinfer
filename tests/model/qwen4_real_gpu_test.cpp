@@ -75,10 +75,12 @@ TEST(Qwen4RealGpu, PredictsTheObviousNextTokenAndDecodes) {
     constexpr int kTimed = 56;
     const auto before = r.store_stats();
     std::chrono::steady_clock::time_point start;
+    r.reset_profile();
     std::vector<std::int32_t> generated;
     for (int i = 0; i < kWarm + kTimed; ++i) {
         if (i == kWarm) {
             start = std::chrono::steady_clock::now();
+            r.reset_profile();
         }
         generated.push_back(token);
         auto step = r.decode(token);
@@ -92,9 +94,42 @@ TEST(Qwen4RealGpu, PredictsTheObviousNextTokenAndDecodes) {
     std::cout << "decode: " << kTimed / elapsed.count() << " tokens/s over " << kTimed
               << " tokens; expert hit rate "
               << 100.0 * static_cast<double>(hits) / static_cast<double>(hits + misses) << "%\n";
+    const DecodeProfile p = r.profile();
+    const double ms = 1000.0 / static_cast<double>(p.tokens);
+    std::cout << "per token: wall " << p.wall_seconds * ms << " ms, GPU busy "
+              << p.gpu_busy_seconds * ms << " ms, GPU idle " << p.gpu_idle_seconds * ms
+              << " ms, CPU waits for the GPU " << p.gpu_wait_seconds * ms << " ms, for experts "
+              << p.expert_wait_seconds * ms << " ms, encodes " << p.encode_seconds * ms
+              << " ms, prefetch calls " << p.prefetch_seconds * ms << " ms; "
+              << static_cast<double>(p.submits) / static_cast<double>(p.tokens) << " submits, "
+              << static_cast<double>(p.expert_misses) / static_cast<double>(p.tokens)
+              << " expert misses\n";
     std::cout << "tokens:";
     for (const std::int32_t t : generated) {
         std::cout << ' ' << t;
+    }
+    std::cout << "\n";
+
+    // The same decode with GPU timestamps between the parts of each layer. The first runner
+    // goes first: two runners would hold two expert caches.
+    runner->reset();
+    auto profiled = GpuRunner::open(dir, {.cache_bytes = std::uint64_t{10} << 30,
+                                          .max_context = 4096,
+                                          .metallib = MACINFER_METALLIB_PATH,
+                                          .profile_parts = true});
+    ASSERT_TRUE(profiled) << profiled.error().describe();
+    GpuRunner& q = **profiled;
+    for (std::size_t i = 0; i < generated.size(); ++i) {
+        if (i == static_cast<std::size_t>(kWarm)) {
+            q.reset_profile();
+        }
+        ASSERT_TRUE(q.decode(generated[i]));
+    }
+    const DecodeProfile parts = q.profile();
+    std::cout << "GPU ms per token by part:";
+    for (std::size_t i = 0; i < parts.part_seconds.size(); ++i) {
+        std::cout << ' ' << part_name(static_cast<DecodePart>(i)) << ' '
+                  << 1000.0 * parts.part_seconds[i] / static_cast<double>(parts.tokens);
     }
     std::cout << "\n";
 }

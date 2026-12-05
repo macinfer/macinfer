@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -21,6 +22,7 @@
 #include "metal/dispatch.hpp"
 #include "metal/pipeline_cache.hpp"
 #include "metal/residency.hpp"
+#include "metal/timestamps.hpp"
 #include "model/qwen4/layer.hpp"
 #include "model/qwen4/weights.hpp"
 #include "model/tensor_store.hpp"
@@ -38,6 +40,8 @@ constexpr std::size_t kRowsPerGroup = MACINFER_QWEN4_ROWS_PER_GROUP;
 constexpr std::uint64_t kArenaChunk = std::uint64_t{1} << 30;
 constexpr std::uint64_t kMargin = std::uint64_t{2} << 30;
 constexpr std::size_t kScratch = 8;
+// Below this many rows, a matrix product spreads each row over a threadgroup.
+constexpr std::size_t kWideRows = 1024;
 
 std::uint32_t u32(std::size_t value) {
     return static_cast<std::uint32_t>(value);
@@ -110,7 +114,10 @@ struct GpuRunner::Impl {
     std::optional<metal::PipelineCache> pipelines;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::ResidencySet> residency;
-    std::optional<metal::ParamArena> params;
+    std::array<std::optional<metal::ParamArena>, 2> arenas;
+    metal::ParamArena* params = nullptr;        // the arena of the command buffer being encoded
+    NS::SharedPtr<MTL::SharedEvent> gate_event; // holds a command buffer encoded ahead
+    std::uint64_t gate_value = 0;
     NS::SharedPtr<Table> table;
     std::vector<NS::SharedPtr<MTL::Buffer>> buffers;
     std::uint64_t arena_used = 0;
@@ -141,14 +148,46 @@ struct GpuRunner::Impl {
     MTL::Buffer* attn_out = nullptr;
     MTL::Buffer* experts_picked = nullptr;
     MTL::Buffer* expert_weights = nullptr;
+    MTL::Buffer* guessed = nullptr; // the next layer's router on this layer's input
+    MTL::Buffer* guess_weights = nullptr;
     MTL::Buffer* ngram = nullptr;
     MTL::Buffer* logits = nullptr;
     MTL::Buffer* inv_freq = nullptr;
     std::array<MTL::Buffer*, kScratch> scratch{};
+    std::array<MTL::Buffer*, 2> product_tables{};
 
     std::vector<std::int32_t> ple_context;
     std::vector<int> picked;
+    std::vector<int> guesses;
     std::int64_t position = 0;
+    DecodeProfile profile;
+    metal::QueueStats profile_start;
+    // With options.profile_parts: a timestamp after each part, and the part it ends.
+    std::optional<metal::TimestampHeap> stamps;
+    std::vector<DecodePart> stamp_parts;
+
+    void mark(Encoder* e, DecodePart part) {
+        if (!stamps || stamp_parts.size() >= stamps->size()) {
+            return;
+        }
+        stamps->write(e, stamp_parts.size(), true);
+        stamp_parts.push_back(part);
+    }
+    // Adds the time between consecutive timestamps to the part that the later one ends.
+    void collect_stamps() {
+        if (!stamps || stamp_parts.empty()) {
+            return;
+        }
+        const auto times = stamps->resolve(0, stamp_parts.size());
+        for (std::size_t i = 1; i < times.size(); ++i) {
+            if (times[i] && times[i - 1]) {
+                profile.part_seconds[static_cast<std::size_t>(stamp_parts[i])] +=
+                    *times[i] - *times[i - 1];
+            }
+        }
+        stamps->invalidate(0, stamp_parts.size());
+        stamp_parts.clear();
+    }
 
     // --- Memory ------------------------------------------------------------------------
 
@@ -243,12 +282,16 @@ struct GpuRunner::Impl {
             return forward_error(made_residency);
         }
         residency.emplace(std::move(*made_residency));
-        auto made_params = metal::ParamArena::create(*device, 1 << 20, "qwen4 params");
-        if (!made_params) {
-            return forward_error(made_params);
+        for (auto& arena : arenas) {
+            auto made_params = metal::ParamArena::create(*device, 1 << 20, "qwen4 params");
+            if (!made_params) {
+                return forward_error(made_params);
+            }
+            arena.emplace(std::move(*made_params));
+            residency->add(arena->buffer());
         }
-        params.emplace(std::move(*made_params));
-        residency->add(params->buffer());
+        params = &*arenas[0];
+        gate_event = NS::TransferPtr(device->get()->newSharedEvent());
         auto made_table = metal::new_argument_table(*device);
         if (!made_table) {
             return forward_error(made_table);
@@ -293,6 +336,13 @@ struct GpuRunner::Impl {
         }
         if (auto opened = open_store(repack); !opened) {
             return opened;
+        }
+        if (options.profile_parts) {
+            auto heap = metal::TimestampHeap::create(*device, 64, "qwen4 parts");
+            if (!heap) {
+                return forward_error(heap);
+            }
+            stamps.emplace(std::move(*heap));
         }
         residency->commit();
         queue->add_residency_set(*residency);
@@ -387,7 +437,8 @@ struct GpuRunner::Impl {
         const std::size_t ratio = sz(c.compress_ratio);
         const std::size_t wide = std::max(
             {sz(c.stream_size()), sz(c.linear_conv_channels()), sz(c.num_heads * 2 * c.head_dim),
-             sz(c.moe_intermediate_size), sz(c.shared_intermediate_size), sz(c.num_experts),
+             sz(c.experts_per_token * c.moe_intermediate_size), sz(c.moe_intermediate_size),
+             sz(c.shared_intermediate_size), sz(c.num_experts),
              sz((c.index_heads + 1) * c.index_head_dim)});
         const auto make = [&](MTL::Buffer*& to, std::size_t bytes, const char* label) -> Status {
             auto made = new_buffer(bytes, label);
@@ -408,6 +459,16 @@ struct GpuRunner::Impl {
             if (!(status = make(to, wide * f, "qwen4 scratch"))) {
                 return status;
             }
+        }
+        for (auto& to : product_tables) {
+            if (!(status = make(to, MACINFER_QWEN4_MAX_TOP_K * sizeof(Qwen4ExpertProduct),
+                                "qwen4 expert products"))) {
+                return status;
+            }
+        }
+        if (!(status = make(guessed, MACINFER_QWEN4_MAX_TOP_K * 4, "qwen4 guesses")) ||
+            !(status = make(guess_weights, MACINFER_QWEN4_MAX_TOP_K * f, "qwen4 guesses"))) {
+            return status;
         }
         if (!(status = make(experts_picked, MACINFER_QWEN4_MAX_TOP_K * 4, "qwen4 picks")) ||
             !(status = make(expert_weights, MACINFER_QWEN4_MAX_TOP_K * f, "qwen4 weights")) ||
@@ -482,6 +543,8 @@ struct GpuRunner::Impl {
         budget = std::min(budget, all);
         experts::StoreConfig store_config;
         store_config.pool_bytes = budget;
+        // The guesses never take the slots that the next step needs.
+        store_config.prefetch_reserve = options.prefetch ? config.experts_per_token : 0;
         store_config.max_buffer_bytes = device->info().max_buffer_length / 2;
         auto opened = experts::ExpertStore::open(*device, repack, store_config);
         if (!opened) {
@@ -509,19 +572,29 @@ struct GpuRunner::Impl {
         auto address = params->push(value);
         return address ? *address : 0;
     }
+    // A dispatch, then a barrier so that the next dispatch sees its output. With barrier =
+    // false the next dispatch may run at the same time: for independent products of one input.
     void step(Encoder* e, const char* name, std::initializer_list<Address> args, std::size_t groups,
-              std::size_t threads) {
+              std::size_t threads, bool barrier = true) {
         metal::dispatch(e, table.get(), pipeline(name), args, groups, threads);
-        metal::barrier(e);
+        if (barrier) {
+            metal::barrier(e);
+        }
     }
     void elementwise(Encoder* e, const char* name, std::initializer_list<Address> args,
                      std::size_t count) {
         step(e, name, args, groups_of(count, kThreads), kThreads);
     }
-    void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y) {
+    // Matrices with few rows take a threadgroup per row; the others a SIMD group per row.
+    void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {
         const Qwen4MatvecParams p{.rows = u32(w.rows), .cols = u32(w.cols)};
+        if (w.rows < kWideRows) {
+            step(e, "qwen4_matvec_bf16_wide", {w.address, x, y, param(p)}, w.rows, kThreads,
+                 barrier);
+            return;
+        }
         step(e, "qwen4_matvec_bf16", {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup),
-             kThreads);
+             kThreads, barrier);
     }
     void matvec8(Encoder* e, Address codes, Address scales, std::size_t rows, std::size_t cols,
                  Address x, Address y) {
@@ -613,9 +686,9 @@ struct GpuRunner::Impl {
 
     void deltanet(Encoder* e, const GpuLayer& g) {
         const auto& c = config;
-        matvec(e, g.in_qkv, addr(mixed), addr(scratch[0]));
-        matvec(e, g.in_z, addr(mixed), addr(scratch[1]));
-        matvec(e, g.in_b, addr(mixed), addr(scratch[2]));
+        matvec(e, g.in_qkv, addr(mixed), addr(scratch[0]), false);
+        matvec(e, g.in_z, addr(mixed), addr(scratch[1]), false);
+        matvec(e, g.in_b, addr(mixed), addr(scratch[2]), false);
         matvec(e, g.in_a, addr(mixed), addr(scratch[3]));
         const std::size_t channels = sz(c.linear_conv_channels());
         const std::size_t rows = sz(c.linear_conv_kernel - 1);
@@ -652,9 +725,9 @@ struct GpuRunner::Impl {
         const std::size_t ratio = sz(c.compress_ratio);
         const auto at = static_cast<std::size_t>(position);
         const std::uint32_t pos = u32(at);
-        matvec(e, g.q, addr(mixed), addr(scratch[0]));
-        matvec(e, g.k, addr(mixed), addr(scratch[1]));
-        matvec(e, g.v, addr(mixed), addr(scratch[2]));
+        matvec(e, g.q, addr(mixed), addr(scratch[0]), false);
+        matvec(e, g.k, addr(mixed), addr(scratch[1]), false);
+        matvec(e, g.v, addr(mixed), addr(scratch[2]), false);
         matvec(e, g.index_qk, addr(mixed), addr(scratch[3]));
         const Qwen4SplitQueryParams sp{.heads = u32(heads), .head_dim = u32(hd)};
         elementwise(e, "qwen4_split_query",
@@ -713,55 +786,186 @@ struct GpuRunner::Impl {
         matvec(e, g.o, addr(scratch[6]), addr(attn_out));
     }
 
-    // The layer's experts, from their slots, and the block's output into the streams.
-    void run_experts(Encoder* e, const GpuLayer& g, std::span<const int> slots) {
-        const auto& c = config;
-        const std::size_t hidden = sz(c.hidden_size);
-        const std::size_t shared = g.shared_gate.rows;
-        matvec(e, g.shared_gate, addr(mixed), addr(scratch[1]));
-        matvec(e, g.shared_up, addr(mixed), addr(scratch[2]));
-        const Qwen4SwigluParams sw{.count = u32(shared), .pad = 0};
-        elementwise(e, "qwen4_swiglu",
-                    {addr(scratch[1]), addr(scratch[2]), addr(scratch[3]), param(sw)}, shared);
-        matvec(e, g.shared_down, addr(scratch[3]), addr(scratch[4]));
-        matvec(e, g.shared_expert_gate, addr(mixed), addr(scratch[5]));
-        const Qwen4AccumulateParams first{
-            .count = u32(hidden), .index = 0, .use_gate = 1, .pad = 0};
-        elementwise(e, "qwen4_accumulate",
-                    {addr(scratch[4]), addr(scratch[5]), addr(out), param(first)}, hidden);
-        const std::size_t inter = sz(c.moe_intermediate_size);
+    // Writes the GPU addresses of the experts' parts, in their slots, into a product table.
+    void fill_products(MTL::Buffer* table_buffer, std::span<const int> slots) {
+        auto* products = static_cast<Qwen4ExpertProduct*>(table_buffer->contents());
+        const auto& o = layout.offsets;
         for (std::size_t k = 0; k < slots.size(); ++k) {
             const Address base = store->pool().gpu_address(slots[k]);
-            const auto& o = layout.offsets;
-            matvec8(e, base + o[0], base + o[1], inter, hidden, addr(mixed), addr(scratch[1]));
-            matvec8(e, base + o[2], base + o[3], inter, hidden, addr(mixed), addr(scratch[2]));
-            const Qwen4SwigluParams s{.count = u32(inter), .pad = 0};
-            elementwise(e, "qwen4_swiglu",
-                        {addr(scratch[1]), addr(scratch[2]), addr(scratch[3]), param(s)}, inter);
-            matvec8(e, base + o[4], base + o[5], hidden, inter, addr(scratch[3]), addr(scratch[4]));
-            const Qwen4AccumulateParams a{
-                .count = u32(hidden), .index = u32(k), .use_gate = 0, .pad = 0};
-            elementwise(e, "qwen4_accumulate",
-                        {addr(scratch[4]), addr(expert_weights), addr(out), param(a)}, hidden);
+            products[k] = {.gate = base + o[0],
+                           .gate_scales = base + o[1],
+                           .up = base + o[2],
+                           .up_scales = base + o[3],
+                           .down = base + o[4],
+                           .down_scales = base + o[5]};
         }
+    }
+
+    // The layer's experts, and the block's output into the streams: the shared expert's gate
+    // and up, its down product and its gate, then all routed experts in two dispatches
+    // (qwen4_experts_gate_up and qwen4_experts_down). The routed experts' parts come from the
+    // product table, which the CPU fills before the GPU runs this.
+    void encode_experts(Encoder* e, const GpuLayer& g, MTL::Buffer* table_buffer) {
+        const auto& c = config;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t inter = sz(c.moe_intermediate_size);
+        const std::size_t count = sz(c.experts_per_token);
+        const Qwen4GateUpParams gu{.rows = u32(g.shared_gate.rows), .cols = u32(hidden)};
+        step(e, "qwen4_gate_up_bf16",
+             {g.shared_gate.address, g.shared_up.address, addr(mixed), addr(scratch[3]), param(gu)},
+             groups_of(g.shared_gate.rows, kRowsPerGroup), kThreads, false);
+        matvec(e, g.shared_expert_gate, addr(mixed), addr(scratch[5]), false);
+        const Qwen4ExpertParams ep{.hidden = u32(hidden),
+                                   .inter = u32(inter),
+                                   .products = u32(count),
+                                   .groups_per_product = u32(groups_of(inter, kRowsPerGroup)),
+                                   .in_block_rows = u32(inter / groups_of(inter, 128)),
+                                   .in_block_cols = u32(hidden / groups_of(hidden, 128)),
+                                   .out_block_rows = u32(hidden / groups_of(hidden, 128)),
+                                   .out_block_cols = u32(inter / groups_of(inter, 128))};
+        step(e, "qwen4_experts_gate_up",
+             {addr(mixed), addr(scratch[1]), table_buffer->gpuAddress(), param(ep)},
+             count * groups_of(inter, kRowsPerGroup), kThreads);
+        matvec(e, g.shared_down, addr(scratch[3]), addr(scratch[4]));
+        step(e, "qwen4_experts_down",
+             {addr(scratch[1]), addr(expert_weights), addr(scratch[4]), addr(scratch[5]), addr(out),
+              table_buffer->gpuAddress(), param(ep)},
+             groups_of(hidden, kRowsPerGroup), kThreads);
         add_block(e, out);
+        mark(e, DecodePart::Experts);
+    }
+
+    // The first part of layer l: the n-gram step, the attention block, the expert block's mix
+    // and the router, which writes the picks that the CPU reads.
+    void encode_layer(Encoder* e, int l) {
+        const auto& c = config;
+        const GpuLayer& g = layers[sz(l)];
+        if (g.has_ple) {
+            ple(e, g);
+            mark(e, DecodePart::Ngram);
+        }
+        mix(e, g.attn_residual, true);
+        mark(e, DecodePart::Mix);
+        if (c.kind(l) == LayerKind::DeltaNet) {
+            deltanet(e, g);
+            mark(e, DecodePart::DeltaNet);
+        } else {
+            attention(e, g);
+            mark(e, DecodePart::Attention);
+        }
+        add_block(e, attn_out);
+        mark(e, DecodePart::Inject);
+        mix(e, g.mlp_residual, true);
+        mark(e, DecodePart::Mix);
+        matvec(e, g.router, addr(mixed), addr(scratch[0]));
+        const Qwen4RouterParams rp{.experts = u32(c.num_experts),
+                                   .top_k = u32(c.experts_per_token),
+                                   .normalize = c.norm_topk_prob ? 1u : 0u,
+                                   .pad = 0};
+        step(e, "qwen4_router",
+             {addr(scratch[0]), addr(experts_picked), addr(expert_weights), param(rp)}, 1,
+             MACINFER_QWEN4_ROUTER_THREADS);
+        // The guess for the next layer: its router on this layer's expert input. The streams
+        // change little from one layer to the next, so the guess often names the same experts,
+        // and the CPU can start their reads a layer early.
+        if (options.prefetch && l + 1 < c.num_layers) {
+            matvec(e, layers[sz(l + 1)].router, addr(mixed), addr(scratch[7]));
+            step(e, "qwen4_router",
+                 {addr(scratch[7]), addr(guessed), addr(guess_weights), param(rp)}, 1,
+                 MACINFER_QWEN4_ROUTER_THREADS);
+        }
+        mark(e, DecodePart::Router);
+    }
+
+    // Command buffer l of a token: layer l - 1's experts (from `table`), then layer l's first
+    // part, or the last mix and the output head after the last layer.
+    void encode_command(Encoder* e, int l, MTL::Buffer* table_buffer) {
+        mark(e, DecodePart::Count); // the start
+        if (l > 0) {
+            encode_experts(e, layers[sz(l - 1)], table_buffer);
+        }
+        if (l == config.num_layers) {
+            mix(e, final_mix, false);
+            mark(e, DecodePart::Mix);
+            matvec(e, head, addr(mixed), addr(logits));
+            mark(e, DecodePart::Head);
+            return;
+        }
+        encode_layer(e, l);
+    }
+
+    // The experts of layer l from the router's picks, acquired for the command buffer with
+    // timeline value use_until. It keeps the guesses for layer l + 1 for prefetch_guesses().
+    Result<std::vector<int>> acquire_layer(int l, std::uint64_t use_until) {
+        const auto* chosen = static_cast<const std::uint32_t*>(experts_picked->contents());
+        picked.assign(chosen, chosen + config.experts_per_token);
+        guesses.clear();
+        if (options.prefetch && l + 1 < config.num_layers) {
+            const auto* g = static_cast<const std::uint32_t*>(guessed->contents());
+            guesses.assign(g, g + config.experts_per_token);
+        }
+        experts::AcquireInfo info;
+        auto acquired = store->acquire(l, picked, use_until, queue->completed_value(), &info);
+        if (!acquired) {
+            return forward_error(acquired);
+        }
+        profile.expert_wait_seconds += info.wait_seconds;
+        profile.expert_hits += static_cast<std::uint64_t>(info.hits);
+        profile.expert_misses += static_cast<std::uint64_t>(info.misses);
+        return acquired;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    static double seconds_since(Clock::time_point from) {
+        return std::chrono::duration<double>(Clock::now() - from).count();
+    }
+
+    // Starts the reads of the guessed experts of layer l + 1. It runs after the gate opens,
+    // so that the GPU does not wait for it.
+    void prefetch_guesses(int l) {
+        if (guesses.empty()) {
+            return;
+        }
+        const auto start = Clock::now();
+        store->prefetch(l + 1, guesses, queue->completed_value());
+        profile.prefetch_seconds += seconds_since(start);
+    }
+
+    // Starts command buffer l; gated: the GPU starts it only once `gate` reaches gate_value.
+    Result<std::uint64_t> submit_command(int l, MTL::Buffer* table_buffer, bool gated) {
+        const auto encode_start = Clock::now();
+        params = &*arenas[static_cast<std::size_t>(l) % arenas.size()];
+        params->reset();
+        auto list = queue->begin("qwen4 decode");
+        if (!list) {
+            return forward_error(list);
+        }
+        encode_command(list->compute(), l, table_buffer);
+        const std::uint64_t value =
+            gated ? queue->submit_gated(*list, gate_event.get(), gate_value) : queue->submit(*list);
+        profile.encode_seconds += seconds_since(encode_start);
+        ++profile.submits;
+        return value;
+    }
+
+    Status wait_for(std::uint64_t value) {
+        const auto wait_start = Clock::now();
+        // A sleeping thread wakes about 0.1 ms after the GPU signals, a polling one at once.
+        if (!queue->wait_polling(value, std::chrono::microseconds(2000))) {
+            return fail(ErrorCode::Io, "the GPU did not finish a decode step in time");
+        }
+        profile.gpu_wait_seconds += seconds_since(wait_start);
+        collect_stamps();
+        return {};
     }
 
     // --- Decode ------------------------------------------------------------------------
 
-    Result<std::span<const float>> decode(std::int32_t token) {
+    // The embedding row into every stream, and the n-gram rows, from the mapped files.
+    void prepare_token(std::int32_t token) {
         const auto& c = config;
-        if (token < 0 || token >= c.vocab_size) {
-            return fail(ErrorCode::InvalidArgument, "token {} is outside the vocabulary of {}",
-                        token, c.vocab_size);
-        }
-        if (position >= options.max_context) {
-            return fail(ErrorCode::InvalidArgument, "the context of {} positions is full",
-                        options.max_context);
-        }
         const std::size_t hidden = sz(c.hidden_size);
         const std::size_t hc = sz(c.hc_count);
-        // The embedding row into every stream, and the n-gram rows, from the mapped files.
         std::vector<float> row(hidden);
         decode_rows(model_store->weights().embed, static_cast<std::size_t>(token), 1, row);
         auto* s = static_cast<float*>(streams->contents());
@@ -778,68 +982,87 @@ struct GpuRunner::Impl {
             ple_context.erase(ple_context.begin());
             ple_context.push_back(token);
         }
+    }
 
-        const auto submit_and_wait = [&](const std::function<void(Encoder*)>& encode) -> Status {
-            auto list = queue->begin("qwen4 decode");
-            if (!list) {
-                return forward_error(list);
+    // One command buffer at a time: encode, submit, wait, read the picks.
+    Status decode_in_order() {
+        for (int l = 0; l <= config.num_layers; ++l) {
+            MTL::Buffer* table_buffer = product_tables[0];
+            auto value = submit_command(l, table_buffer, false);
+            if (!value) {
+                return std::unexpected(value.error());
             }
-            encode(list->compute());
-            if (!queue->wait(queue->submit(*list))) {
-                return fail(ErrorCode::Io, "the GPU did not finish a decode step in time");
+            if (auto waited = wait_for(*value); !waited) {
+                return waited;
             }
-            params->reset();
-            return {};
-        };
-        std::vector<int> slots;
-        for (int l = 0; l <= c.num_layers; ++l) {
-            Status done = submit_and_wait([&](Encoder* e) {
-                if (l > 0) {
-                    run_experts(e, layers[sz(l - 1)], slots);
-                }
-                if (l == c.num_layers) {
-                    mix(e, final_mix, false);
-                    matvec(e, head, addr(mixed), addr(logits));
-                    return;
-                }
-                const GpuLayer& g = layers[sz(l)];
-                if (g.has_ple) {
-                    ple(e, g);
-                }
-                mix(e, g.attn_residual, true);
-                if (c.kind(l) == LayerKind::DeltaNet) {
-                    deltanet(e, g);
-                } else {
-                    attention(e, g);
-                }
-                add_block(e, attn_out);
-                mix(e, g.mlp_residual, true);
-                matvec(e, g.router, addr(mixed), addr(scratch[0]));
-                const Qwen4RouterParams rp{.experts = u32(c.num_experts),
-                                           .top_k = u32(c.experts_per_token),
-                                           .normalize = c.norm_topk_prob ? 1u : 0u,
-                                           .pad = 0};
-                step(e, "qwen4_router",
-                     {addr(scratch[0]), addr(experts_picked), addr(expert_weights), param(rp)}, 1,
-                     MACINFER_QWEN4_ROUTER_THREADS);
-            });
-            if (!done) {
-                return std::unexpected(done.error());
-            }
-            if (l == c.num_layers) {
+            if (l == config.num_layers) {
                 break;
             }
-            const auto* chosen = static_cast<const std::uint32_t*>(experts_picked->contents());
-            picked.assign(chosen, chosen + c.experts_per_token);
-            auto acquired = store->acquire(l, picked, queue->last_submitted_value() + 1,
-                                           queue->completed_value());
-            if (!acquired) {
-                return forward_error(acquired);
+            auto slots = acquire_layer(l, queue->last_submitted_value() + 1);
+            if (!slots) {
+                return std::unexpected(slots.error());
             }
-            slots = std::move(*acquired);
+            fill_products(table_buffer, *slots);
+            prefetch_guesses(l);
+        }
+        return {};
+    }
+
+    // Encode ahead: while the GPU runs command buffer l, the CPU encodes and submits command
+    // buffer l + 1, gated. Once l's router has picked, the CPU acquires the experts, writes
+    // their addresses into l + 1's product table, and opens the gate, so the GPU goes on
+    // without waiting for a commit. The product tables and the parameter arenas alternate:
+    // the ones of the command buffer before stay as they are while it may still run.
+    Status decode_ahead() {
+        auto running = submit_command(0, product_tables[0], false);
+        if (!running) {
+            return std::unexpected(running.error());
+        }
+        for (int l = 0; l < config.num_layers; ++l) {
+            MTL::Buffer* table_buffer = product_tables[static_cast<std::size_t>(l) % 2];
+            ++gate_value;
+            auto next = submit_command(l + 1, table_buffer, true);
+            if (!next) {
+                return std::unexpected(next.error());
+            }
+            if (auto waited = wait_for(*running); !waited) {
+                gate_event->setSignaledValue(gate_value); // let the gated work drain
+                return waited;
+            }
+            auto slots = acquire_layer(l, *next);
+            if (!slots) {
+                gate_event->setSignaledValue(gate_value);
+                return std::unexpected(slots.error());
+            }
+            fill_products(table_buffer, *slots);
+            gate_event->setSignaledValue(gate_value);
+            prefetch_guesses(l);
+            running = next;
+        }
+        return wait_for(*running);
+    }
+
+    Result<std::span<const float>> decode(std::int32_t token) {
+        const auto& c = config;
+        if (token < 0 || token >= c.vocab_size) {
+            return fail(ErrorCode::InvalidArgument, "token {} is outside the vocabulary of {}",
+                        token, c.vocab_size);
+        }
+        if (position >= options.max_context) {
+            return fail(ErrorCode::InvalidArgument, "the context of {} positions is full",
+                        options.max_context);
+        }
+        const auto token_start = Clock::now();
+        prepare_token(token);
+        // The timestamps of the part profile need one command buffer at a time.
+        const Status done = options.encode_ahead && !stamps ? decode_ahead() : decode_in_order();
+        if (!done) {
+            return std::unexpected(done.error());
         }
         store->end_token();
         ++position;
+        ++profile.tokens;
+        profile.wall_seconds += seconds_since(token_start);
         return std::span(static_cast<const float*>(logits->contents()), sz(c.vocab_size));
     }
 
@@ -856,6 +1079,30 @@ struct GpuRunner::Impl {
         position = 0;
     }
 };
+
+const char* part_name(DecodePart part) {
+    switch (part) {
+    case DecodePart::Experts:
+        return "experts";
+    case DecodePart::Ngram:
+        return "n-gram";
+    case DecodePart::Mix:
+        return "stream mix";
+    case DecodePart::DeltaNet:
+        return "deltanet";
+    case DecodePart::Attention:
+        return "attention";
+    case DecodePart::Inject:
+        return "inject";
+    case DecodePart::Router:
+        return "router";
+    case DecodePart::Head:
+        return "head";
+    case DecodePart::Count:
+        break;
+    }
+    return "?";
+}
 
 GpuRunner::GpuRunner(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 GpuRunner::~GpuRunner() = default;
@@ -909,6 +1156,19 @@ std::uint64_t GpuRunner::cache_bytes() const {
 
 experts::StoreStats GpuRunner::store_stats() const {
     return impl_->store->stats();
+}
+
+DecodeProfile GpuRunner::profile() const {
+    DecodeProfile p = impl_->profile;
+    const metal::QueueStats now = impl_->queue->stats();
+    p.gpu_busy_seconds = now.gpu_busy_s - impl_->profile_start.gpu_busy_s;
+    p.gpu_idle_seconds = now.gpu_idle_s - impl_->profile_start.gpu_idle_s;
+    return p;
+}
+
+void GpuRunner::reset_profile() {
+    impl_->profile = {};
+    impl_->profile_start = impl_->queue->stats();
 }
 
 } // namespace macinfer::qwen4

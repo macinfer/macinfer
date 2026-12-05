@@ -1,4 +1,4 @@
-# MacInfer
+<h1 align="center"><img src="site/brand/macinfer-logo-white.svg" alt="MacInfer" width="420"></h1>
 
 MacInfer runs large open language models on your Mac. It needs no cloud service and no account, and your prompts stay on your computer.
 

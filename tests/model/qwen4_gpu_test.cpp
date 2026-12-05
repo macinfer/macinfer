@@ -283,6 +283,57 @@ TEST_F(Qwen4Gpu, AFreshRunnerTakesASavedState) {
     EXPECT_EQ((*fresh)->position(), kAt + 10);
 }
 
+// A wait that gives up, as when the GPU takes too long, fails the step while the GPU still
+// runs its work. The next call waits for that work and starts again at position 0 with a clean
+// state: the same tokens give the same logits as before, bit for bit.
+TEST_F(Qwen4Gpu, AFailedStepStartsAgainClean) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    const auto head = std::span(tokens).first(12);
+    const auto expected = logits_after(*runner_, {}, head, false);
+
+    runner_->reset();
+    runner_->fail_a_wait_after(12); // past the first token
+    bool failed = false;
+    for (const std::int32_t token : head) {
+        if (!runner_->decode(token)) {
+            failed = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(failed) << "no wait gave up";
+    ASSERT_GT(runner_->position(), 0);
+    std::vector<std::byte> entries(runner_->entry_bytes(0, 1));
+    EXPECT_FALSE(runner_->save_entries(0, 1, entries)) << "the entries are not valid now";
+    // The next call waits for the failed step's work, and starts again at position 0.
+    ASSERT_TRUE(runner_->decode(head[0]));
+    EXPECT_EQ(runner_->position(), 1);
+    runner_->reset();
+    EXPECT_EQ(logits_after(*runner_, {}, head, false), expected);
+}
+
+// A pass that fails keeps the slots that it borrowed from the expert cache until the GPU is
+// done with them, then gives them back: the next pass borrows them again, with the same logits.
+TEST_F(Qwen4Gpu, AFailedPassGivesItsSlotsBack) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    const auto prompt = std::span(tokens).first(24);
+    auto first = runner_->prompt(prompt);
+    ASSERT_TRUE(first) << first.error().describe();
+    const std::vector<float> expected(first->begin(), first->end());
+    ASSERT_EQ(runner_->prompt_profile().passes, 1U);
+
+    runner_->reset();
+    runner_->fail_a_wait_after(3);
+    EXPECT_FALSE(runner_->prompt(prompt));
+    EXPECT_EQ(runner_->lent_slots(), 0U) << "the failed pass kept its loan";
+    runner_->reset();
+    auto again = runner_->prompt(prompt);
+    ASSERT_TRUE(again) << again.error().describe();
+    EXPECT_EQ(std::vector<float>(again->begin(), again->end()), expected);
+    EXPECT_EQ(runner_->prompt_profile().passes, 2U) << "the second pass found no slots to borrow";
+}
+
 TEST_F(Qwen4Gpu, RefusesATokenOutsideTheVocabulary) {
     auto logits = runner_->decode(runner_->config().vocab_size);
     ASSERT_FALSE(logits);

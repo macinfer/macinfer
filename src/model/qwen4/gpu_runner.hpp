@@ -152,8 +152,18 @@ public:
     // its tokens at once and borrows its buffers from the expert cache.
     Result<std::span<const float>> prompt(std::span<const std::int32_t> tokens);
 
-    // Back to position 0, with empty caches and states.
+    // Back to position 0, with empty states. The entries stay: no read uses an entry past the
+    // position, and a server's parked conversation keeps its entries in the buffers.
+    //
+    // After a failed decode() or prompt(), the GPU can still run the failed step's work. The
+    // runner then waits for that work at the next call that uses the state (up to 60 s), and
+    // starts again at position 0 with cleared states and entries.
     void reset();
+
+    // For tests: after `waits` more waits for a step's command buffers succeed, the next one
+    // gives up at once, as a GPU that takes too long would make it. The GPU still runs that
+    // work. -1 turns it off.
+    void fail_a_wait_after(int waits);
 
     // Copies of the state for prompt reuse (generate/model_state.hpp). The rolling state is
     // what each token overwrites: the DeltaNet states and convolution rings, the indexer's
@@ -177,6 +187,8 @@ public:
     // The blocks of the expert cache that went back to macOS since the last call.
     std::vector<experts::CacheShrink> take_cache_shrinks();
     experts::StoreStats store_stats() const;
+    // The slots of the expert cache that a prompt pass borrows: 0 between calls.
+    std::size_t lent_slots() const;
     DecodeProfile profile() const;
     void reset_profile();
     PromptProfile prompt_profile() const;

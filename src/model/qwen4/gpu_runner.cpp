@@ -43,6 +43,8 @@ constexpr std::size_t kThreads = MACINFER_QWEN4_THREADS;
 constexpr std::size_t kRowsPerGroup = MACINFER_QWEN4_ROWS_PER_GROUP;
 constexpr std::uint64_t kArenaChunk = std::uint64_t{1} << 30;
 constexpr std::uint64_t kMargin = std::uint64_t{2} << 30;
+// How long settle() waits for the work of a failed step.
+constexpr std::chrono::seconds kSettleTimeout{60};
 constexpr std::size_t kScratch = 8;
 // Below this many rows, a matrix product spreads each row over a threadgroup.
 constexpr std::size_t kWideRows = 1024;
@@ -148,6 +150,13 @@ struct GpuRunner::Impl {
     std::size_t min_cache_slots = 0;
     // When each decode command buffer could start: its commit or the opening of its gate.
     std::vector<std::pair<std::uint64_t, double>> decode_allowed;
+    // Set when a decode step or a prompt pass failed after it gave the GPU work. That work can
+    // still run and write into the buffers, so the state is not the state of any position
+    // until settle() ran. A failed pass's loan waits here until the GPU is done with it.
+    bool unsettled = false;
+    std::optional<experts::SlotLoan> held_loan;
+    // For tests: the GPU waits that still succeed before one gives up at once. -1: none.
+    int fail_after = -1;
 
     // Scratch values of one token.
     MTL::Buffer* streams = nullptr;
@@ -370,13 +379,7 @@ struct GpuRunner::Impl {
             awake_queue->add_residency_set(*residency);
         }
         // reset() keeps the entries, so the load clears them once.
-        for (GpuLayer& g : layers) {
-            for (MTL::Buffer* b : {g.keys, g.values, g.group_keys, g.scores, g.positions}) {
-                if (b != nullptr) {
-                    std::memset(b->contents(), 0, b->length());
-                }
-            }
-        }
+        clear_entries();
         reset();
         // Metal makes the memory of the residency sets resident for the first command buffer
         // that runs: the fixed weights and the whole expert cache. When RAM is short, macOS
@@ -1078,10 +1081,22 @@ struct GpuRunner::Impl {
                                  queue->last_submitted_value())};
     }
 
+    // Waits for a command buffer of a step: false after 10 s. A sleeping thread wakes about
+    // 0.1 ms after the GPU signals, a polling one at once.
+    bool wait_gpu(std::uint64_t value) {
+        if (fail_after == 0) {
+            fail_after = -1;
+            return false; // a test's timeout: the GPU still runs the work
+        }
+        if (fail_after > 0) {
+            --fail_after;
+        }
+        return queue->wait_polling(value, std::chrono::microseconds(2000));
+    }
+
     Status wait_for(std::uint64_t value) {
         const auto wait_start = Clock::now();
-        // A sleeping thread wakes about 0.1 ms after the GPU signals, a polling one at once.
-        if (!queue->wait_polling(value, std::chrono::microseconds(2000))) {
+        if (!wait_gpu(value)) {
             return std::unexpected(stalled("a decode step"));
         }
         profile.gpu_wait_seconds += seconds_since(wait_start);
@@ -1195,6 +1210,9 @@ struct GpuRunner::Impl {
 
     Result<std::span<const float>> decode(std::int32_t token) {
         const auto& c = config;
+        if (auto settled = settle(); !settled) {
+            return std::unexpected(settled.error());
+        }
         if (token < 0 || token >= c.vocab_size) {
             return fail(ErrorCode::InvalidArgument, "token {} is outside the vocabulary of {}",
                         token, c.vocab_size);
@@ -1208,6 +1226,7 @@ struct GpuRunner::Impl {
         // The timestamps of the part profile need one command buffer at a time.
         const Status done = options.encode_ahead && !stamps ? decode_ahead() : decode_in_order();
         if (!done) {
+            unsettled = true;
             return std::unexpected(done.error());
         }
         store->end_token();
@@ -1382,6 +1401,9 @@ struct GpuRunner::Impl {
         if (tokens.empty()) {
             return fail(ErrorCode::InvalidArgument, "a prompt needs at least one token");
         }
+        if (auto settled = settle(); !settled) {
+            return std::unexpected(settled.error());
+        }
         const std::uint32_t capacity =
             options.prompt_pass_tokens > 1 ? u32(options.prompt_pass_tokens) : 0;
         for (std::size_t first = 0; first < tokens.size();) {
@@ -1414,15 +1436,16 @@ struct GpuRunner::Impl {
             prompt_profile.lent_bytes = std::max<std::uint64_t>(
                 prompt_profile.lent_bytes, loan.count * store->pool().slot_size());
             auto ran = run_pass(tokens.subspan(first, count));
-            // After an error a command buffer can still run: wait before the slots go back.
-            if (!ran) {
-                (void)queue->wait(queue->last_submitted_value(), std::chrono::seconds(60));
-            }
-            store->take_back(*got);
             loan = {};
             if (!ran) {
+                // The pass's command buffers can still run and write into the lent slots. They
+                // go back to the cache only once the GPU is done with them.
+                held_loan = *got;
+                unsettled = true;
+                (void)settle();
                 return std::unexpected(ran.error());
             }
+            store->take_back(*got);
             first += count;
         }
         return std::span(static_cast<const float*>(logits->contents()), sz(config.vocab_size));
@@ -1889,6 +1912,9 @@ struct GpuRunner::Impl {
             auto list = queue->begin("qwen4 prompt experts", kExpertTag + l);
             ++prompt_profile.chunks;
             if (!list) {
+                // The store takes no new acquisition while this one has reads to wait for.
+                while (!acquisition->done() && store->wait_any(*acquisition)) {
+                }
                 return forward_error(list);
             }
             const std::uint64_t gate_at = ++gate_value;
@@ -1920,7 +1946,7 @@ struct GpuRunner::Impl {
             }
             // The chunk before this one shares the scratch and adds into the same sums first.
             const auto chunk_start = Clock::now();
-            if (last != 0 && !queue->wait_polling(last, std::chrono::microseconds(2000))) {
+            if (last != 0 && !wait_gpu(last)) {
                 return fail_open(stalled(std::format("layer {}: an expert chunk", l)));
             }
             prompt_profile.chunk_wait_seconds += seconds_since(chunk_start);
@@ -1936,7 +1962,7 @@ struct GpuRunner::Impl {
             prompt_profile.prefetch_seconds += seconds_since(prefetch_start);
         }
         const auto chunk_start = Clock::now();
-        if (last != 0 && !queue->wait_polling(last, std::chrono::microseconds(2000))) {
+        if (last != 0 && !wait_gpu(last)) {
             return std::unexpected(stalled(std::format("layer {}: the last expert chunk", l)));
         }
         prompt_profile.chunk_wait_seconds += seconds_since(chunk_start);
@@ -2066,7 +2092,7 @@ struct GpuRunner::Impl {
             const std::uint64_t value = queue->submit(*list);
             pass_allowed.emplace_back(value, metal::host_time_seconds());
             const auto wait_start = Clock::now();
-            if (!queue->wait_polling(value, std::chrono::microseconds(2000))) {
+            if (!wait_gpu(value)) {
                 return std::unexpected(stalled(std::format("layer {} of a prompt pass", l)));
             }
             prompt_profile.layer_wait_seconds += seconds_since(wait_start);
@@ -2153,6 +2179,9 @@ struct GpuRunner::Impl {
     }
 
     Status restore_rolling(std::span<const std::byte> bytes, std::int64_t at) {
+        if (auto settled = settle(); !settled) {
+            return settled;
+        }
         if (bytes.size() != rolling_bytes() || at < 0 || at > options.max_context) {
             return fail(ErrorCode::InvalidArgument,
                         "restore_rolling: {} bytes for {}, position {} of {}", bytes.size(),
@@ -2207,6 +2236,10 @@ struct GpuRunner::Impl {
     }
 
     Status save_entries(std::int64_t from, std::int64_t to, std::span<std::byte> dest) const {
+        if (unsettled) {
+            return fail(ErrorCode::InvalidArgument,
+                        "save_entries: the entries are not valid after a failed step");
+        }
         if (auto ok = check_entries(from, to, dest.size(), "save_entries"); !ok) {
             return ok;
         }
@@ -2228,6 +2261,9 @@ struct GpuRunner::Impl {
     }
 
     Status restore_entries(std::int64_t from, std::int64_t to, std::span<const std::byte> in) {
+        if (auto settled = settle(); !settled) {
+            return settled;
+        }
         if (auto ok = check_entries(from, to, in.size(), "restore_entries"); !ok) {
             return ok;
         }
@@ -2253,11 +2289,58 @@ struct GpuRunner::Impl {
     // chunks that a later read writes over (generate/prefix_state.hpp). No read uses an entry
     // past the position, so the old entries do not change what the new sequence computes.
     void reset() {
+        // After a failed step, the next decode or prompt reports the error when this fails.
+        (void)settle();
         for (const auto& part : rolling_parts()) {
             std::ranges::fill(part, std::byte{0});
         }
         ple_context.assign(sz(std::max(config.ngram_size - 1, 0)), config.eos_token_id);
         position = 0;
+    }
+
+    void clear_entries() {
+        for (GpuLayer& g : layers) {
+            for (MTL::Buffer* b : {g.keys, g.values, g.group_keys, g.scores, g.positions}) {
+                if (b != nullptr) {
+                    std::memset(b->contents(), 0, b->length());
+                }
+            }
+        }
+    }
+
+    // After a failed decode step or prompt pass: lets the GPU finish all the work that the
+    // step gave it, gives a held loan back to the cache, and clears the state, the entries too,
+    // back to position 0. The failed step's error went to the caller, which starts again: a
+    // server forgets its conversations in RAM (generate/prefix_state.hpp), and a chat stops
+    // until a reset. When the GPU does not finish in time, the runner stays unsettled, and the
+    // next call waits again.
+    Status settle() {
+        if (!unsettled) {
+            return {};
+        }
+        gate_event->setSignaledValue(gate_value); // every gated command buffer may run
+        const std::uint64_t last = queue->last_submitted_value();
+        if (!queue->wait(last, kSettleTimeout)) {
+            return fail(ErrorCode::Timeout,
+                        "the GPU did not finish the work of a failed step in {} s ({} of {} "
+                        "command buffers done); try again, or load the model again",
+                        kSettleTimeout.count(), queue->completed_value(), last);
+        }
+        (void)queue->drain_timings_through(last);
+        if (awake_queue) {
+            (void)awake_queue->wait(awake_queue->last_submitted_value(), kSettleTimeout);
+            (void)awake_queue->drain_timings();
+        }
+        if (held_loan) {
+            store->take_back(*held_loan);
+            held_loan.reset();
+        }
+        decode_allowed.clear();
+        pass_allowed.clear();
+        unsettled = false;
+        clear_entries();
+        reset();
+        return {};
     }
 };
 
@@ -2363,6 +2446,10 @@ void GpuRunner::reset() {
     impl_->reset();
 }
 
+void GpuRunner::fail_a_wait_after(int waits) {
+    impl_->fail_after = waits;
+}
+
 std::int64_t GpuRunner::position() const {
     return impl_->position;
 }
@@ -2390,6 +2477,10 @@ std::vector<experts::CacheShrink> GpuRunner::take_cache_shrinks() {
 
 experts::StoreStats GpuRunner::store_stats() const {
     return impl_->store->stats();
+}
+
+std::size_t GpuRunner::lent_slots() const {
+    return impl_->store->lent_count();
 }
 
 DecodeProfile GpuRunner::profile() const {

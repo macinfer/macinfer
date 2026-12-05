@@ -263,6 +263,51 @@ TEST(Qwen4RealGpu, PromptPassKeepsTheTopTokens) {
     EXPECT_EQ(half_pass.greedy[0], decoded.greedy[0]) << "the top token after the pass";
 }
 
+// A pass whose wait gives up while the GPU still runs its layers, as a GPU that takes too long
+// makes it. The runner waits for that work at the next call, gives the pass's slots back, and
+// starts again at position 0: the same prompt then gives the same top token and nearly the
+// same logits. Two passes can split their experts into other chunks, which adds in another
+// order, so the logits need not match bit for bit.
+TEST(Qwen4RealGpu, AFailedPassStartsAgainClean) {
+#ifndef NDEBUG
+    GTEST_SKIP() << "the whole model takes too long in a debug build; run the release build: "
+                    "ctest --preset release -R Qwen4RealGpu";
+#endif
+    const auto dir = test::model_dir("qwen4-35b-a3b-fp8");
+    if (!experts::is_repacked(dir / "macinfer") ||
+        !std::filesystem::exists(dir / "macinfer" / kNgramFile)) {
+        GTEST_SKIP() << "needs the repack in " << dir / "macinfer";
+    }
+    const auto prompt = data_prompt(64);
+    if (prompt.empty()) {
+        GTEST_SKIP() << "needs tests/data/qwen4-35b-a3b-fp8/layers.safetensors";
+    }
+    auto runner = GpuRunner::open(dir, {.cache_bytes = std::uint64_t{5} << 30,
+                                        .max_context = 4096,
+                                        .metallib = MACINFER_METALLIB_PATH});
+    ASSERT_TRUE(runner) << runner.error().describe();
+    GpuRunner& r = **runner;
+    auto first = r.prompt(prompt);
+    ASSERT_TRUE(first) << first.error().describe();
+    const std::vector<float> expected(first->begin(), first->end());
+
+    r.reset();
+    r.fail_a_wait_after(20); // a few layers into the pass
+    auto failed = r.prompt(prompt);
+    ASSERT_FALSE(failed);
+    std::cout << "the failed pass: " << failed.error().describe() << "\n";
+    EXPECT_EQ(r.lent_slots(), 0U) << "the failed pass kept its loan";
+    r.reset();
+    auto again = r.prompt(prompt);
+    ASSERT_TRUE(again) << again.error().describe();
+    const std::vector<float> actual(again->begin(), again->end());
+    const double cos = cosine(actual, expected);
+    std::cout << "the pass after the failure against the first: cosine 1 - " << 1.0 - cos << "\n";
+    EXPECT_GT(cos, 0.995);
+    EXPECT_EQ(argmax(actual), argmax(expected));
+    EXPECT_EQ(r.prompt_profile().passes, 2U) << "the pass after the failure found no slots";
+}
+
 // Two turns of a greedy chat with the effort off: the second turn reads only its new tokens,
 // so its answer shows that the model kept the first turn.
 TEST(Qwen4RealGpu, ChatsInTheReleaseFormat) {

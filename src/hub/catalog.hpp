@@ -1,7 +1,7 @@
 // The models that `macinfer pull` knows by a short name, and the parser of the name that a
 // user types (design doc: Model downloads; ADR-087).
 //
-// MacInfer runs three model families with their official weights, so the catalog is a short
+// MacInfer runs four model families with their official weights, so the catalog is a short
 // table, not a registry. Each entry pins the commit that MacInfer was tested with. A later
 // change in the repo, for example a new chat template, changes nothing for a pull by name
 // until a new MacInfer release moves the pin.

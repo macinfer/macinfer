@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -353,15 +354,42 @@ TEST_F(PullTest, StopsBeforeTheWeightsForAnotherModelFamily) {
     EXPECT_FALSE(fs::exists(folder()));
 }
 
-// The family is known, but nothing runs it yet (milestone 11).
-TEST_F(PullTest, StopsBeforeTheWeightsForQwen4) {
-    hub_.set_config("qwen4_moe");
+// The FP8 release of Qwen 4 is what the engine runs (milestone 11): pull takes it as any other
+// model.
+TEST_F(PullTest, DownloadsTheFp8ReleaseOfQwen4) {
+    auto config = read_text_file(test::fixture("qwen4/small_config.json"));
+    ASSERT_TRUE(config);
+    hub_.add_file("config.json", *config, false);
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(result->family, ModelFamily::Qwen4);
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_TRUE(reporter_.has_line("family qwen4")) << reporter_.all();
+}
+
+// A Qwen 4 release in BF16 would need quantized weights, which MacInfer never makes, so pull
+// stops before its weights and names the FP8 release. So does a Qwen 4 config that the engine
+// cannot read.
+TEST_F(PullTest, StopsBeforeTheWeightsOfQwen4WithoutFp8) {
+    auto config = read_text_file(test::fixture("qwen4/small_config.json"));
+    ASSERT_TRUE(config);
+    auto bf16 = nlohmann::json::parse(*config);
+    bf16.erase("quantization_config");
+    hub_.add_file("config.json", bf16.dump(), false);
     auto result = hub::pull_model(ref(), options(), reporter_);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
-    EXPECT_NE(result.error().message.find("Qwen 4"), std::string::npos);
+    EXPECT_NE(result.error().message.find("BF16"), std::string::npos);
+    EXPECT_NE(result.error().message.find("Qwen/Qwen4-35B-A3B-FP8"), std::string::npos);
     EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
     EXPECT_FALSE(fs::exists(folder()));
+
+    hub_.set_config("qwen4_moe"); // no keys but the type
+    auto unread = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(unread);
+    EXPECT_EQ(unread.error().code, ErrorCode::Unsupported);
+    EXPECT_NE(unread.error().message.find("cannot run"), std::string::npos);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
 }
 
 TEST_F(PullTest, StopsWhenTheSsdIsTooSmall) {

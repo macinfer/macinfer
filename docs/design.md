@@ -152,7 +152,7 @@ Open roadmap items:
 - Publish prebuilt binary releases and a Homebrew formula on top of CMake `install()` and relocatable `engine.metallib` lookup.
 - Explore speculative decoding (DSpark / MTP) on Macs with 48 GB or more RAM where expert reads are not SSD-bound ([ADR-063](adr/ADR-063-v4-dspark-acceptance.md)).
 - Add newer 4-bit and 8-bit MoE model families such as DeepSeek-V4.1-Flash and Inkling-2-Small ([ADR-037](adr/ADR-037-target-models.md)).
-- Milestone 11, in progress: Qwen 4, first Qwen4-35B-A3B in its official FP8 release. It has a CPU reference (Gated DeltaNet, Qwen Sparse Attention, the n-gram layer and the gated residual streams), checked against transformers 5.26.0, its repack, decode kernels, and a first GPU runner that decodes one token at a time from the repack. Chat, prompt passes, a faster decode and `serve` come next. Until then, `macinfer pull` refuses Qwen 4.
+- Milestone 11, in progress: Qwen 4, first Qwen4-35B-A3B in its official FP8 release. It has a CPU reference checked against transformers 5.26.0, a repack, and its own kernels and GPU runner. The runner reads prompts in passes. If RAM is short, it gives cache memory back. `chat`, `generate`, `chat-prompt` and `serve` run it. `serve` uses the shared server in `src/server/shared/`, with the Messages API and the Chat Completions API. `macinfer pull` takes the FP8 release and refuses a release in BF16, because MacInfer never quantizes weights. The ADRs of the milestone come next.
 
 ## Measured facts
 

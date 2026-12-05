@@ -11,9 +11,9 @@ namespace macinfer::hub {
 namespace {
 
 // The sizes are those of the files that pull downloads at the pinned commit. The repack sizes
-// are those of README.md. Both are for the listing of `macinfer pull` only: the space check
-// adds the real sizes from the Hub.
-constexpr std::array<CatalogModel, 3> kCatalog = {{
+// are those of README.md, or of the repack of the pinned commit. Both are for the listing of
+// `macinfer pull` only: the space check adds the real sizes from the Hub.
+constexpr std::array<CatalogModel, 4> kCatalog = {{
     {.id = "gpt-oss-20b",
      .repo = "openai/gpt-oss-20b",
      .commit = "6cee5e81ee83917806bbde320786a8fb61efebee",
@@ -32,6 +32,13 @@ constexpr std::array<CatalogModel, 3> kCatalog = {{
      .family = ModelFamily::DeepseekV4,
      .download_gb = 166.9,
      .repack_gb = 156.0},
+    // The FP8 release, the one that MacInfer runs (milestone 11).
+    {.id = "qwen4-35b-a3b-fp8",
+     .repo = "Qwen/Qwen4-35B-A3B-FP8",
+     .commit = "4d35041fcd017a5608bd83bb65388757919d029c",
+     .family = ModelFamily::Qwen4,
+     .download_gb = 60.2,
+     .repack_gb = 58.5},
 }};
 
 std::string lowercase(std::string_view text) {

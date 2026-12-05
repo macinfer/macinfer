@@ -22,9 +22,10 @@ Each model runs text generation only. The speeds below are examples from one Mac
 macinfer pull inkling-2-mini
 macinfer pull gpt-oss-20b
 macinfer pull deepseek-v4-flash-0731
+macinfer pull qwen4-35b-a3b-fp8
 ```
 
-Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run.
+Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run. It also refuses a Qwen 4 release in BF16. MacInfer runs Qwen 4 only from its FP8 release, and it never quantizes weights.
 
 The pull works in this order:
 

@@ -36,6 +36,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/error.hpp"
@@ -64,10 +65,12 @@ struct Qwen4ChatOptions {
 };
 
 // One segment of a prompt. With `control`, its control tokens become those tokens; without,
-// all its text is ordinary characters.
+// all its text is ordinary characters. `ids`, when not empty, are tokens to use as they are
+// instead of the text: the model's own tokens of an earlier answer.
 struct Qwen4Piece {
     std::string text;
     bool control = false;
+    std::vector<std::int32_t> ids{};
 };
 
 // The prompt in segments. A message's `thinking` is the reasoning of an assistant turn, and its
@@ -78,11 +81,24 @@ struct Qwen4Piece {
 Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage> messages,
                                                     const Qwen4ChatOptions& options);
 
+// The segments, and for each message the range [first, last) of the segments of an assistant
+// turn's body: from after its <think> to its <|im_end|>. That is what the model writes after
+// a generation prompt that opens the think block. After a prompt with the effort off, which
+// closes the block, the model writes the body without its first token, </think>. So a server
+// can put the model's own tokens of an answer in place of the body. The range is empty for the
+// other messages.
+struct Qwen4Rendered {
+    std::vector<Qwen4Piece> pieces;
+    std::vector<std::pair<std::size_t, std::size_t>> bodies;
+};
+Result<Qwen4Rendered> render_qwen4_turns(std::span<const ChatMessage> messages,
+                                         const Qwen4ChatOptions& options);
+
 // The same prompt as one string.
 Result<std::string> render_qwen4(std::span<const ChatMessage> messages,
                                  const Qwen4ChatOptions& options);
 
-// The tokens of the segments, each segment on its own.
+// The tokens of the segments, each segment on its own, and a segment's ids as they are.
 Result<std::vector<std::int32_t>> encode_qwen4_prompt(const BpeTokenizer& tokenizer,
                                                       std::span<const Qwen4Piece> pieces);
 

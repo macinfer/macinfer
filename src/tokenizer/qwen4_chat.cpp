@@ -23,6 +23,7 @@ struct Turn {
     std::string reasoning;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id; // a tool turn: the call that it answers
+    std::size_t message = 0;  // the index of the message that it comes from
 };
 
 class Writer {
@@ -82,30 +83,34 @@ Result<std::vector<Json>> normalize_tools(std::span<const std::string> tools) {
 // turn, and a user message with blocks gives one turn per block.
 Result<std::vector<Turn>> to_turns(std::span<const ChatMessage> messages) {
     std::vector<Turn> turns;
-    for (const ChatMessage& m : messages) {
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const ChatMessage& m = messages[i];
         switch (m.role) {
         case ChatMessage::Role::System:
         case ChatMessage::Role::Developer:
-            turns.push_back({.role = Turn::Role::System, .content = m.content});
+            turns.push_back({.role = Turn::Role::System, .content = m.content, .message = i});
             break;
         case ChatMessage::Role::Assistant:
             turns.push_back({.role = Turn::Role::Assistant,
                              .content = m.content,
                              .reasoning = m.thinking,
-                             .tool_calls = m.tool_calls});
+                             .tool_calls = m.tool_calls,
+                             .message = i});
             break;
         case ChatMessage::Role::User:
             if (m.blocks.empty()) {
-                turns.push_back({.role = Turn::Role::User, .content = m.content});
+                turns.push_back({.role = Turn::Role::User, .content = m.content, .message = i});
                 break;
             }
             for (const ContentBlock& block : m.blocks) {
                 if (block.kind == ContentBlock::Kind::Text) {
-                    turns.push_back({.role = Turn::Role::User, .content = block.text});
+                    turns.push_back(
+                        {.role = Turn::Role::User, .content = block.text, .message = i});
                 } else if (block.kind == ContentBlock::Kind::ToolResult) {
                     turns.push_back({.role = Turn::Role::Tool,
                                      .content = block.text,
-                                     .tool_call_id = block.tool_use_id});
+                                     .tool_call_id = block.tool_use_id,
+                                     .message = i});
                 } else {
                     return fail(ErrorCode::Unsupported, "a {} block is not supported", block.text);
                 }
@@ -216,8 +221,8 @@ std::string turn_start(std::string_view role) {
 
 } // namespace
 
-Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage> messages,
-                                                    const Qwen4ChatOptions& options) {
+Result<Qwen4Rendered> render_qwen4_turns(std::span<const ChatMessage> messages,
+                                         const Qwen4ChatOptions& options) {
     const std::string& effort = options.reasoning_effort;
     if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off") {
         return fail(ErrorCode::InvalidArgument,
@@ -237,6 +242,7 @@ Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage>
                                        .content = "Reasoning effort is set to " + effort + "."});
 
     Writer w;
+    std::vector<std::pair<std::size_t, std::size_t>> bodies(messages.size(), {0, 0});
     const std::string end = std::string(kQwen4ImEnd) + "\n";
     for (std::size_t i = 0; i < turns->size(); ++i) {
         const Turn& t = (*turns)[i];
@@ -267,6 +273,7 @@ Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage>
             // One tight think block, and the text with its outer whitespace stripped, so that
             // a turn renders the same way every time the conversation comes back.
             w.control(kQwen4ThinkOpen);
+            const std::size_t body_start = w.pieces.size();
             w.data(strip(t.reasoning));
             w.control(kQwen4ThinkClose);
             w.data(strip(t.content));
@@ -276,6 +283,7 @@ Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage>
                 }
             }
             w.control(kQwen4ImEnd);
+            bodies[t.message] = {body_start, w.pieces.size()};
             w.control("\n");
             break;
         }
@@ -287,7 +295,16 @@ Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage>
             w.control(kQwen4ThinkClose);
         }
     }
-    return std::move(w.pieces);
+    return Qwen4Rendered{.pieces = std::move(w.pieces), .bodies = std::move(bodies)};
+}
+
+Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage> messages,
+                                                    const Qwen4ChatOptions& options) {
+    auto rendered = render_qwen4_turns(messages, options);
+    if (!rendered) {
+        return forward_error(rendered);
+    }
+    return std::move(rendered->pieces);
 }
 
 Result<std::string> render_qwen4(std::span<const ChatMessage> messages,
@@ -307,6 +324,10 @@ Result<std::vector<std::int32_t>> encode_qwen4_prompt(const BpeTokenizer& tokeni
                                                       std::span<const Qwen4Piece> pieces) {
     std::vector<std::int32_t> ids;
     for (const Qwen4Piece& piece : pieces) {
+        if (!piece.ids.empty()) {
+            ids.insert(ids.end(), piece.ids.begin(), piece.ids.end());
+            continue;
+        }
         auto encoded = tokenizer.encode(piece.text, piece.control);
         if (!encoded) {
             return forward_error(encoded);

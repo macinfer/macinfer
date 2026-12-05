@@ -91,6 +91,40 @@ TEST(Qwen4ChatFormat, RefusesWhatItCannotRender) {
     EXPECT_FALSE(render_qwen4(call, {}));
 }
 
+// The body of an assistant turn is what the model writes after a generation prompt that opens
+// the think block: from after <think> to <|im_end|>, so a server can put the model's own
+// tokens there. Other messages have no body.
+TEST(Qwen4ChatFormat, MarksTheBodyOfEachAnswer) {
+    std::vector<ChatMessage> messages{
+        {.role = ChatMessage::Role::System, .content = "Be brief."},
+        {.role = ChatMessage::Role::User, .content = "Weather?"},
+        {.role = ChatMessage::Role::Assistant, .content = "Checking.", .thinking = "A call."},
+        {.role = ChatMessage::Role::User},
+        {.role = ChatMessage::Role::Assistant, .content = "Sunny."}};
+    messages[2].tool_calls.push_back(
+        {.id = "c1", .name = "get_weather", .arguments = R"({"city": "Torino"})"});
+    messages[3].blocks.push_back(
+        {.kind = ContentBlock::Kind::ToolResult, .text = "sun", .tool_use_id = "c1"});
+    auto rendered = render_qwen4_turns(messages, {.add_generation_prompt = false});
+    ASSERT_TRUE(rendered) << rendered.error().describe();
+    ASSERT_EQ(rendered->bodies.size(), messages.size());
+    const auto body = [&](std::size_t i) {
+        std::string text;
+        const auto [first, last] = rendered->bodies[i];
+        for (std::size_t p = first; p < last; ++p) {
+            text += rendered->pieces[p].text;
+        }
+        return text;
+    };
+    EXPECT_EQ(body(0), "");
+    EXPECT_EQ(body(1), "");
+    EXPECT_EQ(body(2), "A call.</think>Checking.<tool_call>\n<function=get_weather>\n"
+                       "<parameter=city>\nTorino\n</parameter>\n</function>\n</tool_call>"
+                       "<|im_end|>");
+    EXPECT_EQ(body(3), "");
+    EXPECT_EQ(body(4), "</think>Sunny.<|im_end|>") << "an answer without reasoning";
+}
+
 class Qwen4Tokenizer : public ::testing::Test {
 protected:
     static std::filesystem::path tokenizer_json() {

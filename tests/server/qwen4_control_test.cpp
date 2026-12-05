@@ -293,6 +293,11 @@ TEST_F(Qwen4Control, AModelLoadsAndUnloads) {
         ASSERT_TRUE(model.engine().submit(job));
         EXPECT_EQ(drain(*job).back().kind, Update::Kind::Finished);
     }
+    // The engine sends the end of an answer first, then takes the checkpoint at its end and
+    // shows "ready" (ADR-089). On a busy Mac the status can still show "generating" here.
+    for (int i = 0; i < 500 && state_name(status.snapshot()) != "ready"; ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
     now = status.snapshot();
     EXPECT_EQ(state_name(now), "ready");
     EXPECT_EQ(now.model_name, "fake model");

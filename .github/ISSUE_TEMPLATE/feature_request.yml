@@ -1,5 +1,5 @@
-name: Feature or model request
-description: Propose a new capability, server feature, or mixture-of-experts model family
+name: Feature request
+description: Propose a new capability or server feature. For a new model family, use the model family request.
 title: "feat: "
 labels: ["enhancement"]
 body:
@@ -14,8 +14,8 @@ body:
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed design or model details
-      description: For a model request, include the Hugging Face repository and total checkpoint size in GB. Also list total and active parameter counts and official weight formats (for example, MXFP4, NVFP4, FP8, or MXFP8).
+      label: Proposed design
+      description: Describe how the feature works, and name the commands, flags, or API routes that it changes.
     validations:
       required: true
 

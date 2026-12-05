@@ -39,7 +39,7 @@ cmake --preset release
 cmake --build --preset release
 ```
 
-Tests that need real-model reference files under `tests/data/` or local model weights under `models/` skip automatically when those files are absent. Skipped tests report what is absent, and [tests/README.md](tests/README.md) lists the command for each file.
+If a test needs real-model reference files under `tests/data/` or local model weights under `models/`, and those files are absent, the test skips. Skipped tests report what is absent, and [tests/README.md](tests/README.md) lists the command for each file.
 
 ## Code style and static analysis
 
@@ -57,13 +57,23 @@ To run `clang-tidy` on MacInfer targets during a build, configure the build with
 
 ## Adding a new model family
 
-New mixture-of-experts models are welcome when they ship official 4-bit or 8-bit weights (ADR-037). A complete model port lands in stages, with tests at each stage:
+If a mixture-of-experts model ships official 4-bit or 8-bit weights, a port of it is welcome (ADR-037). Each planned family has a tracking issue with the [`model` label](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel). The tracking issue lists the stages of the port. To take a stage, comment on the tracking issue. To ask for a family that has no tracking issue, open a model family request.
 
-1. Add a CPU reference under `src/model/<family>/`. Add a fixture generator under `tools/fixtures/` that compares layer outputs against the reference code or Hugging Face `transformers`.
-2. Add the model family to `src/model/family.hpp` and `src/model/family.cpp`. Add its repack layout to `tools/repack/main.cpp`.
-3. Add the Metal kernels under `src/kernels/`. Register them in `src/kernels/engine.metal` and `src/kernels/CMakeLists.txt`.
-4. Add the tokenizer and chat format under `src/tokenizer/`. Register the CLI commands in `src/cli/main.cpp` and the served families in `src/server/catalog.cpp`.
-5. Add the upstream source and license to [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Write an Architecture Decision Record (ADR) under `docs/adr/` from [docs/adr/ADR-000-template.md](docs/adr/ADR-000-template.md).
+Keep each model family in its own files. A new family must not change the code that other families run, so that their speed and their test results stay the same:
+
+- Put the model code in `src/model/<family>/`. Put the kernels in new files `src/kernels/<family>_*.h`, with a parameter header of their own.
+- Do not change the existing kernels or the code of another family. If a family needs a changed version of shared code, copy that code into the files of the family.
+- Do not call the kernels of another family. Copy them.
+- Use the shared engine code without changes, for example `src/core/`, `src/metal/`, `src/experts/`, and the BPE tokenizer.
+
+A complete model port lands in stages, with tests at each stage:
+
+1. Write an architecture note in the tracking issue. List the layer types, the attention, the router, the expert shapes, and the weight formats. Estimate the expert bytes that one token reads.
+2. Add a CPU reference under `src/model/<family>/`. Add a fixture generator under `tools/fixtures/` that compares layer outputs against the reference code or Hugging Face `transformers`.
+3. Add the model family to `src/model/family.hpp` and `src/model/family.cpp`. Add its repack layout to `tools/repack/main.cpp`, and its short name for `macinfer pull` to `src/hub/catalog.cpp`.
+4. Add the Metal kernels in new files under `src/kernels/`. Register them in `src/kernels/engine.metal` and `src/kernels/CMakeLists.txt`.
+5. Add the tokenizer and chat format under `src/tokenizer/`. Register the CLI commands in `src/cli/main.cpp` and the served families in `src/server/catalog.cpp`.
+6. Add the upstream source and license to [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Write an Architecture Decision Record (ADR) under `docs/adr/` from [docs/adr/ADR-000-template.md](docs/adr/ADR-000-template.md). Record the release-build speed with the chip, RAM, macOS version, and Xcode version.
 
 ## Commits and pull requests
 

@@ -170,6 +170,14 @@ void add_injection(std::span<float> streams, std::span<const float> out,
 // deltanet.cpp. x [tokens][hidden] -> [tokens][hidden].
 std::vector<float> deltanet(const DeltaNetWeights& w, const Qwen4Config& config,
                             DeltaNetState& state, std::span<const float> x);
+// The core of deltanet() after the projections and the convolution, for the GPU tests: qkv
+// [tokens][conv channels] after the convolution, z [tokens][value size], a and b [tokens][value
+// heads]. Returns the gated-normed output [tokens][value size], before out_proj. It uses
+// only a_log, dt_bias and norm of the weights, and only the recurrent state.
+std::vector<float> deltanet_core(const DeltaNetWeights& w, const Qwen4Config& config,
+                                 DeltaNetState& state, std::span<const float> qkv,
+                                 std::span<const float> z, std::span<const float> a,
+                                 std::span<const float> b);
 
 // attention.cpp. x [tokens][hidden] -> [tokens][hidden]. picks: the positions that each
 // token reads, as the indexer gives them.

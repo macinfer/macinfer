@@ -27,8 +27,17 @@ DeltaNetState::DeltaNetState(const Qwen4Config& config)
 
 std::vector<float> deltanet(const DeltaNetWeights& w, const Qwen4Config& config,
                             DeltaNetState& state, std::span<const float> x) {
-    const auto hidden = static_cast<std::size_t>(config.hidden_size);
-    const std::size_t tokens = x.size() / hidden;
+    const auto qkv = state.conv.run(linear(w.in_qkv, x), w.conv);
+    const auto z = linear(w.in_z, x);
+    const auto b = linear(w.in_b, x);
+    const auto a = linear(w.in_a, x);
+    return linear(w.out, deltanet_core(w, config, state, qkv, z, a, b));
+}
+
+std::vector<float> deltanet_core(const DeltaNetWeights& w, const Qwen4Config& config,
+                                 DeltaNetState& state, std::span<const float> qkv,
+                                 std::span<const float> z, std::span<const float> a,
+                                 std::span<const float> b) {
     const auto key_heads = static_cast<std::size_t>(config.linear_key_heads);
     const auto value_heads = static_cast<std::size_t>(config.linear_value_heads);
     const auto key_dim = static_cast<std::size_t>(config.linear_key_dim);
@@ -37,11 +46,7 @@ std::vector<float> deltanet(const DeltaNetWeights& w, const Qwen4Config& config,
     const std::size_t value_size = value_heads * value_dim;
     const std::size_t channels = 2 * key_size + value_size;
     const std::size_t per_key_head = value_heads / key_heads;
-
-    const auto qkv = state.conv.run(linear(w.in_qkv, x), w.conv);
-    const auto z = linear(w.in_z, x);
-    const auto b = linear(w.in_b, x);
-    const auto a = linear(w.in_a, x);
+    const std::size_t tokens = qkv.size() / channels;
 
     std::vector<float> core(tokens * value_size);
     std::vector<float> q(key_size);
@@ -92,7 +97,7 @@ std::vector<float> deltanet(const DeltaNetWeights& w, const Qwen4Config& config,
         }
     }
     gated_rms_norm(core, z, w.norm, config.rms_norm_eps);
-    return linear(w.out, core);
+    return core;
 }
 
 } // namespace macinfer::qwen4

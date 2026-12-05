@@ -45,6 +45,8 @@ public:
     // Turns the first rotary_dim values of each head of x [heads][head_dim] for a position.
     void apply(std::span<float> x, std::size_t head_dim, std::int64_t position) const;
     int rotary_dim() const { return rotary_dim_; }
+    // The rotary_dim / 2 frequencies, for the GPU kernels, which take them from the host.
+    std::span<const float> inv_freq() const { return inv_freq_; }
 
 private:
     int rotary_dim_;

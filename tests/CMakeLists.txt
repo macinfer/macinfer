@@ -26,6 +26,8 @@ add_executable(macinfer_tests
   kernels/v4_prompt_test.cpp
   kernels/inkling2_prompt_test.cpp
   kernels/inkling2_attention_test.cpp
+  kernels/qwen4_layer_gpu_test.cpp
+  kernels/qwen4_kernels_test.cpp
   tokenizer/tokenizer_test.cpp
   tokenizer/bpe_test.cpp
   tokenizer/hash_tables_test.cpp

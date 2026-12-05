@@ -24,3 +24,6 @@
 #include "inkling2_prompt.h"
 #include "inkling2_attention_tiled.h"
 #include "inkling2_attention_split.h"
+#include "qwen4_ops.h"
+#include "qwen4_deltanet.h"
+#include "qwen4_attention.h"

@@ -75,6 +75,7 @@ All GPU kernels live in `src/kernels/` and compile through `src/kernels/engine.m
 - Shared and gpt-oss kernels: `calibrate.h`, `matvec.h`, `matmul.h`, `elementwise.h`, `norms.h`, `rope.h`, `attention.h`, `attention_prefill.h`, `routers.h`.
 - DeepSeek-V4 kernels: `v4_linear.h`, `v4_ops.h`, `v4_attention.h`, `v4_matmul.h`, `v4_prompt.h`.
 - Inkling-2-Mini kernels: `inkling2_ops.h`, `inkling2_attention.h`, `inkling2_attention_tiled.h`, `inkling2_attention_split.h`, `inkling2_experts.h`, `inkling2_matmul.h`, `inkling2_prompt.h`.
+- Qwen 4 decode kernels (milestone 11, in progress): `qwen4_ops.h` (BF16 and FP8 products, norms, the gated residual, RoPE, the router, the n-gram gate, convolution steps), `qwen4_deltanet.h` (the Gated DeltaNet step), `qwen4_attention.h` (the indexer, its top-k and the sparse attention).
 
 Decode uses custom matrix-vector kernels (bound by memory bandwidth) that decode MXFP4, NVFP4, MXFP8, and FP8 weights in registers without constant lookup tables ([ADR-022](adr/ADR-022-mxfp4-decode-without-a-table.md)). Prompt passes group tokens by selected expert ([ADR-030](adr/ADR-030-prefill-expert-groups.md)). They run tiled matrix multiplications and tiled attention on Metal 4 TensorOps (`matmul2d`, Apple GPU matrix units, see [ADR-028](adr/ADR-028-tensorops-matmul.md), [ADR-036](adr/ADR-036-tiled-prompt-attention.md), and [ADR-075](adr/ADR-075-inkling-2-mini-attention-on-the-matrix-units.md)).
 

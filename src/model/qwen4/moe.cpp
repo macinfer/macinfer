@@ -53,6 +53,10 @@ std::vector<float> moe(const MoeWeights& w, const Qwen4Config& config, std::span
         }
     }
 
+    // The routing of every token first, then each expert once for all of its tokens: an
+    // expert's matrices are decoded once per call, not once per token.
+    std::vector<std::vector<std::size_t>> users(count); // the tokens of each expert
+    std::vector<std::vector<float>> weights(count);     // their router weights
     for (std::size_t t = 0; t < tokens; ++t) {
         const float* row = logits.data() + t * count;
         const float peak = *std::max_element(row, row + count);
@@ -73,17 +77,31 @@ std::vector<float> moe(const MoeWeights& w, const Qwen4Config& config, std::span
         for (std::size_t i = 0; i < top; ++i) {
             chosen += probs[order[i]];
         }
-        const auto token = x.subspan(t * hidden, hidden);
         for (std::size_t i = 0; i < top; ++i) {
             const std::size_t e = order[i];
-            const float weight = config.norm_topk_prob ? probs[e] / chosen : probs[e];
-            const ExpertWeights& ew = w.experts.at(e);
-            const auto y = expert(ew.gate, ew.up, ew.down, token);
-            for (std::size_t j = 0; j < hidden; ++j) {
-                out[t * hidden + j] += weight * y[j];
-            }
+            users[e].push_back(t);
+            weights[e].push_back(config.norm_topk_prob ? probs[e] / chosen : probs[e]);
             if (experts != nullptr) {
                 experts->push_back(static_cast<std::int32_t>(e));
+            }
+        }
+    }
+    std::vector<float> batch;
+    for (std::size_t e = 0; e < count; ++e) {
+        if (users[e].empty()) {
+            continue;
+        }
+        batch.resize(users[e].size() * hidden);
+        for (std::size_t i = 0; i < users[e].size(); ++i) {
+            std::copy_n(x.data() + users[e][i] * hidden, hidden, batch.data() + i * hidden);
+        }
+        const ExpertWeights& ew = w.experts.at(e);
+        const auto y = expert(ew.gate, ew.up, ew.down, std::span<const float>(batch));
+        for (std::size_t i = 0; i < users[e].size(); ++i) {
+            const float weight = weights[e][i];
+            float* dst = out.data() + users[e][i] * hidden;
+            for (std::size_t j = 0; j < hidden; ++j) {
+                dst[j] += weight * y[i * hidden + j];
             }
         }
     }

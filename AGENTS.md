@@ -34,6 +34,14 @@ For Python scripts that need NumPy, PyTorch, or `transformers`, install dependen
 4. If you port external code or add model reference data, update `THIRD_PARTY_NOTICES.md`. Include the source and license in the same commit.
 5. Write English prose, comments, docstrings, and documentation in plain, direct sentences without em dashes.
 
+## AI usage policy
+
+Read [AI_POLICY.md](AI_POLICY.md). If the person who runs you is not in the macinfer organization on GitHub, follow these rules:
+
+1. Do not open issues or pull requests, and do not post comments or reviews. Give your work to the person who runs you.
+2. Add an `Assisted-by:` trailer with the name of your tool to each commit that you write.
+3. Tell the person that the issue text, the pull request description, and the comments must be in their own words.
+
 ## Commits and branches
 
 Follow Conventional Commits as defined in `docs/adr/ADR-017-commit-messages.md`.

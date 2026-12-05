@@ -229,6 +229,60 @@ TEST_F(Qwen4Gpu, StateCopiesGoBackToAnEarlierPosition) {
     EXPECT_FALSE(runner_->save_entries(0, kAt, std::span(entries).first(8)));
 }
 
+// A reset keeps the entries: a server's parked conversation leaves them in the model's buffers
+// (generate/prefix_state.hpp). So after a reset, the rolling copy alone brings the runner back.
+TEST_F(Qwen4Gpu, AResetKeepsTheEntries) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    constexpr std::int64_t kAt = 14;
+    const auto head = std::span(tokens).first(kAt);
+    const auto tail = std::span(tokens).subspan(kAt, 9);
+    for (const std::int32_t token : head) {
+        ASSERT_TRUE(runner_->decode(token));
+    }
+    const auto rolling = runner_->save_rolling();
+    const auto first = logits_after(*runner_, {}, tail, false);
+
+    runner_->reset();
+    EXPECT_EQ(runner_->position(), 0);
+    ASSERT_TRUE(runner_->restore_rolling(rolling, kAt));
+    EXPECT_EQ(logits_after(*runner_, {}, tail, false), first) << "after a reset";
+}
+
+// A server that starts again loads a saved conversation into a runner that never ran a step:
+// the copies go in first, then a prompt pass reads the rest of the prompt, and decode goes on.
+TEST_F(Qwen4Gpu, AFreshRunnerTakesASavedState) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    constexpr std::int64_t kAt = 14;
+    const auto head = std::span(tokens).first(kAt);
+    const auto rest = std::span(tokens).subspan(kAt, 6);
+    const auto after = std::span(tokens).subspan(kAt + 6, 4);
+    for (const std::int32_t token : head) {
+        ASSERT_TRUE(runner_->decode(token));
+    }
+    const auto rolling = runner_->save_rolling();
+    std::vector<std::byte> entries(runner_->entry_bytes(0, kAt));
+    ASSERT_TRUE(runner_->save_entries(0, kAt, entries));
+    const auto expected = logits_after(*runner_, rest, after, false);
+
+    auto fresh = GpuRunner::open(dir_.path(),
+                                 {.metallib = MACINFER_METALLIB_PATH, .prompt_float_inputs = true});
+    ASSERT_TRUE(fresh) << fresh.error().describe();
+    ASSERT_TRUE((*fresh)->restore_entries(0, kAt, entries));
+    ASSERT_TRUE((*fresh)->restore_rolling(rolling, kAt));
+    const auto actual = logits_after(**fresh, rest, after, true);
+    ASSERT_EQ(actual.size(), expected.size());
+    const auto vocab = static_cast<std::size_t>(runner_->config().vocab_size);
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        test::expect_close_rows(actual[i], expected[i], vocab, 1e-4f,
+                                i == 0 ? std::string("after the pass")
+                                       : std::format("decode token {} after the pass", i));
+    }
+    EXPECT_EQ((*fresh)->prompt_profile().passes, 1U);
+    EXPECT_EQ((*fresh)->position(), kAt + 10);
+}
+
 TEST_F(Qwen4Gpu, RefusesATokenOutsideTheVocabulary) {
     auto logits = runner_->decode(runner_->config().vocab_size);
     ASSERT_FALSE(logits);

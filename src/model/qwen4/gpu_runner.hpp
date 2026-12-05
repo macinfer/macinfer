@@ -33,8 +33,14 @@ namespace macinfer::qwen4 {
 
 struct GpuRunnerOptions {
     // The RAM of the expert cache. 0: what is left of Metal's working set after the fixed
-    // weights, the state and a 2 GiB margin, at most all experts.
+    // weights, the state, a 2 GiB margin and the caller's RAM below, at most all experts.
     std::uint64_t cache_bytes = 0;
+    // RAM that the caller keeps next to the model, which the automatic expert cache leaves
+    // free, as in the Inkling-2-Mini runner (ADR-077): copies of the rolling state, for example
+    // a server's checkpoints, and other bytes, for example a parked conversation. Without this
+    // room the caller's copies take RAM from macOS and the other apps.
+    std::size_t rolling_copies = 0;
+    std::uint64_t host_bytes = 0;
     // The longest context, which sets the size of the attention caches. The model's
     // max_position_embeddings caps it.
     std::int64_t max_context = 8192;
@@ -58,6 +64,9 @@ struct GpuRunnerOptions {
     // GPU timestamps between the parts of each layer, for DecodeProfile::part_seconds. They
     // need one command buffer at a time, so they turn encode_ahead off.
     bool profile_parts = false;
+    // Make the memory of every residency set resident at the end of open(). Off: the first
+    // command buffer waits for it instead.
+    bool warm_up = true;
     // If the memory watch sees that RAM is short, give blocks of the expert cache back to macOS
     // (ADR-056, experts/cache_watch.hpp). The cache keeps at least kMinCacheBlocks blocks.
     bool shrink_cache = true;

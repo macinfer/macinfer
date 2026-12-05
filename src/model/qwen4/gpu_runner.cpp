@@ -369,7 +369,45 @@ struct GpuRunner::Impl {
         if (awake_queue) {
             awake_queue->add_residency_set(*residency);
         }
+        // reset() keeps the entries, so the load clears them once.
+        for (GpuLayer& g : layers) {
+            for (MTL::Buffer* b : {g.keys, g.values, g.group_keys, g.scores, g.positions}) {
+                if (b != nullptr) {
+                    std::memset(b->contents(), 0, b->length());
+                }
+            }
+        }
         reset();
+        // Metal makes the memory of the residency sets resident for the first command buffer
+        // that runs: the fixed weights and the whole expert cache. When RAM is short, macOS
+        // needs many seconds for that. The warm-up lets it happen at load, with a long limit,
+        // as in the DeepSeek-V4 and Inkling-2-Mini runners (ADR-056), and not in the first
+        // step, whose waits give up after 10 s.
+        if (options.warm_up) {
+            if (auto warmed = warm_up(); !warmed) {
+                return warmed;
+            }
+        }
+        // The memory watch counts from here, so the load's own swapping does not count.
+        if (options.shrink_cache) {
+            cache_watch.emplace(options.memory_watch);
+        }
+        return {};
+    }
+
+    // One empty kernel, as ping_gpu() sends, on the main queue.
+    Status warm_up() {
+        auto list = queue->begin("qwen4 warm up");
+        if (!list) {
+            return forward_error(list);
+        }
+        const Address z = zeros->gpuAddress();
+        metal::dispatch(list->compute(), table.get(), pipeline("qwen4_add"), {z, z, z, z}, 1, 32);
+        const std::uint64_t value = queue->submit(*list);
+        if (!queue->wait(value, std::chrono::seconds(120))) {
+            return fail(ErrorCode::Timeout, "the warm-up command buffer did not finish in 120 s");
+        }
+        (void)queue->drain_timings_through(value); // the first token's profile starts clean
         return {};
     }
 
@@ -561,7 +599,9 @@ struct GpuRunner::Impl {
         std::uint64_t budget = options.cache_bytes;
         if (budget == 0) {
             const std::uint64_t set = device->info().recommended_max_working_set;
-            budget = set > fixed + kMargin ? set - fixed - kMargin : 0;
+            const std::uint64_t used =
+                fixed + kMargin + options.rolling_copies * rolling_bytes() + options.host_bytes;
+            budget = set > used ? set - used : 0;
         }
         budget = std::min(budget, all);
         experts::StoreConfig store_config;
@@ -587,9 +627,6 @@ struct GpuRunner::Impl {
         min_cache_slots =
             std::max(kMinCacheBlocks * store->pool().slots_per_buffer(),
                      2 * step + static_cast<std::size_t>(store_config.prefetch_reserve));
-        if (options.shrink_cache) {
-            cache_watch.emplace(options.memory_watch);
-        }
         return {};
     }
 
@@ -1023,11 +1060,29 @@ struct GpuRunner::Impl {
         return value;
     }
 
+    // The error for a wait that timed out, with the reason when the GPU gave one. A command
+    // buffer that the GPU stops with an error never signals its value, and Metal then skips the
+    // command buffers after it, so every later wait times out too. The GPU's own message tells
+    // a fault, a GPU timeout and a skipped command buffer apart.
+    Error stalled(std::string what) {
+        std::string reason = "the GPU reported no error";
+        for (const metal::GpuTiming& timing : queue->drain_timings()) {
+            if (timing.error) {
+                reason = "the GPU reported " + timing.error->message;
+                break;
+            }
+        }
+        return Error{ErrorCode::Io,
+                     std::format("{} did not finish in time ({}; {} of {} command buffers done)",
+                                 what, reason, queue->completed_value(),
+                                 queue->last_submitted_value())};
+    }
+
     Status wait_for(std::uint64_t value) {
         const auto wait_start = Clock::now();
         // A sleeping thread wakes about 0.1 ms after the GPU signals, a polling one at once.
         if (!queue->wait_polling(value, std::chrono::microseconds(2000))) {
-            return fail(ErrorCode::Io, "the GPU did not finish a decode step in time");
+            return std::unexpected(stalled("a decode step"));
         }
         profile.gpu_wait_seconds += seconds_since(wait_start);
         collect_stamps();
@@ -1866,8 +1921,7 @@ struct GpuRunner::Impl {
             // The chunk before this one shares the scratch and adds into the same sums first.
             const auto chunk_start = Clock::now();
             if (last != 0 && !queue->wait_polling(last, std::chrono::microseconds(2000))) {
-                return fail_open(Error{ErrorCode::Io,
-                                       std::format("layer {}: an expert chunk did not finish", l)});
+                return fail_open(stalled(std::format("layer {}: an expert chunk", l)));
             }
             prompt_profile.chunk_wait_seconds += seconds_since(chunk_start);
             gate_event->setSignaledValue(gate_at);
@@ -1883,7 +1937,7 @@ struct GpuRunner::Impl {
         }
         const auto chunk_start = Clock::now();
         if (last != 0 && !queue->wait_polling(last, std::chrono::microseconds(2000))) {
-            return fail(ErrorCode::Io, "layer {}: the last expert chunk did not finish", l);
+            return std::unexpected(stalled(std::format("layer {}: the last expert chunk", l)));
         }
         prompt_profile.chunk_wait_seconds += seconds_since(chunk_start);
         return {};
@@ -2013,7 +2067,7 @@ struct GpuRunner::Impl {
             pass_allowed.emplace_back(value, metal::host_time_seconds());
             const auto wait_start = Clock::now();
             if (!queue->wait_polling(value, std::chrono::microseconds(2000))) {
-                return fail(ErrorCode::Io, "layer {} of a prompt pass did not finish in time", l);
+                return std::unexpected(stalled(std::format("layer {} of a prompt pass", l)));
             }
             prompt_profile.layer_wait_seconds += seconds_since(wait_start);
             if (l < c.num_layers) {
@@ -2194,14 +2248,13 @@ struct GpuRunner::Impl {
         return {};
     }
 
+    // A new sequence at position 0. It clears the rolling state and keeps the entries: a
+    // server's parked conversation leaves its entries in these buffers and copies only the
+    // chunks that a later read writes over (generate/prefix_state.hpp). No read uses an entry
+    // past the position, so the old entries do not change what the new sequence computes.
     void reset() {
-        for (GpuLayer& g : layers) {
-            for (MTL::Buffer* b : {g.conv_state, g.state, g.keys, g.values, g.open, g.group_keys,
-                                   g.scores, g.positions, g.ple_state}) {
-                if (b != nullptr) {
-                    std::memset(b->contents(), 0, b->length());
-                }
-            }
+        for (const auto& part : rolling_parts()) {
+            std::ranges::fill(part, std::byte{0});
         }
         ple_context.assign(sz(std::max(config.ngram_size - 1, 0)), config.eos_token_id);
         position = 0;

@@ -108,6 +108,8 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     gpu.max_context = options.max_context;
     gpu.prefetch = options.prefetch;
     gpu.shrink_cache = options.shrink_cache;
+    gpu.rolling_copies = options.rolling_copies;
+    gpu.host_bytes = options.host_bytes;
     if (options.prompt_pass_tokens > 0) {
         gpu.prompt_pass_tokens = options.prompt_pass_tokens;
     }

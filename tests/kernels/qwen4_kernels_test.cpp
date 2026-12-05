@@ -252,7 +252,7 @@ TEST_F(Qwen4Kernels, DeltaNetStepAtTheReleaseSizes) {
                             {qb->gpuAddress(), ab->gpuAddress(), bb->gpuAddress(), zb->gpuAddress(),
                              alb->gpuAddress(), dtb->gpuAddress(), nb->gpuAddress(),
                              state->gpuAddress(), ob->gpuAddress(), param(p)},
-                            32, 128);
+                            32, 128 * MACINFER_QWEN4_DELTANET_PARTS);
         });
         const auto out = view<float>(ob).first(value_size);
         test::expect_close_rows(std::vector<float>(out.begin(), out.end()), expected, 128, 1e-5f,

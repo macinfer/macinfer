@@ -431,8 +431,7 @@ private:
               scratch_[1]->gpuAddress(), b.a_log->gpuAddress(), b.dt_bias->gpuAddress(),
               b.gnorm->gpuAddress(), b.state->gpuAddress(), scratch_[5]->gpuAddress(), param(dp)},
              static_cast<std::size_t>(c.linear_value_heads),
-             std::max<std::size_t>(32, groups_of(static_cast<std::size_t>(c.linear_value_dim), 32) *
-                                           32));
+             static_cast<std::size_t>(c.linear_value_dim) * MACINFER_QWEN4_DELTANET_PARTS);
         matvec(e, t, b.out_proj, w.out, scratch_[5], b.attn_out);
     }
 

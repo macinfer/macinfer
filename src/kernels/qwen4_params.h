@@ -23,6 +23,9 @@
 #define MACINFER_QWEN4_TOPK_THREADS 1024
 // The SIMD groups of the sparse attention of one query head. They split the positions.
 #define MACINFER_QWEN4_ATTENTION_SIMDGROUPS 16
+// The threads that share one state column of the DeltaNet step: each holds key dim / 4 of its
+// values. A threadgroup has value dim * 4 threads, at most 1024.
+#define MACINFER_QWEN4_DELTANET_PARTS 4
 
 MACINFER_KERNEL_NAMESPACE_BEGIN
 

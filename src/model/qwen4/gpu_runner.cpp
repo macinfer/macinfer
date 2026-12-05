@@ -723,8 +723,7 @@ struct GpuRunner::Impl {
         step(e, "qwen4_deltanet_step",
              {addr(scratch[4]), addr(scratch[3]), addr(scratch[2]), addr(scratch[1]), g.a_log,
               g.dt_bias, g.gnorm, addr(g.state), addr(scratch[5]), param(dp)},
-             sz(c.linear_value_heads),
-             std::max<std::size_t>(32, groups_of(sz(c.linear_value_dim), 32) * 32));
+             sz(c.linear_value_heads), sz(c.linear_value_dim) * MACINFER_QWEN4_DELTANET_PARTS);
         matvec(e, g.out_proj, addr(scratch[5]), addr(attn_out));
     }
 
@@ -1167,6 +1166,20 @@ Result<std::unique_ptr<GpuRunner>> GpuRunner::open(const std::filesystem::path& 
     if (options.max_context <= 0) {
         return fail(ErrorCode::InvalidArgument, "max_context {} is not positive",
                     options.max_context);
+    }
+    // The sizes that the kernels hold in registers and threadgroup memory (qwen4_params.h).
+    const auto& c = *config;
+    if (c.linear_key_dim > MACINFER_QWEN4_MAX_KEY_DIM ||
+        c.linear_value_dim > MACINFER_QWEN4_MAX_KEY_DIM ||
+        c.linear_key_dim % MACINFER_QWEN4_DELTANET_PARTS != 0 ||
+        c.head_dim > MACINFER_QWEN4_MAX_HEAD_DIM || c.head_dim % 32 != 0 ||
+        c.experts_per_token > MACINFER_QWEN4_MAX_TOP_K ||
+        c.num_experts > MACINFER_QWEN4_ROUTER_THREADS) {
+        return fail(ErrorCode::Unsupported,
+                    "the Qwen 4 kernels cannot run this config: DeltaNet heads of {} keys and {} "
+                    "values, attention heads of {}, {} of {} experts",
+                    c.linear_key_dim, c.linear_value_dim, c.head_dim, c.experts_per_token,
+                    c.num_experts);
     }
     auto impl = std::make_unique<Impl>();
     impl->config = *config;

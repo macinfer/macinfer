@@ -55,6 +55,33 @@ struct GpuRunnerOptions {
     // GPU timestamps between the parts of each layer, for DecodeProfile::part_seconds. They
     // need one command buffer at a time, so they turn encode_ahead off.
     bool profile_parts = false;
+    // Prompt passes: prompt() reads up to this many tokens per pass, each layer for all of them
+    // at once. 0 or 1 reads a prompt token by token.
+    int prompt_pass_tokens = 2048;
+    // A piece of a prompt with fewer tokens goes token by token. At least 2.
+    int prompt_min_tokens = 4;
+    // Every product of a pass on float inputs instead of half inputs for the large ones, so
+    // that a pass matches decode to float rounding. For tests.
+    bool prompt_float_inputs = false;
+    // The most expert rows of one chunk of a pass. 0: 4,096.
+    int prompt_expert_rows = 0;
+};
+
+// Where the time of the prompt passes went, summed since the runner opened.
+struct PromptProfile {
+    std::uint64_t passes = 0;
+    std::uint64_t tokens = 0;
+    double wall_seconds = 0;
+    double expert_wait_seconds = 0; // the CPU waited for expert reads
+    double prepare_seconds = 0;     // the CPU read the embedding and n-gram rows
+    double layer_wait_seconds = 0;  // the CPU waited for the layers' command buffers
+    double chunk_wait_seconds = 0;  // the CPU waited for expert chunks
+    double prefetch_seconds = 0;    // the CPU started the reads of the next layers' guesses
+    double launch_seconds = 0;      // from a commit or an opened gate to the GPU's start
+    double layer_gpu_seconds = 0;   // the GPU ran the layers' command buffers
+    double expert_gpu_seconds = 0;  // the GPU ran the expert chunks
+    std::uint64_t chunks = 0;
+    std::uint64_t lent_bytes = 0; // the largest loan of the expert cache for a pass
 };
 
 // The parts of a decode step that DecodeProfile::part_seconds times.
@@ -92,6 +119,11 @@ public:
     // stay valid until the next call.
     Result<std::span<const float>> decode(std::int32_t token);
 
+    // Reads the tokens at the next positions, in prompt passes when they are enough, and
+    // returns the logits of the last one, as decode() does. A pass computes each layer for all
+    // its tokens at once and borrows its buffers from the expert cache.
+    Result<std::span<const float>> prompt(std::span<const std::int32_t> tokens);
+
     // Back to position 0, with empty caches and states.
     void reset();
 
@@ -105,6 +137,7 @@ public:
     experts::StoreStats store_stats() const;
     DecodeProfile profile() const;
     void reset_profile();
+    PromptProfile prompt_profile() const;
 
 private:
     struct Impl;

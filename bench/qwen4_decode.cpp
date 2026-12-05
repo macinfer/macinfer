@@ -3,6 +3,7 @@
 //
 //   bench_qwen4_decode <model_dir> [--prompt N] [--tokens N] [--cache-gb GB] [--no-prefetch]
 //                      [--guesses N] [--no-encode-ahead] [--gpu-may-sleep] [--parts] [--repeat N]
+//                      [--prompt-pass [N]] [--prompt-float]
 //
 // The model folder needs config.json and the repack in <model_dir>/macinfer. The prompt is
 // the first --prompt tokens (default 64, at most 2,400) of
@@ -19,12 +20,15 @@
 // the guessed reads per token and how many the next layer used. --parts times the
 // parts of each layer with GPU timestamps, which needs one command buffer at a time.
 // --repeat N runs the whole measure N times in one process, so that a comparison sees the
-// same Mac. At the end, the program prints the generated ids' checksum: two builds that
-// decode the same way give the same checksum.
+// same Mac. --prompt-pass reads the prompt in prompt passes (of at most N tokens, default the
+// runner's) instead of token by token, and --prompt-float runs the passes on float inputs. The
+// program prints the time of the prompt either way. At the end, the program prints the generated
+// ids' checksum: two builds that decode the same way give the same checksum.
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <print>
 #include <span>
 #include <string>
@@ -84,6 +88,7 @@ int main(int argc, char** argv) {
     int tokens = 64;
     double cache_gb = 10.0;
     int repeat = 1;
+    bool use_passes = false;
     qwen4::GpuRunnerOptions options;
     options.max_context = 4096;
     for (int i = 2; i < argc; ++i) {
@@ -115,6 +120,14 @@ int main(int argc, char** argv) {
             options.keep_gpu_awake = false;
         } else if (arg == "--parts") {
             options.profile_parts = true;
+        } else if (arg == "--prompt-pass") {
+            use_passes = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                options.prompt_pass_tokens =
+                    static_cast<int>(bench::parse_int(value("--prompt-pass"), "--prompt-pass"));
+            }
+        } else if (arg == "--prompt-float") {
+            options.prompt_float_inputs = true;
         } else {
             std::println(stderr, "error: unknown argument {}", arg);
             return 2;
@@ -138,14 +151,49 @@ int main(int argc, char** argv) {
     for (int run = 0; run < repeat; ++run) {
         r.reset();
         std::int32_t token = 0;
-        for (const std::int32_t t : prompt_ids) {
-            auto logits = r.decode(t);
+        const auto prompt_start = std::chrono::steady_clock::now();
+        const qwen4::PromptProfile before = r.prompt_profile();
+        if (use_passes) {
+            auto logits = r.prompt(prompt_ids);
             if (!logits) {
                 std::println(stderr, "error: {}", logits.error().describe());
                 return 1;
             }
             token = argmax(*logits);
+        } else {
+            for (const std::int32_t t : prompt_ids) {
+                auto logits = r.decode(t);
+                if (!logits) {
+                    std::println(stderr, "error: {}", logits.error().describe());
+                    return 1;
+                }
+                token = argmax(*logits);
+            }
         }
+        const double prompt_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - prompt_start).count();
+        const qwen4::PromptProfile after = r.prompt_profile();
+        std::println("run {}: prompt of {} tokens in {:.2f} s ({:.1f} tokens/s){}", run + 1,
+                     prompt_ids.size(), prompt_seconds,
+                     static_cast<double>(prompt_ids.size()) / prompt_seconds,
+                     use_passes
+                         ? std::format(", {} passes, CPU {:.2f} s reading rows, waits {:.2f} s "
+                                       "for layers, {:.2f} s for chunks, {:.2f} s in prefetch, GPU "
+                                       "{:.2f} s in layers and {:.2f} s in {} expert chunks, "
+                                       "{:.2f} s waiting for experts, launches {:.2f} s, {:.2f} GB "
+                                       "lent, first token {}",
+                                       after.passes - before.passes,
+                                       after.prepare_seconds - before.prepare_seconds,
+                                       after.layer_wait_seconds - before.layer_wait_seconds,
+                                       after.chunk_wait_seconds - before.chunk_wait_seconds,
+                                       after.prefetch_seconds - before.prefetch_seconds,
+                                       after.layer_gpu_seconds - before.layer_gpu_seconds,
+                                       after.expert_gpu_seconds - before.expert_gpu_seconds,
+                                       after.chunks - before.chunks,
+                                       after.expert_wait_seconds - before.expert_wait_seconds,
+                                       after.launch_seconds - before.launch_seconds,
+                                       static_cast<double>(after.lent_bytes) / 1e9, token)
+                         : std::format(", token by token, first token {}", token));
         r.reset_profile();
         const experts::StoreStats store_before = r.store_stats();
         const auto start = std::chrono::steady_clock::now();

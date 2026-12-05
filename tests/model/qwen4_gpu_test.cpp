@@ -1,9 +1,12 @@
 // Tests for the Qwen 4 GPU runner (model/qwen4/gpu_runner.hpp) on the fixture script's small
 // model: the runner decodes the fixture's tokens one at a time from a repack, and the logits
 // of every token match the CPU reference with bfloat16 caches. reset() starts over, and the
-// runner refuses a token outside the vocabulary.
+// runner refuses a token outside the vocabulary. A prompt pass on float inputs matches decode,
+// in one pass and in many, and decode goes on after it with the same state.
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -100,6 +103,100 @@ TEST_F(Qwen4Gpu, ResetStartsOver) {
         ASSERT_TRUE(logits) << logits.error().describe();
         EXPECT_EQ(std::vector<float>(logits->begin(), logits->end()), first[t]) << "token " << t;
     }
+}
+
+// The logits after reading `prompt`, then after each token of `after`, read one at a time.
+std::vector<std::vector<float>> logits_after(GpuRunner& runner,
+                                             std::span<const std::int32_t> prompt,
+                                             std::span<const std::int32_t> after, bool pass) {
+    std::vector<std::vector<float>> out;
+    if (pass) {
+        auto logits = runner.prompt(prompt);
+        EXPECT_TRUE(logits) << logits.error().describe();
+        if (!logits) {
+            return out;
+        }
+        out.emplace_back(logits->begin(), logits->end());
+    } else {
+        std::span<const float> logits;
+        for (const std::int32_t token : prompt) {
+            auto step = runner.decode(token);
+            EXPECT_TRUE(step) << step.error().describe();
+            if (!step) {
+                return out;
+            }
+            logits = *step;
+        }
+        out.emplace_back(logits.begin(), logits.end());
+    }
+    for (const std::int32_t token : after) {
+        auto step = runner.decode(token);
+        EXPECT_TRUE(step) << step.error().describe();
+        if (!step) {
+            return out;
+        }
+        out.emplace_back(step->begin(), step->end());
+    }
+    return out;
+}
+
+TEST_F(Qwen4Gpu, PromptPassMatchesDecode) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    ASSERT_GE(tokens.size(), 29U);
+    // 24 tokens pass the indexer's budget of 2 groups, so its top-k picks.
+    const auto prompt = std::span(tokens).first(24);
+    const auto after = std::span(tokens).subspan(24, 5);
+    const auto expected = logits_after(*runner_, prompt, after, false);
+    auto pass_runner = GpuRunner::open(
+        dir_.path(), {.metallib = MACINFER_METALLIB_PATH, .prompt_float_inputs = true});
+    ASSERT_TRUE(pass_runner) << pass_runner.error().describe();
+    const auto actual = logits_after(**pass_runner, prompt, after, true);
+    ASSERT_EQ(actual.size(), expected.size());
+    const auto vocab = static_cast<std::size_t>(runner_->config().vocab_size);
+    float worst = 0.0f;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        worst = std::max(worst, test::max_row_error(actual[i], expected[i], vocab));
+        test::expect_close_rows(actual[i], expected[i], vocab, 1e-4f,
+                                i == 0 ? std::string("after the pass")
+                                       : std::format("decode token {} after the pass", i));
+    }
+    std::cout << "largest row error of a pass on float inputs: " << worst << "\n";
+    const PromptProfile profile = (*pass_runner)->prompt_profile();
+    EXPECT_EQ(profile.passes, 1U) << "the prompt went token by token";
+    EXPECT_EQ(profile.tokens, prompt.size());
+    EXPECT_EQ((*pass_runner)->position(), 29);
+}
+
+TEST_F(Qwen4Gpu, PromptPassesInChunksMatchDecode) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    // Passes of 7 tokens: 4 passes, then a last token too few for a pass, read by decode.
+    const auto prompt = std::span(tokens).first(29);
+    const auto expected = logits_after(*runner_, prompt, {}, false);
+    auto pass_runner = GpuRunner::open(
+        dir_.path(),
+        {.metallib = MACINFER_METALLIB_PATH, .prompt_pass_tokens = 7, .prompt_float_inputs = true});
+    ASSERT_TRUE(pass_runner) << pass_runner.error().describe();
+    const auto actual = logits_after(**pass_runner, prompt, {}, true);
+    ASSERT_EQ(actual.size(), 1U);
+    const auto vocab = static_cast<std::size_t>(runner_->config().vocab_size);
+    test::expect_close_rows(actual[0], expected[0], vocab, 1e-4f, "after the passes");
+    EXPECT_EQ((*pass_runner)->prompt_profile().passes, 4U);
+    EXPECT_EQ((*pass_runner)->position(), 29);
+}
+
+TEST_F(Qwen4Gpu, PromptPassOnHalfInputs) {
+    // Half inputs round the large products' inputs to 11 bits, which can tip the near ties of
+    // the small model's random weights. So this checks only that the logits are numbers; the
+    // real-weight test checks the top tokens.
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    auto logits = runner_->prompt(std::span(tokens).first(24));
+    ASSERT_TRUE(logits) << logits.error().describe();
+    EXPECT_TRUE(std::ranges::all_of(*logits, [](float v) { return std::isfinite(v); }));
+    EXPECT_EQ(runner_->prompt_profile().passes, 1U);
+    EXPECT_EQ(runner_->position(), 24);
 }
 
 TEST_F(Qwen4Gpu, RefusesATokenOutsideTheVocabulary) {

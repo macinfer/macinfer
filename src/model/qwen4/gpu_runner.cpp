@@ -9,6 +9,8 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <map>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,10 +18,12 @@
 #include "core/metallib_path.hpp"
 #include "core/quant.hpp"
 #include "core/safetensors.hpp"
+#include "experts/token_groups.hpp"
 #include "kernels/qwen4_params.h"
 #include "metal/command_queue.hpp"
 #include "metal/device.hpp"
 #include "metal/dispatch.hpp"
+#include "metal/foundation.hpp"
 #include "metal/pipeline_cache.hpp"
 #include "metal/residency.hpp"
 #include "metal/timestamps.hpp"
@@ -42,6 +46,8 @@ constexpr std::uint64_t kMargin = std::uint64_t{2} << 30;
 constexpr std::size_t kScratch = 8;
 // Below this many rows, a matrix product spreads each row over a threadgroup.
 constexpr std::size_t kWideRows = 1024;
+// The threads of a matrix-unit product of a prompt pass.
+constexpr std::size_t kMatmulThreads = std::size_t{32} * MACINFER_QWEN4_MATMUL_SIMDGROUPS;
 
 std::uint32_t u32(std::size_t value) {
     return static_cast<std::uint32_t>(value);
@@ -1121,6 +1127,854 @@ struct GpuRunner::Impl {
         return std::span(static_cast<const float*>(logits->contents()), sz(c.vocab_size));
     }
 
+    // --- Prompt passes -----------------------------------------------------------------
+    //
+    // A pass reads many tokens of a prompt at once (kernels/qwen4_prompt.h,
+    // kernels/qwen4_matmul.h), as the Inkling-2-Mini passes do (ADR-074). Each layer runs as:
+    //
+    //   layer    One command buffer for all T tokens: the experts' sum of the layer before into
+    //            the streams, the n-gram step, the attention block's mix, the DeltaNet or the
+    //            sparse attention, the block's output into the streams, the expert block's
+    //            mix, the router, and the shared expert, which starts each token's sum.
+    //   experts  After the hand-off, one command buffer per chunk of experts. The CPU groups
+    //            the tokens by expert (experts/token_groups.hpp), and each chunk gathers its
+    //            tokens' rows, runs gate, up and down per expert on the matrix units, and adds
+    //            the outputs times their routing weights into each token's sum. A chunk holds
+    //            at most a third of the cache's free slots. Each chunk's command buffer waits
+    //            at the gate while the SSD reads its experts, and runs while the SSD reads the
+    //            next chunk's.
+    //
+    // Each buffer of decode gets a row per token: [T][values]. The pass's buffers live in slots
+    // that prompt() borrows from the expert cache with ExpertStore::lend() (ADR-054), so decode
+    // keeps its whole cache. A few large buffers serve the steps of a layer in turn, so a pass
+    // of 2,048 tokens borrows about 0.6 GB.
+    //
+    // The products and the attention add in another order than decode, and the large products
+    // take half inputs. So a pass matches decode to rounding, not bit for bit. With
+    // prompt_float_inputs every product takes float inputs, for the tests.
+
+    std::map<std::string, std::uint64_t, std::less<>> pass_offsets;
+    experts::SlotLoan loan{};
+    std::uint32_t scratch_rows = 0; // the expert rows that one chunk's scratch holds
+    std::uint32_t score_stride = 0; // the groups of a token's row of index scores
+    experts::TokenGroups pass_groups;
+    PromptProfile prompt_profile;
+
+    static constexpr std::uint64_t kPassAlign = 256;
+    static constexpr std::uint32_t kExpertRows = 4096;
+    // The most bytes of index scores of a pass: a long context makes passes shorter.
+    static constexpr std::uint64_t kMostScoreBytes = std::uint64_t{256} << 20;
+
+    Address pass(std::string_view name) const {
+        return loan.gpu_address + pass_offsets.find(name)->second;
+    }
+    template <class T> T* pass_data(std::string_view name) const {
+        return reinterpret_cast<T*>(loan.data + pass_offsets.find(name)->second);
+    }
+    bool half_inputs() const { return !options.prompt_float_inputs; }
+    std::size_t shared_inter() const { return layers[0].shared_gate.rows; }
+    bool any_ple() const { return config.ple_layer >= 0; }
+
+    // The pass's buffers for t tokens at the current position, and their total bytes.
+    std::uint64_t layout_pass(std::uint32_t tokens) {
+        const auto& c = config;
+        const std::size_t t = tokens;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t width = hidden * sz(c.hc_count);
+        const std::size_t qkv = sz(c.linear_conv_channels());
+        const std::size_t value_size = sz(c.linear_value_heads * c.linear_value_dim);
+        const std::size_t q_size = sz(c.num_heads * c.head_dim);
+        const std::size_t kv_size = sz(c.num_kv_heads * c.head_dim);
+        const std::size_t index_q = sz(c.index_heads * c.index_head_dim);
+        const std::size_t index_k = sz(c.index_head_dim);
+        const std::size_t ratio = sz(c.compress_ratio);
+        const std::size_t k = sz(c.experts_per_token);
+        const std::size_t inter = sz(c.moe_intermediate_size);
+        const std::size_t big = std::max({width, qkv, 2 * q_size});
+        score_stride = u32(std::max<std::size_t>(1, (sz(static_cast<int>(position)) + t) / ratio));
+        const std::uint32_t most_rows =
+            options.prompt_expert_rows > 0 ? u32(options.prompt_expert_rows) : kExpertRows;
+        scratch_rows = u32(std::min(std::max<std::size_t>(most_rows, t), t * k));
+        const std::size_t rows = scratch_rows;
+        const auto f32 = [&](std::size_t values) { return t * values * 4; };
+        const std::vector<std::pair<std::string, std::size_t>> sizes{
+            {"s", f32(width)},
+            {"n", f32(big)},
+            {"g", f32(big)},
+            {"e", any_ple() ? f32(width) : 0},
+            {"xh", t * big * 2},
+            {"low", f32(sz(c.hc_lowrank))},
+            {"inj_a", f32(sz(c.hc_count))},
+            {"inj_m", f32(sz(c.hc_count))},
+            {"x", f32(hidden)},
+            {"c", f32(std::max(value_size, q_size))},
+            {"d", f32(std::max(value_size, 2 * kv_size + index_q + index_k))},
+            {"ab", f32(2 * sz(c.linear_value_heads))},
+            {"o", f32(hidden)},
+            {"mo", f32(hidden)},
+            {"rl", f32(sz(c.num_experts))},
+            {"gl", options.prefetch ? f32(sz(c.num_experts)) : 0},
+            {"ids", t * k * 4},
+            {"wts", t * k * 4},
+            {"etok", t * k * 4},
+            {"erow", t * k * 4},
+            {"sg", f32(shared_inter())},
+            {"su", f32(shared_inter())},
+            {"sgl", f32(1)},
+            {"scores", t * score_stride * 4},
+            {"pos", f32(sz(c.index_groups()) * ratio + ratio - 1)},
+            {"ng", any_ple() ? f32(sz(c.ple_embed_dim)) : 0},
+            {"ex", rows * hidden * 4},
+            {"eg", rows * inter * 4},
+            {"eu", rows * inter * 4},
+            {"eh", rows * inter * 4},
+            {"ed", rows * hidden * 4},
+        };
+        pass_offsets.clear();
+        std::uint64_t at = 0;
+        for (const auto& [name, bytes] : sizes) {
+            pass_offsets.emplace(name, at);
+            at += (bytes + kPassAlign - 1) / kPassAlign * kPassAlign;
+        }
+        return at;
+    }
+
+    std::uint32_t min_pass_tokens() const { return u32(std::max(options.prompt_min_tokens, 2)); }
+
+    // The longest pass of at most `tokens` whose buffers fit into half of the cache's slots
+    // and into one buffer of the pool, and whose index scores stay below kMostScoreBytes.
+    std::uint32_t largest_pass(std::uint32_t tokens) {
+        const auto& pool = store->pool();
+        const std::uint64_t slot = pool.slot_size();
+        const std::uint64_t most =
+            std::min<std::uint64_t>(pool.live_slots() / 2, pool.slots_per_buffer());
+        const auto fits = [&](std::uint32_t n) {
+            const std::uint64_t bytes = layout_pass(n);
+            return (bytes + slot - 1) / slot <= most &&
+                   std::uint64_t{n} * score_stride * 4 <= kMostScoreBytes;
+        };
+        std::uint32_t best = 0;
+        for (std::uint32_t lo = min_pass_tokens(), hi = tokens; lo <= hi;) {
+            const std::uint32_t mid = lo + (hi - lo) / 2;
+            if (fits(mid)) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return best;
+    }
+
+    Result<std::span<const float>> prompt(std::span<const std::int32_t> tokens) {
+        if (tokens.empty()) {
+            return fail(ErrorCode::InvalidArgument, "a prompt needs at least one token");
+        }
+        const std::uint32_t capacity =
+            options.prompt_pass_tokens > 1 ? u32(options.prompt_pass_tokens) : 0;
+        for (std::size_t first = 0; first < tokens.size();) {
+            std::uint32_t count = u32(std::min<std::size_t>(capacity, tokens.size() - first));
+            std::optional<experts::SlotLoan> got;
+            if (count >= min_pass_tokens()) {
+                count = largest_pass(count);
+                while (count >= min_pass_tokens() && !got) {
+                    const std::uint64_t slot = store->pool().slot_size();
+                    const std::uint64_t slots = (layout_pass(count) + slot - 1) / slot;
+                    got = store->lend(static_cast<std::size_t>(slots), queue->completed_value());
+                    if (!got) {
+                        count /= 2;
+                    }
+                }
+            }
+            if (!got) {
+                // Too few tokens left for a pass to pay off, no passes, or a cache too small
+                // to lend their buffers: one by one.
+                for (; first < tokens.size(); ++first) {
+                    if (auto done = decode(tokens[first]); !done) {
+                        return done;
+                    }
+                }
+                break;
+            }
+            // The loan's size can come from a longer layout: lay out this pass again.
+            (void)layout_pass(count);
+            loan = *got;
+            prompt_profile.lent_bytes = std::max<std::uint64_t>(
+                prompt_profile.lent_bytes, loan.count * store->pool().slot_size());
+            auto ran = run_pass(tokens.subspan(first, count));
+            // After an error a command buffer can still run: wait before the slots go back.
+            if (!ran) {
+                (void)queue->wait(queue->last_submitted_value(), std::chrono::seconds(60));
+            }
+            store->take_back(*got);
+            loan = {};
+            if (!ran) {
+                return std::unexpected(ran.error());
+            }
+            first += count;
+        }
+        return std::span(static_cast<const float*>(logits->contents()), sz(config.vocab_size));
+    }
+
+    static MTL::Size tiles(std::size_t tokens, std::size_t outputs) {
+        return {
+            (outputs + MACINFER_QWEN4_MATMUL_TILE_OUTPUTS - 1) / MACINFER_QWEN4_MATMUL_TILE_OUTPUTS,
+            (tokens + MACINFER_QWEN4_MATMUL_TILE_TOKENS - 1) / MACINFER_QWEN4_MATMUL_TILE_TOKENS,
+            1};
+    }
+
+    // Y = X W^T for `rows` rows of a BF16 matrix at w: on half X (xh) or float X.
+    void matmul(Encoder* e, Address w, std::size_t rows, std::size_t cols, Address x, bool half,
+                Address y, std::uint32_t tokens, std::size_t y_stride) {
+        const Qwen4MatmulParams p{.tokens = tokens,
+                                  .rows = u32(rows),
+                                  .cols = u32(cols),
+                                  .x_stride = u32(cols),
+                                  .y_stride = u32(y_stride),
+                                  .pad = 0};
+        metal::dispatch(e, table.get(),
+                        pipeline(half ? "qwen4_matmul_bf16" : "qwen4_matmul_bf16_f32"),
+                        {x, w, y, param(p)}, tiles(tokens, rows), kMatmulThreads);
+    }
+    void matmul(Encoder* e, const GpuMatrix& w, Address x, bool half, Address y,
+                std::uint32_t tokens) {
+        matmul(e, w.address, w.rows, w.cols, x, half, y, tokens, w.rows);
+    }
+
+    // An FP8 expert part: codes and scales of a [rows][cols] matrix in a slot.
+    void matmul8(Encoder* e, Address codes, Address scales, std::size_t rows, std::size_t cols,
+                 Address x, Address y, std::uint32_t tokens) {
+        const Qwen4Fp8MatmulParams p{.tokens = tokens,
+                                     .rows = u32(rows),
+                                     .cols = u32(cols),
+                                     .x_stride = u32(cols),
+                                     .y_stride = u32(rows),
+                                     .scale_cols = u32(groups_of(cols, MACINFER_QWEN4_FP8_BLOCK))};
+        // The float kernel always steps 32 inputs; the half kernel 64 when the columns allow.
+        const char* kernel = !half_inputs()                            ? "qwen4_matmul_fp8_f32"
+                             : cols % MACINFER_QWEN4_MATMUL_BLOCK == 0 ? "qwen4_matmul_fp8"
+                                                                       : "qwen4_matmul_fp8_32";
+        metal::dispatch(e, table.get(), pipeline(kernel), {x, codes, scales, y, param(p)},
+                        tiles(tokens, rows), kMatmulThreads);
+    }
+
+    // The input of a large product: x itself with float inputs, else its half copy in xh.
+    Address product_input(Encoder* e, Address x, std::size_t count) {
+        if (!half_inputs()) {
+            return x;
+        }
+        const Qwen4CountParams p{.count = u32(count), .pad = 0};
+        elementwise(e, "qwen4_to_half", {x, pass("xh"), param(p)}, count);
+        return pass("xh");
+    }
+
+    void rope_pass(Encoder* e, Address x, std::uint32_t tokens, std::size_t heads,
+                   std::size_t head_dim) {
+        const Qwen4RopePassParams p{.tokens = tokens,
+                                    .heads = u32(heads),
+                                    .head_dim = u32(head_dim),
+                                    .rotary_dim = u32(config.rotary_dim),
+                                    .first = u32(static_cast<std::size_t>(position)),
+                                    .pad = 0};
+        elementwise(e, "qwen4_rope_pass", {x, inv_freq->gpuAddress(), param(p)},
+                    std::size_t{tokens} * heads * sz(config.rotary_dim) / 2);
+    }
+
+    void conv_pass(Encoder* e, Address x, MTL::Buffer* ring, Address weight, Address result,
+                   std::uint32_t tokens, std::size_t channels, int taps, int dilation) {
+        const Qwen4ConvPassParams p{.tokens = tokens,
+                                    .channels = u32(channels),
+                                    .taps = u32(taps),
+                                    .dilation = u32(dilation),
+                                    .state_rows = u32((taps - 1) * dilation),
+                                    .first = u32(static_cast<std::size_t>(position))};
+        elementwise(e, "qwen4_conv_pass", {x, addr(ring), weight, result, param(p)},
+                    std::size_t{tokens} * channels);
+        // Every token read the ring: now the pass's last inputs go into it.
+        elementwise(e, "qwen4_conv_state_pass", {x, addr(ring), param(p)},
+                    std::size_t{tokens} * channels);
+    }
+
+    // The gated residual for all tokens: the block input into x, the injection logits into
+    // inject_out (none for the final mix).
+    void mix_pass(Encoder* e, const GpuResidual& r, std::uint32_t t, Address inject_out) {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t hc = sz(config.hc_count);
+        const std::size_t width = hidden * hc;
+        norm(e, pass("s"), r.norm, pass("n"), hidden, std::size_t{t} * hc, width);
+        const Address nx = product_input(e, pass("n"), std::size_t{t} * width);
+        matmul(e, r.down, nx, half_inputs(), pass("low"), t);
+        if (inject_out != 0) {
+            matmul(e, r.inject, pass("n"), false, inject_out, t); // 4 rows: float inputs
+        }
+        metal::barrier(e);
+        const Qwen4SiluScaleParams s{.count = u32(std::size_t{t} * r.down.rows),
+                                     .scale = 1.0f / static_cast<float>(hc)};
+        elementwise(e, "qwen4_silu_scale", {pass("low"), param(s)}, std::size_t{t} * r.down.rows);
+        const Address lx = product_input(e, pass("low"), std::size_t{t} * r.down.rows);
+        matmul(e, r.up, lx, half_inputs(), pass("g"), t);
+        metal::barrier(e);
+        const Qwen4StreamMixPassParams m{
+            .tokens = t, .hidden = u32(hidden), .streams = u32(hc), .pad = 0};
+        elementwise(e, "qwen4_stream_mix_pass", {pass("n"), pass("g"), pass("x"), param(m)},
+                    std::size_t{t} * hidden);
+    }
+
+    // streams += 2 * sigmoid(inject / streams) * out, for all tokens.
+    void inject_pass(Encoder* e, Address block_out, Address inject_logits, std::uint32_t t) {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t hc = sz(config.hc_count);
+        const Qwen4StreamsPassParams p{
+            .tokens = t, .hidden = u32(hidden), .streams = u32(hc), .pad = 0};
+        elementwise(e, "qwen4_inject_pass", {pass("s"), block_out, inject_logits, param(p)},
+                    std::size_t{t} * hidden * hc);
+    }
+
+    // ple() of decode for all tokens.
+    void ple_pass(Encoder* e, const GpuLayer& g, std::uint32_t t) {
+        const auto& c = config;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t hc = sz(c.hc_count);
+        const std::size_t width = hidden * hc;
+        const std::size_t rows = std::size_t{t} * hc;
+        const Address ngx = product_input(e, pass("ng"), std::size_t{t} * sz(c.ple_embed_dim));
+        matmul(e, g.ple_key, ngx, half_inputs(), pass("g"), t);
+        matmul(e, g.ple_value, ngx, half_inputs(), pass("x"), t);
+        metal::barrier(e);
+        norm(e, pass("g"), g.ple_norm_key, pass("g"), hidden, rows, width);
+        norm(e, pass("s"), g.ple_norm_query, pass("n"), hidden, rows, width);
+        // The gated values replace the queries: each threadgroup reads its query row before it
+        // writes the row.
+        const Qwen4StreamsPassParams gp{
+            .tokens = t, .hidden = u32(hidden), .streams = u32(hc), .pad = 0};
+        step(e, "qwen4_ple_gate_pass", {pass("g"), pass("n"), pass("x"), pass("n"), param(gp)},
+             rows, kThreads);
+        norm(e, pass("n"), g.ple_norm_conv, pass("g"), hidden, rows, width);
+        conv_pass(e, pass("g"), g.ple_state, g.ple_conv, pass("e"), t, width, c.ple_conv_kernel,
+                  c.ngram_size);
+        const Qwen4CountParams n{.count = u32(std::size_t{t} * width), .pad = 0};
+        elementwise(e, "qwen4_add", {pass("n"), pass("e"), pass("n"), param(n)},
+                    std::size_t{t} * width);
+        elementwise(e, "qwen4_add", {pass("s"), pass("n"), pass("s"), param(n)},
+                    std::size_t{t} * width);
+    }
+
+    // deltanet() of decode for all tokens: block output into o.
+    void deltanet_pass(Encoder* e, const GpuLayer& g, std::uint32_t t) {
+        const auto& c = config;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t heads = sz(c.linear_value_heads);
+        const std::size_t value_size = heads * sz(c.linear_value_dim);
+        const Address mx = product_input(e, pass("x"), std::size_t{t} * hidden);
+        matmul(e, g.in_qkv, mx, half_inputs(), pass("g"), t);
+        matmul(e, g.in_z, mx, half_inputs(), pass("c"), t);
+        const Address a = pass("ab");
+        const Address b = pass("ab") + std::size_t{t} * heads * 4;
+        matmul(e, g.in_a, pass("x"), false, a, t);
+        matmul(e, g.in_b, pass("x"), false, b, t);
+        metal::barrier(e);
+        conv_pass(e, pass("g"), g.conv_state, g.conv, pass("n"), t, sz(c.linear_conv_channels()),
+                  c.linear_conv_kernel, 1);
+        const Qwen4DeltaNetPassParams dp{.tokens = t,
+                                         .key_heads = u32(c.linear_key_heads),
+                                         .value_heads = u32(c.linear_value_heads),
+                                         .key_dim = u32(c.linear_key_dim),
+                                         .value_dim = u32(c.linear_value_dim),
+                                         .eps = c.rms_norm_eps};
+        step(e, "qwen4_deltanet_pass",
+             {pass("n"), a, b, pass("c"), g.a_log, g.dt_bias, g.gnorm, addr(g.state), pass("d"),
+              param(dp)},
+             heads, sz(c.linear_value_dim) * MACINFER_QWEN4_DELTANET_PARTS);
+        const Address dx = product_input(e, pass("d"), std::size_t{t} * value_size);
+        matmul(e, g.out_proj, dx, half_inputs(), pass("o"), t);
+        metal::barrier(e);
+    }
+
+    // attention() of decode for all tokens: block output into o.
+    void attention_pass(Encoder* e, const GpuLayer& g, std::uint32_t t) {
+        const auto& c = config;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t heads = sz(c.num_heads);
+        const std::size_t kv_heads = sz(c.num_kv_heads);
+        const std::size_t hd = sz(c.head_dim);
+        const std::size_t iheads = sz(c.index_heads);
+        const std::size_t idim = sz(c.index_head_dim);
+        const std::size_t ratio = sz(c.compress_ratio);
+        const std::size_t pick = sz(c.index_groups());
+        const std::size_t at = static_cast<std::size_t>(position);
+        const std::size_t q_size = heads * hd;
+        const std::size_t kv_size = kv_heads * hd;
+        const Address keys_in = pass("d");
+        const Address values_in = keys_in + std::size_t{t} * kv_size * 4;
+        const Address index_q = values_in + std::size_t{t} * kv_size * 4;
+        const Address index_k = index_q + std::size_t{t} * iheads * idim * 4;
+        const Address queries = pass("n");
+        const Address gates = pass("n") + std::size_t{t} * q_size * 4;
+
+        const Address mx = product_input(e, pass("x"), std::size_t{t} * hidden);
+        matmul(e, g.q, mx, half_inputs(), pass("g"), t);
+        matmul(e, g.k, mx, half_inputs(), keys_in, t);
+        matmul(e, g.v, mx, half_inputs(), values_in, t);
+        // The indexer's queries are the first rows of index_qk, its key the last rows.
+        matmul(e, g.index_qk.address, iheads * idim, g.index_qk.cols, mx, half_inputs(), index_q, t,
+               iheads * idim);
+        matmul(e, g.index_qk.address + iheads * idim * g.index_qk.cols * 2, idim, g.index_qk.cols,
+               mx, half_inputs(), index_k, t, idim);
+        metal::barrier(e);
+        const Qwen4SplitQueryParams sp{.heads = u32(std::size_t{t} * heads), .head_dim = u32(hd)};
+        elementwise(e, "qwen4_split_query", {pass("g"), queries, gates, param(sp)},
+                    std::size_t{t} * q_size);
+        norm(e, queries, g.q_norm, queries, hd, std::size_t{t} * heads, hd);
+        rope_pass(e, queries, t, heads, hd);
+        norm(e, keys_in, g.k_norm, keys_in, hd, std::size_t{t} * kv_heads, hd);
+        rope_pass(e, keys_in, t, kv_heads, hd);
+        // qwen4_store_kv writes `size` values from row `position`: the pass's rows lie next to
+        // each other, so they are one row of t * kv_size values at the pass's first position.
+        const Qwen4StoreKvParams kp{.size = u32(std::size_t{t} * kv_size), .position = 0};
+        elementwise(e, "qwen4_store_kv",
+                    {keys_in, values_in, g.keys->gpuAddress() + at * kv_size * 2,
+                     g.values->gpuAddress() + at * kv_size * 2, param(kp)},
+                    std::size_t{t} * kv_size);
+        norm(e, index_q, g.iq_norm, index_q, idim, std::size_t{t} * iheads, idim);
+        rope_pass(e, index_q, t, iheads, idim);
+        // The groups that finish in the pass, then the raw keys of the group still open.
+        const std::size_t finished_before = at / ratio;
+        const std::size_t finished_after = (at + t) / ratio;
+        if (finished_after > finished_before) {
+            const Qwen4GroupKeyPassParams gp{.groups = u32(finished_after - finished_before),
+                                             .first_group = u32(finished_before),
+                                             .first = u32(at),
+                                             .dim = u32(idim),
+                                             .ratio = u32(ratio),
+                                             .rotary_dim = u32(c.rotary_dim),
+                                             .eps = c.rms_norm_eps,
+                                             .pad = 0};
+            step(e, "qwen4_group_key_pass",
+                 {addr(g.open), index_k, g.ik_norm, addr(inv_freq), addr(g.group_keys), param(gp)},
+                 finished_after - finished_before, kThreads);
+        }
+        const std::size_t open_from = std::max(finished_after * ratio, at);
+        if (open_from < at + t) {
+            const Qwen4OpenPassParams op{.from = u32(open_from),
+                                         .first = u32(at),
+                                         .tokens = t,
+                                         .dim = u32(idim),
+                                         .ratio = u32(ratio),
+                                         .pad = 0};
+            elementwise(e, "qwen4_open_pass", {index_k, addr(g.open), param(op)},
+                        (at + t - open_from) * idim);
+        }
+        if (finished_after > pick) {
+            const Qwen4IndexScorePassParams ip{.tokens = t,
+                                               .first = u32(at),
+                                               .heads = u32(iheads),
+                                               .dim = u32(idim),
+                                               .ratio = u32(ratio),
+                                               .pick = u32(pick),
+                                               .stride = score_stride,
+                                               .pad = 0};
+            metal::dispatch(e, table.get(), pipeline("qwen4_index_scores_pass"),
+                            {index_q, addr(g.group_keys), pass("scores"), param(ip)},
+                            MTL::Size{groups_of(finished_after, kThreads / 32), t, 1}, kThreads);
+            metal::barrier(e);
+        }
+        const std::size_t stride = pick * ratio + ratio - 1;
+        const Qwen4TopkPassParams tp{.tokens = t,
+                                     .first = u32(at),
+                                     .pick = u32(pick),
+                                     .ratio = u32(ratio),
+                                     .stride = u32(stride),
+                                     .score_stride = score_stride};
+        step(e, "qwen4_topk_pass", {pass("scores"), pass("pos"), param(tp)}, t,
+             MACINFER_QWEN4_TOPK_THREADS);
+        const Qwen4AttentionPassParams ap{.tokens = t,
+                                          .heads = u32(heads),
+                                          .kv_heads = u32(kv_heads),
+                                          .head_dim = u32(hd),
+                                          .first = u32(at),
+                                          .pick = u32(pick),
+                                          .ratio = u32(ratio),
+                                          .stride = u32(stride),
+                                          .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
+                                          .pad = 0};
+        metal::dispatch(
+            e, table.get(), pipeline("qwen4_sparse_attention_pass"),
+            {queries, addr(g.keys), addr(g.values), pass("pos"), gates, pass("c"), param(ap)},
+            MTL::Size{heads, t, 1}, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
+        metal::barrier(e);
+        const Address cx = product_input(e, pass("c"), std::size_t{t} * q_size);
+        matmul(e, g.o, cx, half_inputs(), pass("o"), t);
+        metal::barrier(e);
+    }
+
+    // The router and the shared expert for all tokens. The shared expert times its gate starts
+    // each token's sum in mo; the expert chunks add the routed experts.
+    void moe_start_pass(Encoder* e, int l, std::uint32_t t) {
+        const auto& c = config;
+        const GpuLayer& g = layers[sz(l)];
+        const std::size_t hidden = sz(c.hidden_size);
+        matmul(e, g.router, pass("x"), false, pass("rl"), t);
+        matmul(e, g.shared_expert_gate, pass("x"), false, pass("sgl"), t);
+        // The guess of the next layer's experts, as in decode: its router on this layer's
+        // expert input. The hand-off starts their reads.
+        if (options.prefetch && l + 1 < c.num_layers) {
+            matmul(e, layers[sz(l + 1)].router, pass("x"), false, pass("gl"), t);
+        }
+        metal::barrier(e);
+        const Qwen4RouterPassParams rp{.tokens = t,
+                                       .experts = u32(c.num_experts),
+                                       .top_k = u32(c.experts_per_token),
+                                       .normalize = c.norm_topk_prob ? 1u : 0u};
+        step(e, "qwen4_router_pass", {pass("rl"), pass("ids"), pass("wts"), param(rp)}, t,
+             MACINFER_QWEN4_ROUTER_THREADS);
+        const Address mx = product_input(e, pass("x"), std::size_t{t} * hidden);
+        matmul(e, g.shared_gate, mx, half_inputs(), pass("sg"), t);
+        matmul(e, g.shared_up, mx, half_inputs(), pass("su"), t);
+        metal::barrier(e);
+        const std::size_t inter = shared_inter();
+        const Qwen4SwigluParams sw{.count = u32(std::size_t{t} * inter), .pad = 0};
+        elementwise(e, "qwen4_swiglu", {pass("sg"), pass("su"), pass("sg"), param(sw)},
+                    std::size_t{t} * inter);
+        const Address hx = product_input(e, pass("sg"), std::size_t{t} * inter);
+        matmul(e, g.shared_down, hx, half_inputs(), pass("o"), t);
+        metal::barrier(e);
+        const Qwen4ExpertSumParams sp{
+            .tokens = t, .hidden = u32(hidden), .k = 0, .first = 0, .rows = 0, .pad = 0};
+        elementwise(e, "qwen4_expert_start_pass", {pass("o"), pass("sgl"), pass("mo"), param(sp)},
+                    std::size_t{t} * hidden);
+    }
+
+    void encode_pass_layer(Encoder* e, int l, std::uint32_t t) {
+        const GpuLayer& g = layers[sz(l)];
+        if (g.has_ple) {
+            ple_pass(e, g, t);
+        }
+        mix_pass(e, g.attn_residual, t, pass("inj_a"));
+        if (config.kind(l) == LayerKind::DeltaNet) {
+            deltanet_pass(e, g, t);
+        } else {
+            attention_pass(e, g, t);
+        }
+        inject_pass(e, pass("o"), pass("inj_a"), t);
+        mix_pass(e, g.mlp_residual, t, pass("inj_m"));
+        moe_start_pass(e, l, t);
+    }
+
+    // After the last layer: the last token's streams into decode's buffer, then decode's last
+    // mix and the output head into the logits.
+    void encode_pass_head(Encoder* e, std::uint32_t t) {
+        const std::size_t width = sz(config.hidden_size) * sz(config.hc_count);
+        const Qwen4CountParams p{.count = u32(width), .pad = 0};
+        elementwise(e, "qwen4_copy",
+                    {pass("s") + std::size_t{t - 1} * width * 4, addr(streams), param(p)}, width);
+        mix(e, final_mix, false);
+        matvec(e, head, addr(mixed), addr(logits));
+    }
+
+    // The experts of groups [first, end) of layer l's hand-off. Their rows lie next to each
+    // other, because the groups are in order of expert id.
+    void encode_pass_chunk(Encoder* e, std::size_t first, std::size_t end,
+                           std::span<const Address> slots, std::uint32_t t) {
+        const auto& c = config;
+        const auto& groups = pass_groups.groups;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t inter = sz(c.moe_intermediate_size);
+        const std::uint64_t row0 = groups[first].first;
+        const std::uint64_t rows = groups[end - 1].first + groups[end - 1].count - row0;
+        const std::size_t x_bytes = half_inputs() ? 2 : 4;
+        const Qwen4RowsParams gp{.rows = u32(static_cast<std::size_t>(rows)),
+                                 .cols = u32(hidden),
+                                 .src_stride = u32(hidden),
+                                 .dst_stride = u32(hidden)};
+        elementwise(e, half_inputs() ? "qwen4_gather_rows_half" : "qwen4_gather_rows",
+                    {pass("x"), pass("etok") + row0 * 4, pass("ex"), param(gp)}, rows * hidden);
+        const auto& o = layout.offsets;
+        // The groups write separate rows, so their products need no barrier between them.
+        for (std::size_t i = first; i < end; ++i) {
+            const Address slot = slots[i - first];
+            const std::uint64_t row = groups[i].first - row0;
+            const Address x = pass("ex") + row * hidden * x_bytes;
+            matmul8(e, slot + o[0], slot + o[1], inter, hidden, x, pass("eg") + row * inter * 4,
+                    groups[i].count);
+            matmul8(e, slot + o[2], slot + o[3], inter, hidden, x, pass("eu") + row * inter * 4,
+                    groups[i].count);
+        }
+        metal::barrier(e);
+        const Qwen4SwigluParams sw{.count = u32(static_cast<std::size_t>(rows) * inter), .pad = 0};
+        elementwise(e, "qwen4_swiglu", {pass("eg"), pass("eu"), pass("eh"), param(sw)},
+                    rows * inter);
+        Address h = pass("eh");
+        if (half_inputs()) {
+            const Qwen4CountParams hp{.count = u32(static_cast<std::size_t>(rows) * inter),
+                                      .pad = 0};
+            elementwise(e, "qwen4_to_half", {pass("eh"), pass("ex"), param(hp)}, rows * inter);
+            h = pass("ex");
+        }
+        for (std::size_t i = first; i < end; ++i) {
+            const Address slot = slots[i - first];
+            const std::uint64_t row = groups[i].first - row0;
+            matmul8(e, slot + o[4], slot + o[5], hidden, inter, h + row * inter * x_bytes,
+                    pass("ed") + row * hidden * 4, groups[i].count);
+        }
+        metal::barrier(e);
+        const Qwen4ExpertSumParams sp{.tokens = t,
+                                      .hidden = u32(hidden),
+                                      .k = u32(c.experts_per_token),
+                                      .first = u32(static_cast<std::size_t>(row0)),
+                                      .rows = u32(static_cast<std::size_t>(rows)),
+                                      .pad = 0};
+        elementwise(e, "qwen4_expert_sum_pass",
+                    {pass("erow"), pass("wts"), pass("ed"), pass("mo"), param(sp)},
+                    std::size_t{t} * hidden);
+    }
+
+    // The hand-off of layer l's experts in chunks, as in the Inkling-2-Mini passes (ADR-074).
+    Status pass_hand_off(int l, std::uint32_t t) {
+        const auto& c = config;
+        const std::size_t k = sz(c.experts_per_token);
+        const auto* ids = pass_data<const std::int32_t>("ids");
+        auto grouped = experts::group_tokens(std::span(ids, std::size_t{t} * k), k, c.num_experts);
+        if (!grouped) {
+            return forward_error(grouped, std::format("layer {} experts", l));
+        }
+        pass_groups = std::move(*grouped);
+        std::ranges::copy(pass_groups.tokens, pass_data<std::uint32_t>("etok"));
+        std::ranges::copy(pass_groups.rows, pass_data<std::uint32_t>("erow"));
+        const auto& groups = pass_groups.groups;
+        const std::size_t live = store->pool().live_slots();
+        const std::size_t free_slots = live > loan.count + k ? live - loan.count - k : 1;
+        const std::size_t per_chunk = std::max<std::size_t>(1, free_slots / 3);
+        // A chunk ends after per_chunk groups, or before its rows outgrow the scratch.
+        const auto chunk_end = [&](std::size_t first) {
+            std::size_t end = first + 1;
+            while (end < groups.size() && end - first < per_chunk &&
+                   groups[end].first + groups[end].count - groups[first].first <= scratch_rows) {
+                ++end;
+            }
+            return end;
+        };
+        std::vector<int> wanted;
+        std::vector<int> next;
+        std::vector<Address> slots;
+        std::uint64_t last = 0; // the command buffer of the last chunk
+        for (std::size_t first = 0, end = 0; first < groups.size(); first = end) {
+            end = chunk_end(first);
+            wanted.clear();
+            for (std::size_t i = first; i < end; ++i) {
+                wanted.push_back(groups[i].expert);
+            }
+            // The chunk's command buffer reads the slots and gets the next timeline value. The
+            // layer's other groups are for the later chunks: keep their reads.
+            auto acquisition = store->begin_acquire(l, wanted, queue->last_submitted_value() + 1,
+                                                    queue->completed_value(), nullptr, false);
+            if (!acquisition) {
+                return forward_error(acquisition, std::format("layer {} experts", l));
+            }
+            slots.clear();
+            for (const int slot : acquisition->slots) {
+                slots.push_back(store->pool().gpu_address(slot));
+            }
+            auto list = queue->begin("qwen4 prompt experts", kExpertTag + l);
+            ++prompt_profile.chunks;
+            if (!list) {
+                return forward_error(list);
+            }
+            const std::uint64_t gate_at = ++gate_value;
+            encode_pass_chunk(list->compute(), first, end, slots, t);
+            const std::uint64_t value = queue->submit_gated(*list, gate_event.get(), gate_at);
+            // From here on the gate must open on every path, or the queue never runs again.
+            const auto fail_open = [&](Error error) -> Status {
+                gate_event->setSignaledValue(gate_at);
+                (void)queue->wait(value, std::chrono::seconds(60));
+                return std::unexpected(std::move(error));
+            };
+            // The next chunk's reads queue behind this chunk's.
+            next.clear();
+            for (std::size_t i = end; i < (end < groups.size() ? chunk_end(end) : end); ++i) {
+                next.push_back(groups[i].expert);
+            }
+            if (!next.empty()) {
+                store->prefetch(l, next, queue->completed_value());
+            }
+            // No empty kernels here, unlike decode: a pass reads hundreds of experts per layer,
+            // and a kernel per read cost more CPU time (0.6 s in a 512-token pass) than the one
+            // slow start of each chunk saves.
+            while (!acquisition->done()) {
+                double waited = 0;
+                if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
+                    return fail_open(ready.error());
+                }
+                prompt_profile.expert_wait_seconds += waited;
+            }
+            // The chunk before this one shares the scratch and adds into the same sums first.
+            const auto chunk_start = Clock::now();
+            if (last != 0 && !queue->wait_polling(last, std::chrono::microseconds(2000))) {
+                return fail_open(Error{ErrorCode::Io,
+                                       std::format("layer {}: an expert chunk did not finish", l)});
+            }
+            prompt_profile.chunk_wait_seconds += seconds_since(chunk_start);
+            gate_event->setSignaledValue(gate_at);
+            pass_allowed.emplace_back(value, metal::host_time_seconds());
+            last = value;
+        }
+        // The next layer's likely experts load while the GPU runs this layer's last chunk and
+        // the next layer's command buffer.
+        if (options.prefetch && l + 1 < c.num_layers) {
+            const auto prefetch_start = Clock::now();
+            pass_prefetch(l + 1, t);
+            prompt_profile.prefetch_seconds += seconds_since(prefetch_start);
+        }
+        const auto chunk_start = Clock::now();
+        if (last != 0 && !queue->wait_polling(last, std::chrono::microseconds(2000))) {
+            return fail(ErrorCode::Io, "layer {}: the last expert chunk did not finish", l);
+        }
+        prompt_profile.chunk_wait_seconds += seconds_since(chunk_start);
+        return {};
+    }
+
+    // The reads of layer l's likely experts: the best prefetch_guesses guesses of every token,
+    // in order of expert id, the order of the hand-off's chunks. The router's softmax keeps the
+    // order of the logits, so the largest logits are the best guesses.
+    void pass_prefetch(int l, std::uint32_t t) {
+        const auto& c = config;
+        const std::size_t count = sz(c.num_experts);
+        const std::size_t best = sz(options.prefetch_guesses > 0
+                                        ? std::min(options.prefetch_guesses, c.experts_per_token)
+                                        : c.experts_per_token);
+        const auto* guess_logits = pass_data<const float>("gl");
+        std::vector<bool> likely(count, false);
+        std::vector<int> order(count);
+        for (std::uint32_t i = 0; i < t; ++i) {
+            const float* row = guess_logits + std::size_t{i} * count;
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(
+                order.begin(), order.begin() + static_cast<std::ptrdiff_t>(best), order.end(),
+                [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
+            for (std::size_t r = 0; r < best; ++r) {
+                likely[static_cast<std::size_t>(order[r])] = true;
+            }
+        }
+        std::vector<int> ids;
+        for (std::size_t e = 0; e < count; ++e) {
+            if (likely[e]) {
+                ids.push_back(static_cast<int>(e));
+            }
+        }
+        if (!ids.empty()) {
+            store->prefetch(l, ids, queue->completed_value());
+        }
+    }
+
+    // The layers' command buffers carry their layer as the tag, the expert chunks kExpertTag
+    // plus their layer.
+    static constexpr std::int64_t kExpertTag = 1000;
+    // When each command buffer of the pass could start: its commit, or the opening of its
+    // gate. The launch wait runs from there to the GPU's start.
+    std::vector<std::pair<std::uint64_t, double>> pass_allowed;
+    void take_pass_timings(const std::vector<metal::GpuTiming>& timings) {
+        for (const metal::GpuTiming& timing : timings) {
+            (timing.tag >= kExpertTag ? prompt_profile.expert_gpu_seconds
+                                      : prompt_profile.layer_gpu_seconds) += timing.gpu_seconds();
+            const auto it = std::ranges::find(pass_allowed, timing.value,
+                                              &std::pair<std::uint64_t, double>::first);
+            if (it != pass_allowed.end()) {
+                prompt_profile.launch_seconds += std::max(0.0, timing.gpu_start_s - it->second);
+            }
+        }
+        if (!timings.empty()) {
+            std::erase_if(pass_allowed, [&](const auto& allowed) {
+                return allowed.first <= timings.back().value;
+            });
+        }
+    }
+
+    Status run_pass(std::span<const std::int32_t> tokens) {
+        const auto& c = config;
+        const auto t = u32(tokens.size());
+        if (position + static_cast<std::int64_t>(t) > options.max_context) {
+            return fail(ErrorCode::InvalidArgument,
+                        "positions {} to {} are past the context of {} positions", position,
+                        position + static_cast<std::int64_t>(t) - 1, options.max_context);
+        }
+        for (const std::int32_t token : tokens) {
+            if (token < 0 || token >= c.vocab_size) {
+                return fail(ErrorCode::InvalidArgument, "token {} is outside the vocabulary of {}",
+                            token, c.vocab_size);
+            }
+        }
+        const auto pass_start = Clock::now();
+        (void)queue->drain_timings();
+        // Each token's embedding row in every stream, and its n-gram rows, from the files.
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t hc = sz(c.hc_count);
+        std::vector<float> row(hidden);
+        auto* s = pass_data<float>("s");
+        for (std::size_t i = 0; i < t; ++i) {
+            decode_rows(model_store->weights().embed, static_cast<std::size_t>(tokens[i]), 1, row);
+            for (std::size_t j = 0; j < hc; ++j) {
+                std::ranges::copy(row, s + (i * hc + j) * hidden);
+            }
+        }
+        if (c.ple_layer >= 0) {
+            const PleWeights& pw = *layer_stores[sz(c.ple_layer)].weights().ple;
+            auto* ng = pass_data<float>("ng");
+            const std::size_t dim = sz(c.ple_embed_dim);
+            for (std::size_t i = 0; i < t; ++i) {
+                const auto rows = ngram_rows(pw, c, ple_context, tokens.subspan(i, 1));
+                for (std::size_t h = 0; h < rows.size(); ++h) {
+                    pw.table.row(rows[h], std::span(ng + i * dim + h * pw.table.head_dim,
+                                                    pw.table.head_dim));
+                }
+                ple_context.erase(ple_context.begin());
+                ple_context.push_back(tokens[i]);
+            }
+        }
+        prompt_profile.prepare_seconds += seconds_since(pass_start);
+        for (int l = 0; l <= c.num_layers; ++l) {
+            // The CPU waited for every command buffer before this one, so nothing reads the
+            // parameters any more.
+            params = &*arenas[0];
+            params->reset();
+            auto list = queue->begin("qwen4 prompt", l);
+            if (!list) {
+                return forward_error(list);
+            }
+            Encoder* e = list->compute();
+            if (l > 0) {
+                inject_pass(e, pass("mo"), pass("inj_m"), t); // the experts of layer l - 1
+            }
+            if (l < c.num_layers) {
+                encode_pass_layer(e, l, t);
+            } else {
+                encode_pass_head(e, t);
+            }
+            const std::uint64_t value = queue->submit(*list);
+            pass_allowed.emplace_back(value, metal::host_time_seconds());
+            const auto wait_start = Clock::now();
+            if (!queue->wait_polling(value, std::chrono::microseconds(2000))) {
+                return fail(ErrorCode::Io, "layer {} of a prompt pass did not finish in time", l);
+            }
+            prompt_profile.layer_wait_seconds += seconds_since(wait_start);
+            if (l < c.num_layers) {
+                if (auto handed = pass_hand_off(l, t); !handed) {
+                    return handed;
+                }
+            }
+            take_pass_timings(queue->drain_timings());
+        }
+        // The cache policy counts a pass as one token, as the other runners do (ADR-016).
+        store->end_token();
+        if (awake_queue) {
+            (void)awake_queue->drain_timings(); // nothing reads the pings' times
+        }
+        take_pass_timings(queue->drain_timings_through(queue->last_submitted_value()));
+        position += t;
+        prompt_profile.passes += 1;
+        prompt_profile.tokens += t;
+        prompt_profile.wall_seconds += seconds_since(pass_start);
+        return {};
+    }
+
     void reset() {
         for (GpuLayer& g : layers) {
             for (MTL::Buffer* b : {g.conv_state, g.state, g.keys, g.values, g.open, g.group_keys,
@@ -1202,6 +2056,14 @@ Result<std::unique_ptr<GpuRunner>> GpuRunner::open(const std::filesystem::path& 
 
 Result<std::span<const float>> GpuRunner::decode(std::int32_t token) {
     return impl_->decode(token);
+}
+
+Result<std::span<const float>> GpuRunner::prompt(std::span<const std::int32_t> tokens) {
+    return impl_->prompt(tokens);
+}
+
+PromptProfile GpuRunner::prompt_profile() const {
+    return impl_->prompt_profile;
 }
 
 void GpuRunner::reset() {

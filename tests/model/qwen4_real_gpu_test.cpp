@@ -1,7 +1,8 @@
 // The Qwen 4 GPU runner on the real Qwen4-35B-A3B repack: the next token of three short
 // prompts, as Qwen4RealModel checks them on the CPU, then 64 greedy tokens, with the decode
-// speed and the expert cache's hit rate in the test output. A last test chats two turns
-// through the model step and the conversation of `macinfer chat`.
+// speed and the expert cache's hit rate in the test output. A prompt pass keeps the top
+// token and the greedy tokens after it, and a last test chats two turns through the model
+// step and the conversation of `macinfer chat`.
 //
 // It needs the repack in models/qwen4-35b-a3b-fp8/macinfer, and it runs in the release build
 // only. The expert cache is 10 GB, so that the test fits next to other programs on a 24 GB Mac.
@@ -9,11 +10,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <vector>
 
+#include "core/safetensors.hpp"
 #include "generate/generation_config.hpp"
 #include "generate/qwen4_conversation.hpp"
 #include "model/qwen4/gpu_runner.hpp"
@@ -137,6 +141,126 @@ TEST(Qwen4RealGpu, PredictsTheObviousNextTokenAndDecodes) {
                   << 1000.0 * parts.part_seconds[i] / static_cast<double>(parts.tokens);
     }
     std::cout << "\n";
+}
+
+// The first tokens of the real-layer data's prompt, the start of docs/design.md
+// (make_qwen4_fixtures.py --real), or nothing when the data is not here.
+std::vector<std::int32_t> data_prompt(std::size_t count) {
+    const auto path = std::filesystem::path(MACINFER_SOURCE_DIR) / "tests" / "data" /
+                      "qwen4-35b-a3b-fp8" / "layers.safetensors";
+    auto file = SafetensorsFile::open(path);
+    if (!file) {
+        return {};
+    }
+    const TensorInfo* tensor = file->find("tokens");
+    if (tensor == nullptr) {
+        return {};
+    }
+    auto bytes = file->read_all(*tensor);
+    if (!bytes || bytes->size() < count * 4) {
+        return {};
+    }
+    std::vector<std::int32_t> tokens(count);
+    std::memcpy(tokens.data(), bytes->data(), count * 4);
+    return tokens;
+}
+
+struct Read {
+    std::vector<float> logits;          // after the prompt
+    std::vector<std::int32_t> greedy{}; // the greedy tokens after it
+};
+
+// Reads the prompt token by token or in one pass, then 4 greedy tokens.
+Read read_prompt(const std::filesystem::path& dir, std::span<const std::int32_t> prompt, bool pass,
+                 bool float_inputs) {
+    Read read;
+    auto runner = GpuRunner::open(dir, {.cache_bytes = std::uint64_t{5} << 30,
+                                        .max_context = 4096,
+                                        .metallib = MACINFER_METALLIB_PATH,
+                                        .prompt_float_inputs = float_inputs});
+    EXPECT_TRUE(runner) << runner.error().describe();
+    if (!runner) {
+        return read;
+    }
+    std::span<const float> logits;
+    if (pass) {
+        auto done = (*runner)->prompt(prompt);
+        EXPECT_TRUE(done) << done.error().describe();
+        if (!done) {
+            return read;
+        }
+        logits = *done;
+        EXPECT_EQ((*runner)->prompt_profile().passes, 1U);
+    } else {
+        for (const std::int32_t token : prompt) {
+            auto done = (*runner)->decode(token);
+            EXPECT_TRUE(done) << done.error().describe();
+            if (!done) {
+                return read;
+            }
+            logits = *done;
+        }
+    }
+    read.logits.assign(logits.begin(), logits.end());
+    std::int32_t token = argmax(logits);
+    for (int i = 0; i < 4; ++i) {
+        read.greedy.push_back(token);
+        auto done = (*runner)->decode(token);
+        EXPECT_TRUE(done) << done.error().describe();
+        if (!done) {
+            return read;
+        }
+        token = argmax(*done);
+    }
+    return read;
+}
+
+double cosine(std::span<const float> a, std::span<const float> b) {
+    double ab = 0;
+    double aa = 0;
+    double bb = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        ab += double(a[i]) * b[i];
+        aa += double(a[i]) * a[i];
+        bb += double(b[i]) * b[i];
+    }
+    return ab / std::sqrt(aa * bb);
+}
+
+// A 64-token prompt in one pass against the same tokens one by one. A pass adds in another
+// order than decode, and the router's top 8 of 256 experts has near ties: over 64 tokens and
+// 40 layers a rounding can switch an expert of a token, which spreads. On the M5 Pro the logits
+// on float inputs kept a cosine of 1 - 5e-6 and all 4 greedy tokens (1 - 5e-9 after 8 tokens),
+// and on half inputs a cosine of 1 - 1.5e-3, the top token and the next two greedy tokens.
+TEST(Qwen4RealGpu, PromptPassKeepsTheTopTokens) {
+#ifndef NDEBUG
+    GTEST_SKIP() << "the whole model takes too long in a debug build; run the release build: "
+                    "ctest --preset release -R Qwen4RealGpu";
+#endif
+    const auto dir = test::model_dir("qwen4-35b-a3b-fp8");
+    if (!experts::is_repacked(dir / "macinfer") ||
+        !std::filesystem::exists(dir / "macinfer" / kNgramFile)) {
+        GTEST_SKIP() << "needs the repack in " << dir / "macinfer";
+    }
+    const auto prompt = data_prompt(64);
+    if (prompt.empty()) {
+        GTEST_SKIP() << "needs tests/data/qwen4-35b-a3b-fp8/layers.safetensors";
+    }
+    const Read decoded = read_prompt(dir, prompt, false, false);
+    const Read float_pass = read_prompt(dir, prompt, true, true);
+    const Read half_pass = read_prompt(dir, prompt, true, false);
+    ASSERT_FALSE(decoded.logits.empty());
+    ASSERT_EQ(float_pass.logits.size(), decoded.logits.size());
+    ASSERT_EQ(half_pass.logits.size(), decoded.logits.size());
+    const double float_cos = cosine(float_pass.logits, decoded.logits);
+    const double half_cos = cosine(half_pass.logits, decoded.logits);
+    std::cout << "pass against decode: cosine 1 - " << 1.0 - float_cos << " on float inputs, 1 - "
+              << 1.0 - half_cos << " on half inputs\n";
+    EXPECT_GT(float_cos, 1.0 - 1e-4);
+    EXPECT_GT(half_cos, 0.995);
+    EXPECT_EQ(float_pass.greedy, decoded.greedy);
+    ASSERT_FALSE(half_pass.greedy.empty());
+    EXPECT_EQ(half_pass.greedy[0], decoded.greedy[0]) << "the top token after the pass";
 }
 
 // Two turns of a greedy chat with the effort off: the second turn reads only its new tokens,

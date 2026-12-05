@@ -149,7 +149,7 @@ protected:
         auto* sb = upload(scales);
         auto* xf = upload(x);
         auto* xhb = upload(xh);
-        const std::string block = cols % 64 == 0 ? "" : "_32";
+
         for (const bool half : {false, true}) {
             auto* yb = buffer(tokens * rows * sizeof(float));
             const Qwen4Fp8MatmulParams p{.tokens = u32(tokens),
@@ -158,8 +158,9 @@ protected:
                                          .x_stride = u32(cols),
                                          .y_stride = u32(rows),
                                          .scale_cols = u32(scale_cols)};
-            const std::string kernel =
-                std::string(half ? "qwen4_matmul_fp8" : "qwen4_matmul_fp8_f32") + block;
+            const std::string kernel = !half            ? "qwen4_matmul_fp8_f32"
+                                       : cols % 64 == 0 ? "qwen4_matmul_fp8"
+                                                        : "qwen4_matmul_fp8_32";
             run([&](auto* encoder, auto* table) {
                 metal::dispatch(encoder, table, pipeline(kernel),
                                 {(half ? xhb : xf)->gpuAddress(), cb->gpuAddress(),
@@ -167,7 +168,7 @@ protected:
                                 tiles(tokens, rows), kMatmulThreads);
             });
             const auto y = view<float>(yb).first(tokens * rows);
-            EXPECT_LT(row_error(y, expected, rows), half ? 2e-3f : 1e-5f)
+            EXPECT_LT(row_error(y, expected, rows), half ? 2e-3f : 1e-6f)
                 << kernel << ": " << tokens << " x " << rows << " x " << cols;
         }
     }

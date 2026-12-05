@@ -94,8 +94,8 @@ curl http://127.0.0.1:8740/v1/messages \
   -H "x-api-key: $(head -n 1 ~/.macinfer-key)" \
   -d '{
     "model": "inkling-2-mini",
-    "max_tokens": 256,
-    "messages": [{"role": "user", "content": "Write a C++23 function that reverses a span."}]
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'
 ```
 
@@ -116,7 +116,7 @@ client = OpenAI(base_url="http://127.0.0.1:8740/v1", api_key="macinfer")
 reply = client.chat.completions.create(
     model="inkling-2-mini",
     reasoning_effort="low",
-    messages=[{"role": "user", "content": "Write a C++23 function that reverses a span."}],
+    messages=[{"role": "user", "content": "Explain hash tables in three sentences."}],
 )
 print(reply.choices[0].message.content)
 ```

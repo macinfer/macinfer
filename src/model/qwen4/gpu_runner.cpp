@@ -2041,6 +2041,159 @@ struct GpuRunner::Impl {
         return {};
     }
 
+    // --- State copies for prompt reuse --------------------------------------------------
+    //
+    // A server keeps the model's state between requests and goes back to the end of the part
+    // of a prompt that matches (generate/model_state.hpp). Qwen 4's state has two parts:
+    //   rolling  what each token overwrites in place: each DeltaNet layer's state and
+    //            convolution ring, each attention layer's open group of indexer keys, the
+    //            n-gram ring and the n-gram layer's token context. The DeltaNet state holds the
+    //            whole past, so a copy of it is the only way back to an earlier position.
+    //   entries  what each position writes once: the keys and values of the attention layers,
+    //            and the indexer's key of each group that the position finishes.
+    // All buffers are shared memory, so the CPU copies them while no command buffer runs.
+
+    // The rolling parts in their order, with their exact sizes.
+    std::vector<std::span<std::byte>> rolling_parts() const {
+        const auto& c = config;
+        const std::size_t f = sizeof(float);
+        const auto part = [](MTL::Buffer* b, std::size_t bytes) {
+            return std::span(static_cast<std::byte*>(b->contents()), bytes);
+        };
+        std::vector<std::span<std::byte>> parts;
+        for (int l = 0; l < c.num_layers; ++l) {
+            const GpuLayer& g = layers[sz(l)];
+            if (c.kind(l) == LayerKind::DeltaNet) {
+                parts.push_back(part(g.conv_state, sz(c.linear_conv_kernel - 1) *
+                                                       sz(c.linear_conv_channels()) * f));
+                parts.push_back(part(g.state, sz(c.linear_value_heads) * sz(c.linear_key_dim) *
+                                                  sz(c.linear_value_dim) * f));
+            } else {
+                parts.push_back(part(g.open, sz(c.compress_ratio) * sz(c.index_head_dim) * f));
+            }
+            if (g.has_ple) {
+                parts.push_back(part(g.ple_state, sz((c.ple_conv_kernel - 1) * c.ngram_size) *
+                                                      sz(c.stream_size()) * f));
+            }
+        }
+        return parts;
+    }
+
+    std::size_t rolling_bytes() const {
+        std::size_t bytes = ple_context.size() * sizeof(std::int32_t);
+        for (const auto& part : rolling_parts()) {
+            bytes += part.size();
+        }
+        return bytes;
+    }
+
+    std::vector<std::byte> save_rolling() const {
+        std::vector<std::byte> copy;
+        copy.reserve(rolling_bytes());
+        for (const auto& part : rolling_parts()) {
+            copy.insert(copy.end(), part.begin(), part.end());
+        }
+        const auto context = std::as_bytes(std::span(ple_context));
+        copy.insert(copy.end(), context.begin(), context.end());
+        return copy;
+    }
+
+    Status restore_rolling(std::span<const std::byte> bytes, std::int64_t at) {
+        if (bytes.size() != rolling_bytes() || at < 0 || at > options.max_context) {
+            return fail(ErrorCode::InvalidArgument,
+                        "restore_rolling: {} bytes for {}, position {} of {}", bytes.size(),
+                        rolling_bytes(), at, options.max_context);
+        }
+        for (const auto& part : rolling_parts()) {
+            std::copy_n(bytes.begin(), part.size(), part.begin());
+            bytes = bytes.subspan(part.size());
+        }
+        std::memcpy(ple_context.data(), bytes.data(), bytes.size());
+        position = at;
+        return {};
+    }
+
+    // The entry rows of positions [from, to): per attention layer its key rows, its value rows
+    // and the keys of groups [from / ratio, to / ratio), the groups that those positions finish.
+    struct EntryRange {
+        std::size_t kv_first = 0;
+        std::size_t kv_size = 0;
+        std::size_t group_first = 0;
+        std::size_t group_size = 0;
+    };
+    EntryRange entry_range(std::int64_t from, std::int64_t to) const {
+        const auto& c = config;
+        const std::size_t row = sz(c.num_kv_heads * c.head_dim) * 2;
+        const std::size_t ratio = sz(c.compress_ratio);
+        const std::size_t key = sz(c.index_head_dim) * sizeof(float);
+        const auto first = static_cast<std::size_t>(from);
+        const auto last = static_cast<std::size_t>(to);
+        return {.kv_first = first * row,
+                .kv_size = (last - first) * row,
+                .group_first = first / ratio * key,
+                .group_size = (last / ratio - first / ratio) * key};
+    }
+
+    std::uint64_t entry_bytes(std::int64_t from, std::int64_t to) const {
+        const EntryRange r = entry_range(from, to);
+        std::uint64_t layers_with_entries = 0;
+        for (int l = 0; l < config.num_layers; ++l) {
+            layers_with_entries += config.kind(l) == LayerKind::DeltaNet ? 0 : 1;
+        }
+        return layers_with_entries * (2 * r.kv_size + r.group_size);
+    }
+
+    Status check_entries(std::int64_t from, std::int64_t to, std::size_t bytes,
+                         const char* what) const {
+        if (from < 0 || from > to || to > options.max_context || bytes != entry_bytes(from, to)) {
+            return fail(ErrorCode::InvalidArgument, "{}: positions {} to {}, {} bytes", what, from,
+                        to, bytes);
+        }
+        return {};
+    }
+
+    Status save_entries(std::int64_t from, std::int64_t to, std::span<std::byte> dest) const {
+        if (auto ok = check_entries(from, to, dest.size(), "save_entries"); !ok) {
+            return ok;
+        }
+        const EntryRange r = entry_range(from, to);
+        const auto copy = [&](MTL::Buffer* b, std::size_t first, std::size_t size) {
+            std::copy_n(static_cast<const std::byte*>(b->contents()) + first, size, dest.begin());
+            dest = dest.subspan(size);
+        };
+        for (int l = 0; l < config.num_layers; ++l) {
+            if (config.kind(l) == LayerKind::DeltaNet) {
+                continue;
+            }
+            const GpuLayer& g = layers[sz(l)];
+            copy(g.keys, r.kv_first, r.kv_size);
+            copy(g.values, r.kv_first, r.kv_size);
+            copy(g.group_keys, r.group_first, r.group_size);
+        }
+        return {};
+    }
+
+    Status restore_entries(std::int64_t from, std::int64_t to, std::span<const std::byte> in) {
+        if (auto ok = check_entries(from, to, in.size(), "restore_entries"); !ok) {
+            return ok;
+        }
+        const EntryRange r = entry_range(from, to);
+        const auto copy = [&](MTL::Buffer* b, std::size_t first, std::size_t size) {
+            std::copy_n(in.begin(), size, static_cast<std::byte*>(b->contents()) + first);
+            in = in.subspan(size);
+        };
+        for (int l = 0; l < config.num_layers; ++l) {
+            if (config.kind(l) == LayerKind::DeltaNet) {
+                continue;
+            }
+            const GpuLayer& g = layers[sz(l)];
+            copy(g.keys, r.kv_first, r.kv_size);
+            copy(g.values, r.kv_first, r.kv_size);
+            copy(g.group_keys, r.group_first, r.group_size);
+        }
+        return {};
+    }
+
     void reset() {
         for (GpuLayer& g : layers) {
             for (MTL::Buffer* b : {g.conv_state, g.state, g.keys, g.values, g.open, g.group_keys,
@@ -2122,6 +2275,27 @@ Result<std::unique_ptr<GpuRunner>> GpuRunner::open(const std::filesystem::path& 
 
 Result<std::span<const float>> GpuRunner::decode(std::int32_t token) {
     return impl_->decode(token);
+}
+
+std::vector<std::byte> GpuRunner::save_rolling() const {
+    return impl_->save_rolling();
+}
+
+Status GpuRunner::restore_rolling(std::span<const std::byte> bytes, std::int64_t position) {
+    return impl_->restore_rolling(bytes, position);
+}
+
+std::uint64_t GpuRunner::entry_bytes(std::int64_t from, std::int64_t to) const {
+    return impl_->entry_bytes(from, to);
+}
+
+Status GpuRunner::save_entries(std::int64_t from, std::int64_t to, std::span<std::byte> out) const {
+    return impl_->save_entries(from, to, out);
+}
+
+Status GpuRunner::restore_entries(std::int64_t from, std::int64_t to,
+                                  std::span<const std::byte> in) {
+    return impl_->restore_entries(from, to, in);
 }
 
 Result<std::span<const float>> GpuRunner::prompt(std::span<const std::int32_t> tokens) {

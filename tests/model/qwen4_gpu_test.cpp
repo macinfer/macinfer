@@ -2,7 +2,8 @@
 // model: the runner decodes the fixture's tokens one at a time from a repack, and the logits
 // of every token match the CPU reference with bfloat16 caches. reset() starts over, and the
 // runner refuses a token outside the vocabulary. A prompt pass on float inputs matches decode,
-// in one pass and in many, and decode goes on after it with the same state.
+// in one pass and in many, and decode goes on after it with the same state. The state copies
+// of prompt reuse bring the runner back to an earlier position, with the same logits.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -117,7 +118,7 @@ std::vector<std::vector<float>> logits_after(GpuRunner& runner,
             return out;
         }
         out.emplace_back(logits->begin(), logits->end());
-    } else {
+    } else if (!prompt.empty()) {
         std::span<const float> logits;
         for (const std::int32_t token : prompt) {
             auto step = runner.decode(token);
@@ -197,6 +198,35 @@ TEST_F(Qwen4Gpu, PromptPassOnHalfInputs) {
     EXPECT_TRUE(std::ranges::all_of(*logits, [](float v) { return std::isfinite(v); }));
     EXPECT_EQ(runner_->prompt_profile().passes, 1U);
     EXPECT_EQ(runner_->position(), 24);
+}
+
+// A rolling copy saved at position 14 brings the runner back there: the same tokens give the
+// same logits, bit for bit. After a reset, the saved entries and the rolling copy do the same.
+TEST_F(Qwen4Gpu, StateCopiesGoBackToAnEarlierPosition) {
+    const test::Qwen4Fixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    constexpr std::int64_t kAt = 14; // past the indexer's budget, and inside a group
+    const auto head = std::span(tokens).first(kAt);
+    const auto tail = std::span(tokens).subspan(kAt, 9);
+    for (const std::int32_t token : head) {
+        ASSERT_TRUE(runner_->decode(token));
+    }
+    const auto rolling = runner_->save_rolling();
+    std::vector<std::byte> entries(runner_->entry_bytes(0, kAt));
+    ASSERT_TRUE(runner_->save_entries(0, kAt, entries));
+    const auto first = logits_after(*runner_, {}, tail, false);
+
+    ASSERT_TRUE(runner_->restore_rolling(rolling, kAt));
+    EXPECT_EQ(runner_->position(), kAt);
+    EXPECT_EQ(logits_after(*runner_, {}, tail, false), first) << "after restore_rolling";
+
+    runner_->reset();
+    ASSERT_TRUE(runner_->restore_entries(0, kAt, entries));
+    ASSERT_TRUE(runner_->restore_rolling(rolling, kAt));
+    EXPECT_EQ(logits_after(*runner_, {}, tail, false), first) << "after a reset and both copies";
+
+    EXPECT_FALSE(runner_->restore_rolling(std::span(rolling).first(8), kAt));
+    EXPECT_FALSE(runner_->save_entries(0, kAt, std::span(entries).first(8)));
 }
 
 TEST_F(Qwen4Gpu, RefusesATokenOutsideTheVocabulary) {

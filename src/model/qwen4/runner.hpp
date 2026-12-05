@@ -26,6 +26,7 @@
 
 #include "core/error.hpp"
 #include "generate/generate.hpp"
+#include "generate/model_state.hpp"
 
 namespace macinfer::qwen4 {
 
@@ -38,6 +39,13 @@ struct RunnerOptions {
     bool shrink_cache = true; // give cache blocks back to macOS when RAM is short (gpu_runner.hpp)
 };
 
+// The expert cache's size, and its hits and misses so far, for the status of `macinfer serve`.
+struct CacheUse {
+    std::uint64_t bytes = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+};
+
 struct Runner {
     generate::ModelStep step;
     std::function<void()> reset;        // starts a new sequence at position 0
@@ -45,7 +53,12 @@ struct Runner {
     std::function<std::string()> stats; // the expert cache and read counters so far
     // One line for each block of the expert cache that went back to macOS since the last call.
     std::function<std::vector<std::string>()> cache_notes;
+    // For the status of `macinfer serve`. Call it on the thread that runs the model.
+    std::function<CacheUse()> cache_use;
     std::int64_t max_context = 0;
+    // The position and the state copies, for the prompt reuse of `macinfer serve`. Its read
+    // is the step itself: Qwen 4 has no cache-aware routing.
+    generate::ModelState state;
 };
 
 // The tokenizer.json of a model folder: the folder's own, or else the one in

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -144,6 +145,18 @@ public:
 
     // Back to position 0, with empty caches and states.
     void reset();
+
+    // Copies of the state for prompt reuse (generate/model_state.hpp). The rolling state is
+    // what each token overwrites: the DeltaNet states and convolution rings, the indexer's
+    // open groups, the n-gram ring and its token context. A copy saved at position p brings
+    // the runner back to p, as long as the entries before p are unchanged. The entries are
+    // what each position writes once: the attention layers' keys and values and the indexer's
+    // group keys. Call these only between decode() and prompt() calls.
+    std::vector<std::byte> save_rolling() const;
+    Status restore_rolling(std::span<const std::byte> bytes, std::int64_t position);
+    std::uint64_t entry_bytes(std::int64_t from, std::int64_t to) const;
+    Status save_entries(std::int64_t from, std::int64_t to, std::span<std::byte> out) const;
+    Status restore_entries(std::int64_t from, std::int64_t to, std::span<const std::byte> in);
 
     std::int64_t position() const;
     // The longest context: the option, capped by the model's max_position_embeddings.

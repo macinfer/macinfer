@@ -119,20 +119,22 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     owned->runner = std::move(*runner);
     owned->top_k = options.top_k;
     const GpuRunner& r = *owned->runner;
+    const generate::ModelStep step =
+        [owned](std::span<const std::int32_t> tokens) -> Result<std::span<const float>> {
+        if (tokens.empty()) {
+            return fail(ErrorCode::InvalidArgument, "a model step needs at least one token");
+        }
+        auto read =
+            tokens.size() == 1 ? owned->runner->decode(tokens[0]) : owned->runner->prompt(tokens);
+        if (!read) {
+            return forward_error(read);
+        }
+        owned->logits.assign(read->begin(), read->end());
+        keep_top_k(owned->logits, owned->top_k);
+        return std::span<const float>(owned->logits);
+    };
     return Runner{
-        .step = [owned](std::span<const std::int32_t> tokens) -> Result<std::span<const float>> {
-            if (tokens.empty()) {
-                return fail(ErrorCode::InvalidArgument, "a model step needs at least one token");
-            }
-            auto read = tokens.size() == 1 ? owned->runner->decode(tokens[0])
-                                           : owned->runner->prompt(tokens);
-            if (!read) {
-                return forward_error(read);
-            }
-            owned->logits.assign(read->begin(), read->end());
-            keep_top_k(owned->logits, owned->top_k);
-            return std::span<const float>(owned->logits);
-        },
+        .step = step,
         .reset = [owned] { owned->runner->reset(); },
         .description = std::format(
             "GPU runner: {:.2f} GB of fixed weights, {:.2f} GB of expert cache, caches for {} "
@@ -165,7 +167,36 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
                 }
                 return notes;
             },
+        .cache_use =
+            [owned] {
+                const experts::StoreStats stats = owned->runner->store_stats();
+                return CacheUse{.bytes = owned->runner->cache_bytes(),
+                                .hits = stats.hits,
+                                .misses = stats.misses};
+            },
         .max_context = r.max_context(),
+        .state =
+            {
+                .read = step,
+                .position = [owned] { return owned->runner->position(); },
+                .save_rolling = [owned] { return owned->runner->save_rolling(); },
+                .restore_rolling =
+                    [owned](std::span<const std::byte> bytes, std::int64_t position) {
+                        return owned->runner->restore_rolling(bytes, position);
+                    },
+                .entry_bytes =
+                    [owned](std::int64_t from, std::int64_t to) {
+                        return owned->runner->entry_bytes(from, to);
+                    },
+                .save_entries =
+                    [owned](std::int64_t from, std::int64_t to, std::span<std::byte> out) {
+                        return owned->runner->save_entries(from, to, out);
+                    },
+                .restore_entries =
+                    [owned](std::int64_t from, std::int64_t to, std::span<const std::byte> in) {
+                        return owned->runner->restore_entries(from, to, in);
+                    },
+            },
     };
 }
 

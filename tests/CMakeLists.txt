@@ -42,6 +42,8 @@ add_executable(macinfer_tests
   server/inkling2_server_test.cpp
   server/inkling2_control_test.cpp
   server/inkling2_chat_completions_test.cpp
+  server/responses_test.cpp
+  server/inkling2_responses_test.cpp
   hub/hub_test.cpp
   hub/model_store_test.cpp
   hub/pull_test.cpp

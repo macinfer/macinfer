@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MacInfer</title>
-  <meta name="description" content="Run frontier mixture-of-experts models on your Mac. Keep hot experts in RAM, stream the rest from your NVMe SSD, and serve the Anthropic Messages API locally.">
+  <meta name="description" content="Run frontier mixture-of-experts models on your Mac. Keep hot experts in RAM, stream the rest from your NVMe SSD, and serve the Anthropic and OpenAI APIs locally.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -109,8 +109,8 @@
 
     <section class="section" id="server">
       <div class="section-head">
-        <h2>Drop-in local backend for coding agents and Anthropic SDKs</h2>
-        <p><code>macinfer serve</code> exposes the Anthropic Messages API on <code>127.0.0.1:8740</code> with tool use, thinking effort levels, prompt-state reuse across turns, and <code>/macinfer/v1/</code> control routes. It rejects browser <code>Origin</code> headers and non-localhost <code>Host</code> headers to stop DNS rebinding.</p>
+        <h2>Drop-in local backend for coding agents and AI SDKs</h2>
+        <p><code>macinfer serve</code> exposes the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs on <code>127.0.0.1:8740</code> with tool use, thinking effort levels, prompt-state reuse across turns, and <code>/macinfer/v1/</code> control routes. It rejects browser <code>Origin</code> headers and non-localhost <code>Host</code> headers to stop DNS rebinding.</p>
       </div>
 
       <div class="code-block">
@@ -169,7 +169,7 @@ curl http://127.0.0.1:8740/v1/messages \
             </tr>
             <tr>
               <td>Agent workflow integration</td>
-              <td><span class="o-ok">Local Anthropic Messages API with RAM + SSD prompt reuse</span></td>
+              <td><span class="o-ok">Local Anthropic and OpenAI APIs with RAM + SSD prompt reuse</span></td>
               <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-061-v4-prompt-reuse-between-requests.md" data-repo-path="blob/main/docs/adr/ADR-061-v4-prompt-reuse-between-requests.md" target="_blank" rel="noopener">ADR-061</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-077-inkling-2-mini-serve.md" data-repo-path="blob/main/docs/adr/ADR-077-inkling-2-mini-serve.md" target="_blank" rel="noopener">ADR-077</a></td>
             </tr>
           </tbody>

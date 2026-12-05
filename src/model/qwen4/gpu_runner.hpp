@@ -21,8 +21,10 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include "core/error.hpp"
+#include "experts/cache_watch.hpp"
 #include "experts/expert_store.hpp"
 #include "model/qwen4/config.hpp"
 
@@ -55,6 +57,12 @@ struct GpuRunnerOptions {
     // GPU timestamps between the parts of each layer, for DecodeProfile::part_seconds. They
     // need one command buffer at a time, so they turn encode_ahead off.
     bool profile_parts = false;
+    // If the memory watch sees that RAM is short, give blocks of the expert cache back to macOS
+    // (ADR-056, experts/cache_watch.hpp). The cache keeps at least kMinCacheBlocks blocks.
+    bool shrink_cache = true;
+    // The size of the blocks that a shrink gives back. 0: kCacheBlockBytes.
+    std::uint64_t cache_block_bytes = 0;
+    experts::MemoryWatchConfig memory_watch{};
     // Prompt passes: prompt() reads up to this many tokens per pass, each layer for all of them
     // at once. 0 or 1 reads a prompt token by token.
     int prompt_pass_tokens = 2048;
@@ -84,6 +92,13 @@ struct PromptProfile {
     std::uint64_t lent_bytes = 0; // the largest loan of the expert cache for a pass
 };
 
+// The expert pool is made of blocks of this size, which the memory watch gives back one at a
+// time, and it keeps at least kMinCacheBlocks of them. A block holds the fewest whole slots
+// that reach its size. A prompt pass's buffers lie in one block, so a block holds the buffers
+// of the longest pass that fits.
+inline constexpr std::uint64_t kCacheBlockBytes = std::uint64_t{1} << 30;
+inline constexpr std::size_t kMinCacheBlocks = 2;
+
 // The parts of a decode step that DecodeProfile::part_seconds times.
 enum class DecodePart { Experts, Ngram, Mix, DeltaNet, Attention, Inject, Router, Head, Count };
 const char* part_name(DecodePart part);
@@ -99,7 +114,10 @@ struct DecodeProfile {
     double expert_wait_seconds = 0; // the CPU waited for expert reads
     double encode_seconds = 0;      // the CPU encoded and submitted
     double prefetch_seconds = 0;    // the CPU started the reads of guessed experts
-    std::uint64_t awake_pings = 0;  // empty kernels that kept the GPU awake
+    // From the commit or the gate's opening of each command buffer to its start on the GPU.
+    // When RAM is short, the GPU waits here while macOS brings back the cache's pages.
+    double launch_seconds = 0;
+    std::uint64_t awake_pings = 0; // empty kernels that kept the GPU awake
     std::uint64_t expert_misses = 0;
     std::uint64_t expert_hits = 0;
     // GPU seconds of each DecodePart, with GpuRunnerOptions::profile_parts.
@@ -131,9 +149,11 @@ public:
     // The longest context: the option, capped by the model's max_position_embeddings.
     std::int64_t max_context() const;
     const Qwen4Config& config() const;
-    // The bytes of the weights that stay in GPU memory, and of the expert cache.
+    // The bytes of the weights that stay in GPU memory, and of the expert cache now.
     std::uint64_t fixed_bytes() const;
     std::uint64_t cache_bytes() const;
+    // The blocks of the expert cache that went back to macOS since the last call.
+    std::vector<experts::CacheShrink> take_cache_shrinks();
     experts::StoreStats store_stats() const;
     DecodeProfile profile() const;
     void reset_profile();

@@ -3,7 +3,7 @@
 //
 //   bench_qwen4_decode <model_dir> [--prompt N] [--tokens N] [--cache-gb GB] [--no-prefetch]
 //                      [--guesses N] [--no-encode-ahead] [--gpu-may-sleep] [--parts] [--repeat N]
-//                      [--prompt-pass [N]] [--prompt-float]
+//                      [--prompt-pass [N]] [--prompt-float] [--fixed-cache]
 //
 // The model folder needs config.json and the repack in <model_dir>/macinfer. The prompt is
 // the first --prompt tokens (default 64, at most 2,400) of
@@ -22,8 +22,10 @@
 // --repeat N runs the whole measure N times in one process, so that a comparison sees the
 // same Mac. --prompt-pass reads the prompt in prompt passes (of at most N tokens, default the
 // runner's) instead of token by token, and --prompt-float runs the passes on float inputs. The
-// program prints the time of the prompt either way. At the end, the program prints the generated
-// ids' checksum: two builds that decode the same way give the same checksum.
+// program prints the time of the prompt either way. The memory watch gives cache blocks back
+// to macOS when RAM is short, and the program prints each one; --fixed-cache turns it off. At the
+// end, the program prints the generated ids' checksum: two builds that decode the same way give the
+// same checksum.
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -128,6 +130,8 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--prompt-float") {
             options.prompt_float_inputs = true;
+        } else if (arg == "--fixed-cache") {
+            options.shrink_cache = false;
         } else {
             std::println(stderr, "error: unknown argument {}", arg);
             return 2;
@@ -213,11 +217,21 @@ int main(int argc, char** argv) {
         const double ms = 1000.0 / static_cast<double>(p.tokens);
         std::println("run {}: {:.2f} tokens/s after a {}-token prompt; per token: GPU busy {:.1f} "
                      "ms, idle {:.1f} ms; CPU waits for the GPU {:.1f} ms, for experts {:.1f} "
-                     "ms; {:.1f} expert misses, {:.1f} empty kernels",
+                     "ms; {:.1f} expert misses, {:.1f} empty kernels, launches {:.1f} ms, cache "
+                     "{:.2f} GB",
                      run + 1, tokens / seconds, prompt_ids.size(), p.gpu_busy_seconds * ms,
                      p.gpu_idle_seconds * ms, p.gpu_wait_seconds * ms, p.expert_wait_seconds * ms,
                      static_cast<double>(p.expert_misses) / static_cast<double>(p.tokens),
-                     static_cast<double>(p.awake_pings) / static_cast<double>(p.tokens));
+                     static_cast<double>(p.awake_pings) / static_cast<double>(p.tokens),
+                     p.launch_seconds * ms, static_cast<double>(r.cache_bytes()) / 1e9);
+        for (const experts::CacheShrink& shrink : r.take_cache_shrinks()) {
+            std::println("  the cache gave {:.2f} GB back at position {}{} and holds {:.2f} GB: "
+                         "launch waits {:.0f}% of the time, {:.0f} MB of swap reads",
+                         static_cast<double>(shrink.bytes) / 1e9, shrink.position,
+                         shrink.prompt ? " (prompt)" : "",
+                         static_cast<double>(shrink.cache_bytes) / 1e9, 100.0 * shrink.launch_share,
+                         static_cast<double>(shrink.swapin_bytes) / 1e6);
+        }
         if (options.prefetch) {
             const experts::StoreStats now = r.store_stats();
             const double n = static_cast<double>(p.tokens);

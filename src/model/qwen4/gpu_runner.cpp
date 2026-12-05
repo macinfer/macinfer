@@ -143,6 +143,11 @@ struct GpuRunner::Impl {
     GpuMatrix head;
     std::unique_ptr<experts::ExpertStore> store;
     ExpertLayout layout;
+    // The memory watch (shrink_cache), and the slots that a shrink keeps.
+    std::optional<experts::CacheWatch> cache_watch;
+    std::size_t min_cache_slots = 0;
+    // When each decode command buffer could start: its commit or the opening of its gate.
+    std::vector<std::pair<std::uint64_t, double>> decode_allowed;
 
     // Scratch values of one token.
     MTL::Buffer* streams = nullptr;
@@ -564,14 +569,26 @@ struct GpuRunner::Impl {
         // The guesses never take the slots that the next step needs.
         store_config.prefetch_reserve = options.prefetch ? config.experts_per_token : 0;
         store_config.max_buffer_bytes = device->info().max_buffer_length / 2;
+        // The pool is made of blocks that shrink() can give back one at a time.
+        store_config.block_bytes =
+            options.cache_block_bytes > 0 ? options.cache_block_bytes : kCacheBlockBytes;
         auto opened = experts::ExpertStore::open(*device, repack, store_config);
         if (!opened) {
             return forward_error(opened);
         }
         store = std::move(*opened);
-        if (store->pool().num_slots() < 2 * sz(config.experts_per_token)) {
+        const std::size_t step = sz(config.experts_per_token);
+        if (store->pool().num_slots() < 2 * step) {
             return fail(ErrorCode::OutOfMemory, "{} expert slots cannot hold two steps' experts",
                         store->pool().num_slots());
+        }
+        // Two steps' experts, the slots that the GPU still reads and those of the next step,
+        // and the slots that the guesses leave free.
+        min_cache_slots =
+            std::max(kMinCacheBlocks * store->pool().slots_per_buffer(),
+                     2 * step + static_cast<std::size_t>(store_config.prefetch_reserve));
+        if (options.shrink_cache) {
+            cache_watch.emplace(options.memory_watch);
         }
         return {};
     }
@@ -1050,6 +1067,7 @@ struct GpuRunner::Impl {
             if (!value) {
                 return std::unexpected(value.error());
             }
+            decode_allowed.emplace_back(*value, metal::host_time_seconds());
             if (auto waited = wait_for(*value); !waited) {
                 return waited;
             }
@@ -1076,6 +1094,7 @@ struct GpuRunner::Impl {
         if (!running) {
             return std::unexpected(running.error());
         }
+        decode_allowed.emplace_back(*running, metal::host_time_seconds());
         for (int l = 0; l < config.num_layers; ++l) {
             MTL::Buffer* table_buffer = product_tables[static_cast<std::size_t>(l) % 2];
             ++gate_value;
@@ -1094,10 +1113,29 @@ struct GpuRunner::Impl {
             }
             fill_products(table_buffer, *slots);
             gate_event->setSignaledValue(gate_value);
+            decode_allowed.emplace_back(*next, metal::host_time_seconds());
             prefetch_guesses(l);
             running = next;
         }
         return wait_for(*running);
+    }
+
+    // The memory watch after a decode token, or after a layer of a prompt pass, where no
+    // command buffer runs. A shrink keeps the slots of a pass's loan on top of the minimum.
+    void observe_memory(double seconds, double launch, bool in_prompt) {
+        if (!cache_watch) {
+            return;
+        }
+        cache_watch->observe(seconds, launch, position, in_prompt,
+                             [&]() -> std::optional<experts::CacheWatch::Freed> {
+                                 const auto freed = store->shrink(queue->completed_value(),
+                                                                  min_cache_slots + loan.count);
+                                 if (!freed) {
+                                     return std::nullopt;
+                                 }
+                                 return experts::CacheWatch::Freed{
+                                     .bytes = *freed, .cache_bytes = store->pool().live_bytes()};
+                             });
     }
 
     Result<std::span<const float>> decode(std::int32_t token) {
@@ -1121,9 +1159,28 @@ struct GpuRunner::Impl {
         if (awake_queue) {
             (void)awake_queue->drain_timings(); // nothing reads the pings' times
         }
+        // The launch waits of the command buffers whose times arrived. A time can arrive after
+        // its token: it counts at the next one, which the watch's window of 16 tokens absorbs.
+        double launch = 0;
+        const auto timings = queue->drain_timings();
+        for (const metal::GpuTiming& timing : timings) {
+            const auto it = std::ranges::find(decode_allowed, timing.value,
+                                              &std::pair<std::uint64_t, double>::first);
+            if (it != decode_allowed.end()) {
+                launch += std::max(0.0, timing.gpu_start_s - it->second);
+            }
+        }
+        if (!timings.empty()) {
+            std::erase_if(decode_allowed, [&](const auto& allowed) {
+                return allowed.first <= timings.back().value;
+            });
+        }
+        profile.launch_seconds += launch;
+        const double token_seconds = seconds_since(token_start);
+        observe_memory(token_seconds, launch, false);
         ++position;
         ++profile.tokens;
-        profile.wall_seconds += seconds_since(token_start);
+        profile.wall_seconds += token_seconds;
         return std::span(static_cast<const float*>(logits->contents()), sz(c.vocab_size));
     }
 
@@ -1871,14 +1928,15 @@ struct GpuRunner::Impl {
     // When each command buffer of the pass could start: its commit, or the opening of its
     // gate. The launch wait runs from there to the GPU's start.
     std::vector<std::pair<std::uint64_t, double>> pass_allowed;
-    void take_pass_timings(const std::vector<metal::GpuTiming>& timings) {
+    double take_pass_timings(const std::vector<metal::GpuTiming>& timings) {
+        double launch = 0;
         for (const metal::GpuTiming& timing : timings) {
             (timing.tag >= kExpertTag ? prompt_profile.expert_gpu_seconds
                                       : prompt_profile.layer_gpu_seconds) += timing.gpu_seconds();
             const auto it = std::ranges::find(pass_allowed, timing.value,
                                               &std::pair<std::uint64_t, double>::first);
             if (it != pass_allowed.end()) {
-                prompt_profile.launch_seconds += std::max(0.0, timing.gpu_start_s - it->second);
+                launch += std::max(0.0, timing.gpu_start_s - it->second);
             }
         }
         if (!timings.empty()) {
@@ -1886,6 +1944,8 @@ struct GpuRunner::Impl {
                 return allowed.first <= timings.back().value;
             });
         }
+        prompt_profile.launch_seconds += launch;
+        return launch;
     }
 
     Status run_pass(std::span<const std::int32_t> tokens) {
@@ -1930,6 +1990,7 @@ struct GpuRunner::Impl {
             }
         }
         prompt_profile.prepare_seconds += seconds_since(pass_start);
+        auto sample_start = pass_start;
         for (int l = 0; l <= c.num_layers; ++l) {
             // The CPU waited for every command buffer before this one, so nothing reads the
             // parameters any more.
@@ -1960,7 +2021,12 @@ struct GpuRunner::Impl {
                     return handed;
                 }
             }
-            take_pass_timings(queue->drain_timings());
+            // The watch sees each layer of a pass as a token: from the end of the layer before
+            // to the end of this layer's hand-off, where no command buffer runs (ADR-078). So a
+            // block can go back in the middle of a long prompt.
+            const double launch = take_pass_timings(queue->drain_timings());
+            observe_memory(seconds_since(sample_start), launch, true);
+            sample_start = Clock::now();
         }
         // The cache policy counts a pass as one token, as the other runners do (ADR-016).
         store->end_token();
@@ -2087,7 +2153,12 @@ std::uint64_t GpuRunner::fixed_bytes() const {
 }
 
 std::uint64_t GpuRunner::cache_bytes() const {
-    return impl_->store->pool().total_bytes();
+    return impl_->store->pool().live_bytes();
+}
+
+std::vector<experts::CacheShrink> GpuRunner::take_cache_shrinks() {
+    return impl_->cache_watch ? impl_->cache_watch->take_shrinks()
+                              : std::vector<experts::CacheShrink>{};
 }
 
 experts::StoreStats GpuRunner::store_stats() const {

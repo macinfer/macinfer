@@ -22,6 +22,15 @@ The output files in tests/fixtures/qwen4/ are small, and the repository keeps th
                              It keeps the inputs and outputs of every layer and of its parts,
                              and the logits of each step
 
+With --real, the script runs layers 0, 1, 3 and 39 of the release in
+models/qwen4-35b-a3b-fp8, one at a time, on the embeddings of the first 2,400 tokens of
+docs/design.md, copied into the 4 streams. 2,400 tokens are more than the indexer's budget of
+2,048, so the sparse attention drops tokens. The script writes the results at 24 positions
+to tests/data/qwen4-35b-a3b-fp8/layers.safetensors. A layer's experts take about 3.2 GB in
+float32. Make sure that no other model process runs first:
+
+    uv run --group fixtures-qwen4 tools/fixtures/make_qwen4_fixtures.py --real
+
 The small model has the parts of Qwen4-35B-A3B at a smaller size: three DeltaNet layers
 and one sparse attention layer, twice, and the n-gram layer at layer 1. Its indexer keeps
 2 groups of 4 tokens, fewer than the prompt has, so the selection matters. The prompt has
@@ -35,7 +44,9 @@ import tempfile
 
 import torch
 from safetensors.torch import load_file, save_file
+from safetensors import safe_open
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
 from transformers.models.qwen4_moe import modeling_qwen4_moe
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -359,13 +370,159 @@ def check_loaded(model, tensors, config):
     print("loaded", len(state), "tensors; the checks passed")
 
 
+REAL_DIR = ROOT / "models" / "qwen4-35b-a3b-fp8"
+REAL_OUT = ROOT / "tests" / "data" / "qwen4-35b-a3b-fp8" / "layers.safetensors"
+REAL_LAYERS = [0, 1, 3, 39]
+REAL_TOKENS = 2400
+REAL_POSITIONS = [0, 1, 2, 3, 4, 5, 6, 7, 63, 64, 511, 1023, 2045, 2046, 2047, 2048, 2049, 2050,
+                  2051, 2100, 2203, 2300, 2398, 2399]
+
+
+class Release:
+    """The release's tensors by name, read from its shards when needed."""
+
+    def __init__(self, folder):
+        index = json.loads((folder / "model.safetensors.index.json").read_text())
+        self.files = {}
+        self.where = index["weight_map"]
+        self.folder = folder
+
+    def file(self, name):
+        shard = self.where[name]
+        if shard not in self.files:
+            self.files[shard] = safe_open(str(self.folder / shard), framework="pt")
+        return self.files[shard]
+
+    def get(self, name):
+        return self.file(name).get_tensor(name)
+
+    def row(self, name, index):
+        return self.file(name).get_slice(name)[index:index + 1]
+
+    def fp8(self, name):
+        """An FP8 matrix decoded as transformers decodes it: code times its block's scale."""
+        codes = self.get(name + ".weight").float()
+        scales = self.get(name + ".weight_scale_inv").float()
+        rows, cols = codes.shape
+        grid_rows, grid_cols = scales.shape
+        block = scales.repeat_interleave(rows // grid_rows, 0).repeat_interleave(cols // grid_cols, 1)
+        return codes * block
+
+
+class NgramRows(torch.nn.Module):
+    """The n-gram table, read row by row from its shards: the whole table would take 82 GB in
+    float32. A row is code times the table's scale, as FP8Embedding computes it."""
+
+    def __init__(self, release, prefix):
+        super().__init__()
+        self.release = release
+        self.prefix = prefix
+        self.shard_rows = release.file(prefix + "shard_0.weight").get_slice(
+            prefix + "shard_0.weight").get_shape()[0]
+        self.scale = release.get(prefix + "weight_scale").float()
+        # The n-gram layer asks the table for the device of its weight.
+        self.register_buffer("weight", torch.empty(0), persistent=False)
+
+    def forward(self, ids):
+        flat = ids.reshape(-1).tolist()
+        rows = [self.release.row(f"{self.prefix}shard_{i // self.shard_rows}.weight",
+                                 i % self.shard_rows)[0].float() * self.scale for i in flat]
+        return torch.stack(rows).reshape(*ids.shape, -1)
+
+
+def load_layer(release, config, index):
+    """One decoder layer with the release's weights. It is built on the meta device first:
+    the n-gram layer would otherwise allocate its whole table, 82 GB in float32."""
+    with torch.device("meta"):
+        layer = modeling_qwen4_moe.Qwen4MoeTextDecoderLayer(config, index)
+    prefix = f"{PREFIX}layers.{index}."
+    if layer.ple is not None:
+        layer.ple.ple_embedding.ngram_embedding = NgramRows(
+            release, prefix + "ple.ple_embedding.ngram_embedding.")
+    inter = config.moe_intermediate_size
+    state = {}
+    for name, value in layer.state_dict().items():
+        if name == "mlp.experts.gate_up_proj":
+            state[name] = torch.stack([
+                torch.cat([release.fp8(f"{prefix}mlp.experts.{e}.gate_proj"),
+                           release.fp8(f"{prefix}mlp.experts.{e}.up_proj")])
+                for e in range(config.num_experts)])
+            assert state[name].shape[1] == 2 * inter
+        elif name == "mlp.experts.down_proj":
+            state[name] = torch.stack([release.fp8(f"{prefix}mlp.experts.{e}.down_proj")
+                                       for e in range(config.num_experts)])
+        else:
+            stored = release.get(prefix + name)
+            state[name] = stored if stored.dtype == torch.int64 else stored.float()
+        assert state[name].shape == value.shape, name
+    layer.load_state_dict(state, strict=True, assign=True)
+    return layer.eval()
+
+
+def make_real():
+    from tokenizers import Tokenizer
+
+    release_config = json.loads((REAL_DIR / "config.json").read_text())
+    config = Qwen4MoeTextConfig(**release_config["text_config"])
+    config._attn_implementation = "eager"
+    release = Release(REAL_DIR)
+    tokenizer = Tokenizer.from_file(str(REAL_DIR / "tokenizer-compat" / "tokenizer.json"))
+    text = (ROOT / "docs" / "design.md").read_text()
+    tokens = tokenizer.encode(text, add_special_tokens=False).ids[:REAL_TOKENS]
+    assert len(tokens) == REAL_TOKENS
+    ids = torch.tensor([tokens])
+
+    embed = release.get(PREFIX + "embed_tokens.weight")[ids[0]].float()[None]
+    streams = embed.repeat(1, 1, config.hc_count)
+    positions = torch.arange(REAL_TOKENS).view(1, 1, -1).expand(3, 1, -1)
+    rope = modeling_qwen4_moe.Qwen4MoeTextRotaryEmbedding(config)
+    position_embeddings = rope(streams, positions)
+    mask = create_compression_mask(config=config, inputs_embeds=embed, attention_mask=None,
+                                   cache=None)
+    conv_mask = create_recurrent_attention_mask(config=config, inputs_embeds=embed,
+                                                attention_mask=None, cache=None)
+
+    picked = torch.tensor(REAL_POSITIONS)
+    out = {"tokens": torch.tensor(tokens, dtype=torch.int32),
+           "positions": picked.to(torch.int32)}
+    for index in REAL_LAYERS:
+        layer = load_layer(release, config, index)
+        parts = {}
+        hooks = [
+            layer.attn_hyper_connection.register_forward_hook(
+                lambda m, a, o: parts.__setitem__("attn_mix", o[0])),
+            layer.mlp.register_forward_hook(lambda m, a, o: parts.__setitem__("mlp", o)),
+        ]
+        attention = layer.linear_attn if layer.layer_type == "linear_attention" else layer.self_attn
+        hooks.append(attention.register_forward_hook(
+            lambda m, a, o: parts.__setitem__("attn", o[0] if isinstance(o, tuple) else o)))
+        with torch.no_grad():
+            result = layer(streams, position_embeddings=position_embeddings, attention_mask=mask,
+                           conv_mask=conv_mask, cache=None, ple_input_ids=ids)
+        for hook in hooks:
+            hook.remove()
+        out[f"layer{index}.out"] = result[0, picked].contiguous()
+        for name, value in parts.items():
+            out[f"layer{index}.{name}"] = value[0, picked].float().contiguous()
+        print("layer", index, "done")
+        del layer
+    REAL_OUT.parent.mkdir(parents=True, exist_ok=True)
+    save_file(out, str(REAL_OUT))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.parse_args()
+    parser.add_argument("--real", action="store_true",
+                        help="run layers of the release instead of the small model")
+    args = parser.parse_args()
     torch.set_num_threads(4)
     deterministic_topk()
-    make_small()
-    print("wrote", OUT)
+    if args.real:
+        make_real()
+        print("wrote", REAL_OUT)
+    else:
+        make_small()
+        print("wrote", OUT)
 
 
 if __name__ == "__main__":

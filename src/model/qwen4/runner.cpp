@@ -107,6 +107,9 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     gpu.cache_bytes = options.cache_bytes;
     gpu.max_context = options.max_context;
     gpu.prefetch = options.prefetch;
+    if (options.prompt_pass_tokens > 0) {
+        gpu.prompt_pass_tokens = options.prompt_pass_tokens;
+    }
     auto runner = GpuRunner::open(model_dir, gpu);
     if (!runner) {
         return forward_error(runner);
@@ -120,24 +123,24 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
             if (tokens.empty()) {
                 return fail(ErrorCode::InvalidArgument, "a model step needs at least one token");
             }
-            std::span<const float> logits;
-            for (const std::int32_t token : tokens) {
-                auto decoded = owned->runner->decode(token);
-                if (!decoded) {
-                    return forward_error(decoded);
-                }
-                logits = *decoded;
+            auto read = tokens.size() == 1 ? owned->runner->decode(tokens[0])
+                                           : owned->runner->prompt(tokens);
+            if (!read) {
+                return forward_error(read);
             }
-            owned->logits.assign(logits.begin(), logits.end());
+            owned->logits.assign(read->begin(), read->end());
             keep_top_k(owned->logits, owned->top_k);
             return std::span<const float>(owned->logits);
         },
         .reset = [owned] { owned->runner->reset(); },
         .description = std::format(
             "GPU runner: {:.2f} GB of fixed weights, {:.2f} GB of expert cache, caches for {} "
-            "positions, prompt token by token",
+            "positions, {}",
             static_cast<double>(r.fixed_bytes()) / 1e9, static_cast<double>(r.cache_bytes()) / 1e9,
-            r.max_context()),
+            r.max_context(),
+            gpu.prompt_pass_tokens > 1
+                ? std::format("prompt in passes of up to {} tokens", gpu.prompt_pass_tokens)
+                : std::string("prompt token by token")),
         .stats =
             [owned] {
                 const auto s = owned->runner->store_stats();

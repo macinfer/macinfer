@@ -172,7 +172,8 @@ void print_usage() {
                  "For Qwen 4, --effort is xhigh, high (the default), low or off. chat, generate "
                  "and chat-prompt run it.\nIt samples with temperature 1, top-p 0.95 and --top-k "
                  "20, or temperature 0.7 and top-p 0.8 with\n--effort off, as its model card "
-                 "says. It reads the prompt one token at a time for now.\n"
+                 "says. It reads a prompt in passes of up to 2048\ntokens; --prefill-chunk 1 "
+                 "reads it token by token.\n"
                  "When RAM is short, the expert cache of DeepSeek-V4 and Inkling-2-Mini gives "
                  "memory back to other apps;\n--fixed-cache keeps its size.\n"
                  "--cache-bonus B (DeepSeek-V4) prefers experts in the cache when the router's "
@@ -1332,9 +1333,9 @@ struct Qwen4Setup {
     std::uint64_t seed = 0;
 };
 
-constexpr std::array<std::string_view, 9> kQwen4WithValue = {
+constexpr std::array<std::string_view, 10> kQwen4WithValue = {
     "--system", "--effort", "--max-tokens", "--temperature", "--top-p",
-    "--top-k",  "--seed",   "--context",    "--cache-gb"};
+    "--top-k",  "--seed",   "--context",    "--cache-gb",    "--prefill-chunk"};
 
 std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
                                       const std::filesystem::path& dir, double default_context,
@@ -1354,8 +1355,11 @@ std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
     const auto context = number_flag(args, "--context", default_context, 1, true);
     // Without --cache-gb the expert cache fills what is left of the GPU's working set.
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    // The most tokens per prompt pass: 0 means the runner's default, 1 token by token.
+    const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 0, true);
     const auto seed = seed_flag(args);
-    if (!max_tokens || !temperature || !top_p || !top_k || !context || !cache_gb || !seed) {
+    if (!max_tokens || !temperature || !top_p || !top_k || !context || !cache_gb ||
+        !prefill_chunk || !seed) {
         return std::nullopt;
     }
     auto generation_config = generate::load_generation_config(dir / "generation_config.json");
@@ -1370,6 +1374,7 @@ std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
     setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
     // Greedy decoding needs no cut.
     setup.runner.top_k = *temperature > 0 ? static_cast<int>(*top_k) : 0;
+    setup.runner.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
     setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
     setup.generate.stop_tokens = generation_config->stop_tokens;
     setup.generate.sampling = {.temperature = static_cast<float>(*temperature),

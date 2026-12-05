@@ -2,9 +2,10 @@
 // 11).
 //
 // open_runner() returns a generate::ModelStep around the GPU runner (gpu_runner.hpp): the
-// function that reads tokens and returns the logits of the last one. The GPU runner reads one
-// token at a time, so a prompt of N tokens takes N decode steps. Each call goes on from the
-// position where the last one stopped, so a chat feeds only the tokens of each new turn.
+// function that reads tokens and returns the logits of the last one. A call with several
+// tokens reads them in prompt passes, each layer for all of them at once (GpuRunner::prompt).
+// Each call goes on from the position where the last one stopped, so a chat feeds only the
+// tokens of each new turn.
 //
 // Top-k. Qwen 4's generation_config.json samples from the 20 most likely tokens, and then by
 // top-p. The shared sampler has temperature and top-p only. So with top_k the step gives the
@@ -33,6 +34,7 @@ struct RunnerOptions {
     std::uint64_t cache_bytes = 0;   // the expert cache; 0: the GPU runner's default
     bool prefetch = true;            // guessed expert reads (GpuRunnerOptions::prefetch)
     int top_k = 0;                   // keep the top_k most likely tokens; 0: all
+    int prompt_pass_tokens = 0;      // the most tokens per prompt pass; 0: the default, 1: none
 };
 
 struct Runner {

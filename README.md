@@ -79,6 +79,8 @@ macinfer rm gpt-oss-20b
 
 `macinfer rm` asks before it deletes. In a script, add `--yes`. It deletes only folders inside the models folder, and only folders that hold a model ([ADR-088](docs/adr/ADR-088-model-folders-on-the-ssd.md)).
 
+Release 0.2.0 does not have `macinfer rm` or these columns of `macinfer models`. Builds from the `main` branch have them.
+
 ## Benchmark your Mac
 
 `macinfer bench` does the same work on every Mac: it reads a fixed prompt of 1,024 gpt-oss tokens, then writes 256 tokens with greedy sampling. It prints the prompt and decode speeds and one summary line. Close other apps and use the power adapter before you run it:

@@ -134,7 +134,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="why">
       <div class="section-head">
         <h2>Why MacInfer</h2>
-        <p>General-purpose local engines work best when the model fits in unified RAM, and many run their own quantized builds. MacInfer is built for mixture-of-experts models that are larger than RAM on Apple silicon. Each row links to the decision records that measured it.</p>
+        <p>MacInfer runs large open models on your Mac. You pay nothing per token, and your prompts never leave your computer. Here is the list of current features.</p>
       </div>
 
       <div class="table-wrap">
@@ -156,6 +156,11 @@ curl http://127.0.0.1:8740/v1/messages \
               <td>Official checkpoint weights</td>
               <td><span class="o-ok">Runs MXFP4, NVFP4, MXFP8, FP8, and BF16 untouched. The repack never changes a value.</span></td>
               <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-046-v4-expert-repack.md" data-repo-path="blob/main/docs/adr/ADR-046-v4-expert-repack.md" target="_blank" rel="noopener">ADR-046</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-068-inkling-2-mini-expert-repack.md" data-repo-path="blob/main/docs/adr/ADR-068-inkling-2-mini-expert-repack.md" target="_blank" rel="noopener">ADR-068</a></td>
+            </tr>
+            <tr>
+              <td>Your data stays on your Mac</td>
+              <td><span class="o-ok">No account and no telemetry. The local server accepts connections only from this Mac, and only the model download uses the network.</span></td>
+              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-062-macinfer-serve.md" data-repo-path="blob/main/docs/adr/ADR-062-macinfer-serve.md" target="_blank" rel="noopener">ADR-062</a></td>
             </tr>
             <tr>
               <td>Busy Mac under memory pressure</td>

@@ -70,7 +70,7 @@ curl http://127.0.0.1:8740/v1/messages \
   -H "x-api-key: $(head -n 1 ~/.macinfer-key)" \
   -d '{
     "model": "inkling-2-mini",
-    "max_tokens": 256,
+    "max_tokens": 1024,
     "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'
 ```
@@ -83,7 +83,7 @@ curl http://127.0.0.1:8740/v1/chat/completions \
   -H "authorization: Bearer $(head -n 1 ~/.macinfer-key)" \
   -d '{
     "model": "inkling-2-mini",
-    "max_completion_tokens": 256,
+    "max_completion_tokens": 1024,
     "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'
 ```

@@ -1423,6 +1423,9 @@ std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
     setup.seed = *seed;
     setup.runner.max_context = static_cast<std::int64_t>(*context);
     setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    // When RAM is short, the expert cache gives blocks back to macOS, unless --fixed-cache
+    // keeps its size. chat and generate accept the flag, so it must reach the runner.
+    setup.runner.shrink_cache = !has_flag(args, "--fixed-cache");
     // Greedy decoding needs no cut.
     setup.runner.top_k = *temperature > 0 ? static_cast<int>(*top_k) : 0;
     setup.runner.prompt_pass_tokens = static_cast<int>(*prefill_chunk);

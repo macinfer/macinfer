@@ -100,6 +100,8 @@ add_executable(macinfer_tests
   model/qwen4_layer_test.cpp
   model/qwen4_model_test.cpp
   model/qwen4_repack_test.cpp
+  model/qwen4_gpu_test.cpp
+  model/qwen4_real_gpu_test.cpp
   model/qwen4_real_model_test.cpp
   model/qwen4_real_layer_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp

@@ -17,6 +17,7 @@ The parts of a layer share one header, `layer.hpp`, and each has its own source 
 - `layer`: one decoder layer
 - `weights`: reads the weights from the checkpoint or from a repack, and has the repack's spec. The repack writes the n-gram table into its own file, `ngram.safetensors`.
 - `model`: the whole model: the embedding, the layers, the last mix and the output head
+- `gpu_runner`: decode on the GPU with the kernels of `src/kernels/qwen4_*.h`, from a repack: the dense weights in GPU memory, the experts streamed through the shared expert store, and the n-gram rows read from `ngram.safetensors`
 
 The engine runs the text model only. The vision tower (`model.visual.*`) and the multi-token prediction layer (`mtp.*`) stay in the checkpoint.
 

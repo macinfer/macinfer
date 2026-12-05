@@ -29,8 +29,9 @@ jobs:
 
       - name: List changed files
         id: diff
-        # Documentation is Markdown, docs/ and the project page in site/. Any other file, or a
-        # diff that fails (for example the first push of a branch), runs the full CI.
+        # Documentation is Markdown, docs/, the project page in site/ and the issue forms in
+        # .github/ISSUE_TEMPLATE/. Any other file, or a diff that fails (for example the first
+        # push of a branch), runs the full CI.
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -40,7 +41,7 @@ jobs:
             code=false
             while IFS= read -r file; do
               case "$file" in
-                "" | *.md | docs/* | site/*) ;;
+                "" | *.md | docs/* | site/* | .github/ISSUE_TEMPLATE/*) ;;
                 *) code=true ;;
               esac
             done <<< "$files"

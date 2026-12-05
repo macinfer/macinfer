@@ -11,7 +11,8 @@
 //   macinfer generate <model_dir> <prompt> [options] text for one prompt (options: see usage)
 //   macinfer chat <model_dir> [options]             a conversation with DeepSeek-V4, Inkling
 //                                                   or Qwen 4
-//   macinfer serve [<model_dir>] [options]          the Anthropic Messages API for DeepSeek-V4
+//   macinfer serve [<model_dir>] [options]          the Anthropic Messages API for DeepSeek-V4,
+//                                                   Inkling or Qwen 4
 //   macinfer models [--dir <models_dir>] [--json]   the model families and the model folders
 //   macinfer pull [<model>] [options]               a model from Hugging Face, checked and repacked
 //   macinfer bench <model_dir> [--json]             the same fixed run on every Mac (ADR-086)
@@ -87,7 +88,9 @@
 #include "profile/profile.hpp"
 #include "server/catalog.hpp"
 #include "server/inkling2/serve.hpp"
+#include "server/qwen4/format.hpp"
 #include "server/serve.hpp"
+#include "server/shared/serve.hpp"
 #include "tokenizer/bpe.hpp"
 #include "tokenizer/chat_format.hpp"
 #include "tokenizer/deepseek_chat.hpp"
@@ -181,9 +184,12 @@ void print_usage() {
                  "run. The default is 0.32; --cache-bonus 0 gives the exact model.\n"
                  "serve <folder> of Inkling-2-Mini serves it with --context 65536, --checkpoints 3 "
                  "and --park-mb 2048 by\ndefault. A checkpoint takes about 172 MB, and the "
-                 "automatic cache leaves that RAM free. It has no\n--cache-bonus or --trace. One "
-                 "server runs one model family: the folder picks it, and without a folder\nthe "
-                 "server is DeepSeek-V4's.\n"
+                 "automatic cache leaves that RAM free. It has no\n--cache-bonus or --trace.\n"
+                 "serve <folder> of Qwen 4 serves it with --context 65536 by default. A "
+                 "checkpoint takes about 66 MB.\nIt samples with temperature 1, top-p 0.95 and "
+                 "--top-k 20 unless a request gives its own values.\nIt has no --cache-bonus or "
+                 "--trace. One server runs one model family: the folder picks it, and\nwithout a "
+                 "folder the server is DeepSeek-V4's.\n"
                  "models lists the model families that serve runs, whether each thinks by "
                  "default, its efforts and\ndefault context, and the model folders in --dir (or "
                  "$MACINFER_MODELS_DIR, or ~/.macinfer/models): the\nfamily of each, whether "
@@ -1946,6 +1952,7 @@ int cmd_pull(const std::vector<std::string>& args) {
 // of each load, and the request of a load can change the cache size, the cache bonus and the
 // context.
 int cmd_serve_inkling2(const std::vector<std::string>& args);
+int cmd_serve_qwen4(const std::vector<std::string>& args);
 
 int cmd_serve(const std::vector<std::string>& given) {
     std::vector<std::string> args = given;
@@ -1956,9 +1963,13 @@ int cmd_serve(const std::vector<std::string>& given) {
     if (!dir.empty() && model_family(dir) == Family::Inkling2) {
         return cmd_serve_inkling2(args);
     }
+    if (!dir.empty() && model_family(dir) == Family::Qwen4) {
+        return cmd_serve_qwen4(args);
+    }
     if (!dir.empty() && model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
-                     "error: serve runs DeepSeek-V4 and Inkling-2-Mini; {} is a folder of neither",
+                     "error: serve runs DeepSeek-V4, Inkling-2-Mini and Qwen 4; {} is a folder of "
+                     "none of them",
                      dir.string());
         return 2;
     }
@@ -2268,6 +2279,198 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
         std::println(stderr,
                      "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, and the "
                      "control API under /macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
+                     bound, options.http.api_key.empty() ? "no API key" : "an API key");
+    });
+    if (!served) {
+        return report(served.error());
+    }
+    std::println(stderr, "Stopped.");
+    return 0;
+}
+
+// The name of the folder for the slots of a model, as slot_key() names DeepSeek-V4's: the
+// family's name and a hash. A new config.json, or a new size or time of a repack file, gives a
+// new name. Each family names its own repack files. inkling2_slot_key() above is the same rule
+// for Inkling-2-Mini, and it can move to this helper in its own change.
+std::string repack_slot_key(const std::filesystem::path& dir, std::string_view family,
+                            std::span<const char* const> repack_files) {
+    std::uint64_t hash = 14695981039346656037ULL; // FNV-1a
+    const auto mix = [&](std::span<const std::byte> bytes) {
+        for (const std::byte byte : bytes) {
+            hash = (hash ^ static_cast<std::uint8_t>(byte)) * 1099511628211ULL;
+        }
+    };
+    const auto mix_word = [&](std::uint64_t value) { mix(std::as_bytes(std::span(&value, 1))); };
+    mix_word(generate::StateSlots::kFormatVersion);
+    std::ifstream config(dir / "config.json", std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(config), {}};
+    mix(std::as_bytes(std::span(text)));
+    for (const char* name : repack_files) {
+        const auto path = dir / "macinfer" / name;
+        std::error_code error;
+        mix_word(std::filesystem::file_size(path, error));
+        const auto time = std::filesystem::last_write_time(path, error);
+        mix_word(static_cast<std::uint64_t>(time.time_since_epoch().count()));
+    }
+    return std::format("{}-{:016x}", family, hash);
+}
+
+// The Anthropic Messages API for Qwen 4 on 127.0.0.1, on the shared server
+// (server/shared/serve.hpp) with the Qwen 4 format (server/qwen4/format.hpp). It has the same
+// API and control API as the servers of DeepSeek-V4 and Inkling-2-Mini. One server runs one
+// model family, so the model folder comes first, and POST /macinfer/v1/model loads only Qwen 4
+// folders.
+//
+// A copy of the rolling state takes about 66 MB: the DeltaNet and convolution states of 30
+// layers and the n-gram context. The attention caches are the entries, which a parked
+// conversation keeps as far as they are written. The automatic expert cache leaves room for
+// the checkpoints and the parked conversation, as for Inkling-2-Mini (ADR-077).
+int cmd_serve_qwen4(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    static constexpr std::array<std::string_view, 13> kWithValue = {
+        "--port",    "--api-key-file", "--temperature",  "--top-p",       "--top-k",
+        "--seed",    "--context",      "--cache-gb",     "--checkpoints", "--park-mb",
+        "--slot-gb", "--slot-dir",     "--prefill-chunk"};
+    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--fixed-cache",
+                                                               "--exit-with-stdin"};
+    const auto positional = positional_args(args, kWithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: serve takes one model folder first, and no text; got \"{}\"",
+                     positional->front());
+        return 2;
+    }
+    // generation_config.json gives temperature 1, top-p 0.95 and top-k 20. A request can give
+    // its own temperature and top-p, for example the model card's 0.7 and 0.8 for the effort
+    // off. The top-k cut is the runner's, so it is the same for every request.
+    const auto temperature = number_flag(args, "--temperature", 1.0, 0, true);
+    const auto top_p = number_flag(args, "--top-p", 0.95);
+    const auto top_k = number_flag(args, "--top-k", 20, 0, true);
+    const auto seed = seed_flag(args);
+    const auto context = number_flag(args, "--context", serve_context(Family::Qwen4), 1, true);
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    // 0 means the runner's own default.
+    const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 0, true);
+    const auto port = number_flag(args, "--port", 8740, 1, true);
+    const auto checkpoints = number_flag(args, "--checkpoints", 4, 0, true);
+    const auto park_mb = number_flag(args, "--park-mb", 1024, 0, true);
+    const auto slot_gb = number_flag(args, "--slot-gb", 8, 0, true);
+    if (!temperature || !top_p || !top_k || !seed || !context || !cache_gb || !prefill_chunk ||
+        !port || *port > 65535 || !checkpoints || !park_mb || !slot_gb) {
+        if (port && *port > 65535) {
+            std::println(stderr, "error: --port is at most 65535");
+        }
+        return 2;
+    }
+    qwen4::RunnerOptions runner_flags;
+    runner_flags.max_context = static_cast<std::int64_t>(*context);
+    runner_flags.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    runner_flags.top_k = static_cast<int>(*top_k);
+    runner_flags.shrink_cache = !has_flag(args, "--fixed-cache");
+    runner_flags.prefetch = !has_flag(args, "--no-prefetch");
+    runner_flags.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
+    // The checkpoints, and one more copy while a conversation goes aside.
+    runner_flags.rolling_copies = static_cast<std::size_t>(*checkpoints) + 1;
+    runner_flags.host_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
+
+    server::shared::ServeOptions options;
+    options.http.port = static_cast<int>(*port);
+    options.http.family = "qwen4";
+    options.http.sampling = {.temperature = static_cast<float>(*temperature),
+                             .top_p = static_cast<float>(*top_p),
+                             .seed = *seed};
+    options.exit_with_stdin = has_flag(args, "--exit-with-stdin");
+    if (auto key_file = flag_value(args, "--api-key-file")) {
+        auto key = first_line(*key_file);
+        if (!key || key->empty()) {
+            std::println(stderr, "error: --api-key-file: no key in {}", *key_file);
+            return 2;
+        }
+        options.http.api_key = *key;
+    }
+
+    // What every load shares: the engine's options, and the folder of all slot folders.
+    server::shared::EngineOptions engine;
+    engine.max_checkpoints = static_cast<std::size_t>(*checkpoints);
+    engine.max_park_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
+    engine.max_slot_bytes = static_cast<std::uint64_t>(*slot_gb * 1e9);
+    engine.note = [](std::string_view line) { std::println(stderr, "{}", line); };
+    std::filesystem::path slot_root;
+    if (auto chosen = flag_value(args, "--slot-dir")) {
+        slot_root = *chosen;
+    } else if (const char* home = std::getenv("HOME"); home != nullptr) {
+        slot_root = std::filesystem::path(home) / "Library" / "Caches" / "macinfer" / "slots";
+    }
+    const auto format = server::qwen4::qwen4_format();
+
+    // Runs on the model host's load thread (server/shared/control.hpp).
+    const auto open_model =
+        [runner_flags, engine, slot_root, format](
+            const server::shared::ModelRequest& request) -> Result<server::shared::LoadedModel> {
+        const std::filesystem::path model_dir = request.path;
+        if (model_family(model_dir) != Family::Qwen4) {
+            return fail(ErrorCode::Unsupported,
+                        "this server runs Qwen 4; {} is not a Qwen 4 folder. Start another "
+                        "server for another model family",
+                        model_dir.string());
+        }
+        qwen4::RunnerOptions runner = runner_flags;
+        if (request.cache_gb) {
+            runner.cache_bytes = static_cast<std::uint64_t>(*request.cache_gb * kGB);
+        }
+        if (request.context) {
+            runner.max_context = *request.context;
+        }
+        auto tokenizer = tokenizer::BpeTokenizer::load(qwen4::tokenizer_path(model_dir));
+        if (!tokenizer) {
+            return forward_error(tokenizer);
+        }
+        std::println(stderr, "Loading {} into memory...", model_dir.string());
+        auto model = qwen4::open_runner(model_dir, runner);
+        if (!model) {
+            return forward_error(model);
+        }
+        std::println(stderr, "{}", model->description);
+        server::shared::LoadedModel loaded;
+        loaded.model = {.decode = model->step,
+                        .state = model->state,
+                        .reset = model->reset,
+                        .max_context = model->max_context,
+                        .cache = [use = model->cache_use] {
+                            const qwen4::CacheUse now = use();
+                            return server::CacheCounters{
+                                .bytes = now.bytes, .hits = now.hits, .misses = now.misses};
+                        }};
+        loaded.engine = engine;
+        if (engine.max_slot_bytes > 0 && !slot_root.empty()) {
+            static constexpr std::array<const char*, 4> kRepackFiles = {
+                "experts.bin", "experts.json", "fixed.safetensors", "ngram.safetensors"};
+            loaded.engine.slot_folder =
+                slot_root / repack_slot_key(model_dir, "qwen4", kRepackFiles);
+        }
+        loaded.tokenizer = std::make_shared<const tokenizer::BpeTokenizer>(std::move(*tokenizer));
+        loaded.format = format;
+        std::error_code error;
+        loaded.path = std::filesystem::absolute(model_dir, error).lexically_normal();
+        loaded.name = loaded.path.filename().empty() ? loaded.path.parent_path().filename()
+                                                     : loaded.path.filename();
+        return loaded;
+    };
+    server::shared::Loader loader = [open_model](const server::shared::ModelRequest& request) {
+        auto loaded = open_model(request);
+        if (!loaded) {
+            std::println(stderr, "error: the model did not load: {}", loaded.error().describe());
+        }
+        return loaded;
+    };
+
+    const server::shared::ModelRequest first{.path = dir};
+    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
+        std::println(stderr,
+                     "Serving Qwen 4 on http://127.0.0.1:{}: POST /v1/messages, and the control "
+                     "API under /macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key");
     });
     if (!served) {

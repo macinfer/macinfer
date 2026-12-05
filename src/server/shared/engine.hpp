@@ -93,6 +93,9 @@ struct JobRequest {
     int max_new_tokens = 1;
     sampler::SamplerConfig sampling;
     std::unique_ptr<OutputParser> parser; // the format's parser for this answer, with its stops
+    // Chat Completions' tool_choice none (ADR-089): false ends the answer where the model
+    // starts a call, and the call goes to no client. A named function is the parser's part.
+    bool tool_calls = true;
 };
 
 // What the engine reports about a job, in this order: Started, then text and tool calls, then

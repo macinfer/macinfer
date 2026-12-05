@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "server/anthropic.hpp"
+#include "server/openai.hpp"
 #include "tokenizer/chat_format.hpp"
 
 namespace macinfer::server::shared {
@@ -54,6 +55,13 @@ struct MessagesRequest {
     // For each message, the key of the answer that this server wrote, if the client sent back
     // one of its own answers (server::answer_key()). Empty for the other messages.
     std::vector<std::string> answer_keys;
+    // Chat Completions (ADR-089): an OpenAI client often sends an answer back without its
+    // reasoning. prompt_tokens() then also finds the server's answer by its text and calls,
+    // where the prompt before it is the prompt that the model answered.
+    bool find_answers_by_text = false;
+    // Chat Completions' tool_choice. The Messages API leaves it at Auto. The format's parser
+    // writes the opening of a named function's call (OutputParser::instead_of).
+    ToolChoice tool_choice;
 };
 
 // `format` writes the spec of a tool that a tool result refers to.

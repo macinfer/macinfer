@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <format>
 
 #include "metal/foundation.hpp"
@@ -319,15 +320,38 @@ void Engine::serve(Job& job) {
     std::string stop_reason = "max_tokens";
     std::string stop_sequence;
     bool done = false;
+    // The tokens that the parser writes in place of sampled ones: the opening of a named
+    // function's call (OutputParser::instead_of).
+    std::deque<std::int32_t> forced;
+    // tool_choice none: the answer stopped where the model started a call.
+    bool call_cut = false;
     for (int n = 0; n < request.max_new_tokens && !job.cancelled; ++n) {
-        auto token = sampler.sample(logits);
-        if (!token) {
-            return fail(job, api_error(token.error().describe()));
+        std::int32_t token = 0;
+        if (forced.empty()) {
+            auto sampled = sampler.sample(logits);
+            if (!sampled) {
+                return fail(job, api_error(sampled.error().describe()));
+            }
+            const auto instead = parser->instead_of(*sampled);
+            forced.assign(instead.begin(), instead.end());
+            if (forced.empty()) {
+                forced.push_back(*sampled);
+            }
         }
-        generated.push_back(*token);
-        auto step = parser->push(*token);
+        token = forced.front();
+        forced.pop_front();
+        generated.push_back(token);
+        auto step = parser->push(token);
         if (!step) {
             return fail(job, api_error(step.error().describe()));
+        }
+        if (!request.tool_calls && step->call_started) {
+            // No text of the call has gone out, and none will.
+            send(*step);
+            done = true;
+            call_cut = true;
+            stop_reason = "end_turn";
+            break;
         }
         send(*step);
         progress(generated.size(), generated.size() - 1);
@@ -344,7 +368,7 @@ void Engine::serve(Job& job) {
             static_cast<std::int64_t>(prefix_.tokens().size()) + 1 >= max_context_) {
             break;
         }
-        auto decoded = prefix_.decode(*token);
+        auto decoded = prefix_.decode(token);
         if (!decoded) {
             return fail(job, api_error("decoding failed: " + decoded.error().describe()));
         }
@@ -353,7 +377,7 @@ void Engine::serve(Job& job) {
     if (job.cancelled) {
         return; // run() sends the end, if anybody reads it
     }
-    if (!done) {
+    if (!done && !call_cut) {
         send(parser->finish());
     }
     if (parser->malformed_tool_calls() && note_) {
@@ -361,28 +385,36 @@ void Engine::serve(Job& job) {
                           "client does not see it",
                           request.message_id));
     }
-    end(job, {.kind = Update::Kind::Finished,
-              .output_tokens = static_cast<std::int64_t>(generated.size()),
-              .stop_reason = stop_reason,
-              .stop_sequence = stop_sequence});
+    const Update finished{.kind = Update::Kind::Finished,
+                          .output_tokens = static_cast<std::int64_t>(generated.size()),
+                          .stop_reason = stop_reason,
+                          .stop_sequence = stop_sequence};
 
     // 4. The answer's tokens, as the client's copy of it renders: a turn that stopped early
     // gets the tokens that close it in the template's form (OutputParser::answer_body).
     // An answer cut at a stop sequence is not kept: the client's copy lacks the sequence that
-    // the model wrote. A kept answer also gets a checkpoint at its end, where the client's
-    // next message starts.
-    if (!stop_sequence.empty()) {
-        return;
+    // the model wrote. Nor is an answer cut where a call started (tool_choice none). The
+    // tokens go into the answer memory before the end goes out: a client can send its next
+    // request as soon as it reads the end, and that request must find them (ADR-089).
+    const bool keep = stop_sequence.empty() && !call_cut;
+    if (keep) {
+        std::vector<std::int32_t> body = parser->answer_body(generated, done);
+        tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
+                                    .content = parser->answer(),
+                                    .thinking = parser->reasoning(),
+                                    .tool_calls = parser->tool_calls()};
+        TokenHash prompt_hash;
+        const std::size_t repeated = std::min(parser->prompt_tokens_in_body(), prompt.size());
+        prompt_hash.add(prompt.first(prompt.size() - repeated));
+        answers_.remember(request.message_id, canonical_answer(turn), std::move(body),
+                          visible_answer(turn), prompt_hash.value());
     }
-    if (prefix_.tokens().size() > prompt.size()) {
+    end(job, finished);
+    // A kept answer also gets a checkpoint at its end, where the client's next message
+    // starts. The next job waits for this one, so the copy can follow the end.
+    if (keep && prefix_.tokens().size() > prompt.size()) {
         prefix_.checkpoint();
     }
-    std::vector<std::int32_t> body = parser->answer_body(generated, done);
-    tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
-                                .content = parser->answer(),
-                                .thinking = parser->reasoning(),
-                                .tool_calls = parser->tool_calls()};
-    answers_.remember(request.message_id, canonical_answer(turn), std::move(body));
 }
 
 } // namespace macinfer::server::shared

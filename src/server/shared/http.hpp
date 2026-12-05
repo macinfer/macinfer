@@ -28,6 +28,12 @@
 // A request to /v1/messages while a model loads waits for the load. Without a model it gets
 // 503.
 //
+// POST /v1/chat/completions (ADR-089) takes the OpenAI Chat Completions API through the same
+// steps: server/openai.hpp reads the request, the format's chat_request() maps it to the
+// request of the Messages API, and the job streams as chat.completion.chunk events. Its errors
+// have the OpenAI shape. GET /v1/models lists the model with the fields of both APIs
+// (status.hpp).
+//
 // Checks: the server listens on 127.0.0.1. A web page can still send requests to it from a
 // browser on this Mac, so a request with an Origin header is refused, and so is a Host other
 // than 127.0.0.1 or localhost (a DNS name that a page points at 127.0.0.1).
@@ -38,7 +44,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/error.hpp"
@@ -84,8 +93,23 @@ public:
     int port() const { return port_; }
 
 private:
+    // Makes a route's request with the loaded model's format.
+    using RequestMaker =
+        std::function<std::expected<MessagesRequest, ApiError>(const ChatFormat& format)>;
+    struct Submitted {
+        std::shared_ptr<Job> job;
+        MessagesRequest request;
+    };
+
     void routes();
     void control_routes();
+    // Under a lease on the model: makes the request, checks it, makes the prompt tokens and
+    // the parser, and puts the job in the engine's queue. A request with max_tokens 0 can run
+    // to the end of the context. Without a seed, the job gets the server's seed plus the
+    // request's number. The errors: 503 without a model, 400 for a request that the format
+    // refuses or a prompt that does not fit, 529 for a full queue.
+    std::expected<Submitted, ApiError> submit(const RequestMaker& make,
+                                              std::optional<std::uint64_t> seed);
 
     ModelHost& host_;
     StatusBoard& status_;

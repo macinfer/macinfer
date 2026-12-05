@@ -2,6 +2,7 @@
 // `macinfer serve`).
 #include "server/shared/control.hpp"
 
+#include <chrono>
 #include <format>
 #include <nlohmann/json.hpp>
 
@@ -205,7 +206,12 @@ void ModelHost::run_load(ModelRequest request) {
                                                    std::move(loaded->engine));
         session_ = std::move(session);
         last_ = request;
-        status_.update([](ServerStatus& s) { s.phase = ModelPhase::Loaded; });
+        status_.update([](ServerStatus& s) {
+            s.phase = ModelPhase::Loaded;
+            s.loaded_at = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+        });
     } else {
         const std::string error = loaded ? std::string() : loaded.error().describe();
         status_.update([&](ServerStatus& s) {

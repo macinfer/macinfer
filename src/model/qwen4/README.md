@@ -4,9 +4,19 @@ This folder holds the port of Qwen 4 from the Qwen Team (milestone 11 in the des
 
 The reference is the `qwen4_moe` model code of Hugging Face transformers 5.26.0. Each part has a test against fixtures from that code. `tools/fixtures/make_qwen4_fixtures.py` makes the fixtures.
 
-There is one header and one source file for each part:
+The parts of a layer share one header, `layer.hpp`, and each has its own source file:
 
 - `config`: the model configuration from the release's `config.json`
+- `linear`: the BF16 and FP8 linear layers
+- `ops`: the norms, RoPE, the causal convolutions and the bfloat16 rounding
+- `residual`: the gated residual that mixes the streams before each block and adds its output back
+- `deltanet`: the Gated DeltaNet layers, token by token
+- `attention`: the Qwen Sparse Attention layers with their indexer
+- `moe`: the router, the routed experts and the shared expert
+- `ple`: the n-gram hashes, the n-gram table and the n-gram layer
+- `layer`: one decoder layer
+- `weights`: reads the weights from the checkpoint or from a repack, and has the repack's spec. The repack writes the n-gram table into its own file, `ngram.safetensors`.
+- `model`: the whole model: the embedding, the layers, the last mix and the output head
 
 The engine runs the text model only. The vision tower (`model.visual.*`) and the multi-token prediction layer (`mtp.*`) stay in the checkpoint.
 

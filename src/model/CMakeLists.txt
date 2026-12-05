@@ -50,6 +50,16 @@ target_sources(macinfer_engine PRIVATE
 
   # Qwen 4 (milestone 11).
   qwen4/config.cpp
+  qwen4/linear.cpp
+  qwen4/ops.cpp
+  qwen4/residual.cpp
+  qwen4/deltanet.cpp
+  qwen4/attention.cpp
+  qwen4/moe.cpp
+  qwen4/ple.cpp
+  qwen4/layer.cpp
+  qwen4/weights.cpp
+  qwen4/model.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

@@ -17,7 +17,7 @@ The output files in tests/fixtures/qwen4/ are small, and the repository keeps th
     small_config.json        the configuration of an 8-layer model, in the release's format
     small_model.safetensors  that model's random weights, with the release's names and
                              formats: FP8 experts with float32 block scales, an FP8 n-gram
-                             table in shards with one float32 scale, BF16 everything else
+                             table in shards with one bfloat16 scale, BF16 everything else
     small_run.safetensors    one run of that model: a 24-token prompt, then 5 decode steps.
                              It keeps the inputs and outputs of every layer and of its parts,
                              and the logits of each step
@@ -36,6 +36,7 @@ import tempfile
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+from transformers.models.qwen4_moe import modeling_qwen4_moe
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUT = ROOT / "tests" / "fixtures" / "qwen4"
@@ -174,11 +175,13 @@ def release_tensors(model, config):
                 out[f"{base}{e}.down_proj.weight"] = codes
                 out[f"{base}{e}.down_proj.weight_scale_inv"] = scales
         elif release.endswith("ngram_embedding.weight"):
-            scale = tensor.abs().max() / FP8_MAX
+            # The release stores this one scale as bfloat16 [1], unlike the experts' float32
+            # block scales. The codes come from the rounded scale, as the loader reads it.
+            scale = (tensor.abs().max() / FP8_MAX).to(torch.bfloat16).float()
             codes = (tensor / scale).to(torch.float8_e4m3fn)
             for i, shard in enumerate(codes.chunk(config.split_ngram_parts, dim=0)):
                 out[release.replace(".weight", f".shard_{i}.weight")] = shard.contiguous()
-            out[release.replace(".weight", ".weight_scale")] = scale.reshape(1).float()
+            out[release.replace(".weight", ".weight_scale")] = scale.reshape(1).to(torch.bfloat16)
         elif tensor.dtype == torch.int64:
             out[release] = tensor.contiguous()
         else:
@@ -259,6 +262,20 @@ class Recorder:
         return out
 
 
+def deterministic_topk():
+    """The indexer picks groups with torch.topk, which returns equal scores in an order that
+    PyTorch does not define. After the ReLU, several groups often score exactly 0. The
+    reference has a deterministic mode, a stable sort that keeps the lower group first, and
+    the C++ port does the same. The fixtures use that mode, so that they do not depend on
+    torch.topk's order."""
+    select = modeling_qwen4_moe.select_topk_indices
+
+    def stable(scores, budget, deterministic=False):
+        return select(scores, budget, deterministic=True)
+
+    modeling_qwen4_moe.select_topk_indices = stable
+
+
 def run(model):
     recorder = Recorder(model)
     tokens = list(PROMPT)
@@ -304,18 +321,41 @@ def make_small():
         save_file(load_file(str(OUT / "small_model.safetensors")), str(folder / "model.safetensors"))
         loaded = Qwen4MoeForCausalLM.from_pretrained(folder, dtype=torch.float32)
     loaded.eval()
-    check_loaded(loaded, tensors)
+    check_loaded(loaded, tensors, config)
     save_file(run(loaded), str(OUT / "small_run.safetensors"))
 
 
-def check_loaded(model, tensors):
-    """Makes sure that the loader read every weight of the file, decoded as the C++ will."""
+def check_loaded(model, tensors, config):
+    """Makes sure that the loader read the weights of the file as the C++ loader reads them:
+    the embedding, each expert matrix decoded as code * scale with the gate rows before the
+    up rows, and n-gram rows from each shard times the table's scale."""
     state = model.state_dict()
     embed = state["model.embed_tokens.weight"]
     assert torch.equal(embed, tensors[PREFIX + "embed_tokens.weight"].float())
-    expert = tensors[PREFIX + "layers.0.mlp.experts.1.down_proj.weight"].float()
-    scale = tensors[PREFIX + "layers.0.mlp.experts.1.down_proj.weight_scale_inv"]
-    assert torch.equal(state["model.layers.0.mlp.experts.down_proj"][1], expert * scale[0, 0])
+
+    def decoded(name):
+        codes = tensors[name + ".weight"].float()
+        return codes * tensors[name + ".weight_scale_inv"][0, 0]
+
+    inter = config.moe_intermediate_size
+    for layer in (0, config.num_hidden_layers - 1):
+        experts = f"model.layers.{layer}.mlp.experts."
+        for e in (0, config.num_experts - 1):
+            base = f"{PREFIX}layers.{layer}.mlp.experts.{e}."
+            gate_up = state[experts + "gate_up_proj"][e]
+            assert torch.equal(gate_up[:inter], decoded(base + "gate_proj"))
+            assert torch.equal(gate_up[inter:], decoded(base + "up_proj"))
+            assert torch.equal(state[experts + "down_proj"][e], decoded(base + "down_proj"))
+
+    # transformers keeps the n-gram table as FP8 codes and multiplies at lookup time.
+    ple = model.model.layers[SMALL["ple_layer_ids"][0] - 1].ple.ple_embedding.ngram_embedding
+    table = PREFIX + f"layers.{SMALL['ple_layer_ids'][0] - 1}.ple.ple_embedding.ngram_embedding."
+    scale = tensors[table + "weight_scale"].float()
+    shard_rows = tensors[table + "shard_0.weight"].shape[0]
+    for row in (0, shard_rows - 1, shard_rows, ple.num_embeddings - 1):
+        shard = tensors[table + f"shard_{row // shard_rows}.weight"]
+        expected = shard[row % shard_rows].float() * scale
+        assert torch.equal(ple(torch.tensor([row]))[0].float(), expected), row
     print("loaded", len(state), "tensors; the checks passed")
 
 
@@ -323,6 +363,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.parse_args()
     torch.set_num_threads(4)
+    deterministic_topk()
     make_small()
     print("wrote", OUT)
 

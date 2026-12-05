@@ -93,12 +93,13 @@ struct Qwen4Config {
     int mtp_layers = 0;
 
     // The routed experts are FP8 E4M3 with float32 scales per 128 x 128 block, and the
-    // n-gram table FP8 with one float32 scale. Every other weight stays BF16.
+    // n-gram table FP8 with one bfloat16 scale. Every other weight stays BF16.
     bool fp8 = false;
 
     // transformers keeps the caches in the model's dtype. config.json gives bfloat16 for the
     // release, and the small test model has none, so float32. With true, the CPU reference
-    // rounds the attention's keys and values to bfloat16 before it stores them.
+    // rounds what the attention stores to bfloat16: the keys, the values, the indexer's keys
+    // of the unfinished group, and the group keys.
     bool bf16_kv_cache = false;
 
     LayerKind kind(int layer) const;

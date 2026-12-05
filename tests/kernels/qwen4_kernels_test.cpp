@@ -131,14 +131,10 @@ protected:
                             MACINFER_QWEN4_TOPK_THREADS);
         });
         const auto positions = view<std::int32_t>(pb);
+        const std::size_t chosen = std::min(pick, groups);
         std::set<std::int32_t> picked;
-        std::size_t empty = 0;
-        for (std::size_t i = 0; i < pick; ++i) {
+        for (std::size_t i = 0; i < chosen; ++i) {
             const std::int32_t first = positions[i * ratio];
-            if (first < 0) {
-                ++empty;
-                continue;
-            }
             EXPECT_EQ(first % static_cast<std::int32_t>(ratio), 0) << "pick " << i;
             for (std::size_t o = 1; o < ratio; ++o) {
                 EXPECT_EQ(positions[i * ratio + o], first + static_cast<std::int32_t>(o));
@@ -146,12 +142,14 @@ protected:
             picked.insert(first / static_cast<std::int32_t>(ratio));
         }
         EXPECT_EQ(picked, cpu_topk(scores, pick)) << groups << " groups";
-        EXPECT_EQ(empty, pick - std::min(pick, groups));
-        // The unfinished group: positions groups * 4 and groups * 4 + 1, then -1.
-        EXPECT_EQ(positions[pick * ratio], static_cast<std::int32_t>(groups * ratio));
-        EXPECT_EQ(positions[pick * ratio + 1], static_cast<std::int32_t>(groups * ratio + 1));
-        EXPECT_EQ(positions[pick * ratio + 2], -1);
+        // The unfinished group right after the picks: positions groups * 4 and groups * 4 + 1.
+        // The kernel writes nothing after them.
+        EXPECT_EQ(positions[chosen * ratio], static_cast<std::int32_t>(groups * ratio));
+        EXPECT_EQ(positions[chosen * ratio + 1], static_cast<std::int32_t>(groups * ratio + 1));
+        EXPECT_EQ(positions[chosen * ratio + 2], 7);
     }
+
+    void sparse_attention(std::size_t count);
 };
 
 TEST_F(Qwen4Kernels, Fp8MatvecUsesTheScaleOfEachBlock) {
@@ -263,11 +261,17 @@ TEST_F(Qwen4Kernels, DeltaNetStepAtTheReleaseSizes) {
 }
 
 TEST_F(Qwen4Kernels, SparseAttentionAtHeadDim256) {
+    // Three positions leave most SIMD groups without one; 2,051 is a full budget.
+    for (const std::size_t count : {std::size_t{3}, std::size_t{130}, std::size_t{2051}}) {
+        sparse_attention(count);
+    }
+}
+
+void Qwen4Kernels::sparse_attention(std::size_t count) {
     constexpr std::size_t heads = 16;
     constexpr std::size_t kv_heads = 2;
     constexpr std::size_t dim = 256;
     constexpr std::size_t rows = 4096;
-    constexpr std::size_t count = 2051;
     const std::size_t row = kv_heads * dim;
     std::vector<std::uint16_t> keys(rows * row);
     std::vector<std::uint16_t> values(rows * row);
@@ -281,7 +285,7 @@ TEST_F(Qwen4Kernels, SparseAttentionAtHeadDim256) {
     std::vector<std::int32_t> positions(count);
     std::uniform_int_distribution<std::int32_t> any(0, static_cast<std::int32_t>(rows - 1));
     for (std::size_t i = 0; i < count; ++i) {
-        positions[i] = i % 97 == 5 ? -1 : any(random_);
+        positions[i] = i % 97 == 50 ? -1 : any(random_);
     }
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
     auto* qb = upload(q);
@@ -300,7 +304,7 @@ TEST_F(Qwen4Kernels, SparseAttentionAtHeadDim256) {
         metal::dispatch(encoder, table, pipeline("qwen4_sparse_attention"),
                         {qb->gpuAddress(), kb->gpuAddress(), vb->gpuAddress(), pb->gpuAddress(),
                          gb->gpuAddress(), ob->gpuAddress(), param(p)},
-                        heads, 32);
+                        heads, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
     });
     // attention.cpp in double precision, on the same bfloat16 keys and values.
     std::vector<float> expected(heads * dim);
@@ -339,7 +343,8 @@ TEST_F(Qwen4Kernels, SparseAttentionAtHeadDim256) {
         }
     }
     const auto out = view<float>(ob).first(heads * dim);
-    test::expect_close(std::vector<float>(out.begin(), out.end()), expected, 1e-5f, "attention");
+    test::expect_close(std::vector<float>(out.begin(), out.end()), expected, 1e-5f,
+                       "attention over " + std::to_string(count) + " positions");
 }
 
 } // namespace

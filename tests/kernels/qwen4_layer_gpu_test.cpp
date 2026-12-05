@@ -245,10 +245,17 @@ protected:
                                         at + "streams");
                 EXPECT_EQ(gpu_experts_, trace.experts) << at << "experts";
                 if (config_.kind(layer) == LayerKind::SparseAttention) {
+                    // qwen4_topk writes the positions with no gap and nothing after them.
                     const std::size_t width =
                         static_cast<std::size_t>(config_.index_budget + config_.compress_ratio - 1);
-                    const auto picks = view<std::int32_t>(lb.positions).first(width);
-                    EXPECT_EQ(position_sets(picks, width), position_sets(trace.picks, width))
+                    const std::size_t ratio = static_cast<std::size_t>(config_.compress_ratio);
+                    const std::size_t written =
+                        std::min((position + 1) / ratio,
+                                 static_cast<std::size_t>(config_.index_groups())) *
+                            ratio +
+                        (position + 1) % ratio;
+                    const auto picks = view<std::int32_t>(lb.positions).first(written);
+                    EXPECT_EQ(position_sets(picks, written), position_sets(trace.picks, width))
                         << at << "picks";
                 }
             }
@@ -494,18 +501,21 @@ private:
                                  .position = pos};
         step(e, t, "qwen4_topk", {b.scores->gpuAddress(), b.positions->gpuAddress(), param(tp)}, 1,
              MACINFER_QWEN4_TOPK_THREADS);
+        // The positions of the picked groups, then the unfinished group's (qwen4_topk).
+        const std::size_t attended =
+            std::min<std::size_t>(finished, static_cast<std::size_t>(c.index_groups())) * ratio +
+            (static_cast<std::size_t>(pos) + 1) % ratio;
         const Qwen4AttentionParams ap{.heads = u32(heads),
                                       .kv_heads = u32(kv_heads),
                                       .head_dim = u32(hd),
-                                      .count =
-                                          u32(static_cast<std::size_t>(c.index_budget) + ratio - 1),
+                                      .count = u32(attended),
                                       .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
                                       .pad = 0};
         step(e, t, "qwen4_sparse_attention",
              {scratch_[4]->gpuAddress(), b.keys->gpuAddress(), b.values->gpuAddress(),
               b.positions->gpuAddress(), scratch_[5]->gpuAddress(), scratch_[6]->gpuAddress(),
               param(ap)},
-             heads, 32);
+             heads, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
         matvec(e, t, b.o, w.o, scratch_[6], b.attn_out);
     }
 

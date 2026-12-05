@@ -773,16 +773,20 @@ struct GpuRunner::Impl {
                                  .position = pos};
         step(e, "qwen4_topk", {addr(g.scores), addr(g.positions), param(tp)}, 1,
              MACINFER_QWEN4_TOPK_THREADS);
+        // qwen4_topk writes the picked groups' positions and the unfinished group's with no
+        // gap, so the attention reads exactly this many.
+        const std::size_t attended =
+            std::min(finished, sz(c.index_groups())) * ratio + (at + 1) % ratio;
         const Qwen4AttentionParams ap{.heads = u32(heads),
                                       .kv_heads = u32(kv_heads),
                                       .head_dim = u32(hd),
-                                      .count = u32(sz(c.index_budget) + ratio - 1),
+                                      .count = u32(attended),
                                       .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
                                       .pad = 0};
         step(e, "qwen4_sparse_attention",
              {addr(scratch[4]), addr(g.keys), addr(g.values), addr(g.positions), addr(scratch[5]),
               addr(scratch[6]), param(ap)},
-             heads, 32);
+             heads, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
         matvec(e, g.o, addr(scratch[6]), addr(attn_out));
     }
 

@@ -127,8 +127,10 @@ inline uint qwen4_scan(uint value, threadgroup uint* sums, uint tid, uint simdgr
 // The positions that the token reads (attention.cpp: pick), one threadgroup of 1024 threads.
 // It finds the pick-th largest score bit by bit (the scores are not negative, so their bits
 // sort as the floats do), then takes every group above it, and the lowest groups that equal
-// it until it has `pick` groups. It writes each picked group's `ratio` positions, -1 for each
-// pick without a group, then the unfinished group's positions up to the token's position.
+// it until it has `pick` groups. It writes each picked group's `ratio` positions, then right
+// after them the unfinished group's positions up to the token's position. So the first
+// min(pick, groups) * ratio + (position + 1) % ratio entries are the positions, with no gap,
+// and the host passes that count to qwen4_sparse_attention. Later entries are not written.
 kernel void qwen4_topk(device const float* scores [[buffer(0)]],
                        device int* positions [[buffer(1)]],
                        constant Qwen4TopkParams& p [[buffer(2)]],
@@ -191,21 +193,23 @@ kernel void qwen4_topk(device const float* scores [[buffer(0)]],
             }
         }
     }
-    // The picks without a group, and the unfinished group.
-    for (uint i = chosen_count * p.ratio + tid; i < p.pick * p.ratio; i += threads) {
-        positions[i] = -1;
-    }
+    // The unfinished group, after the picks.
     const uint finished = (p.position + 1) / p.ratio;
-    if (tid + 1 < p.ratio) {
-        const uint tail = finished * p.ratio + tid;
-        positions[p.pick * p.ratio + tid] = tail <= p.position ? int(tail) : -1;
+    if (tid < (p.position + 1) % p.ratio) {
+        positions[chosen_count * p.ratio + tid] = int(finished * p.ratio + tid);
     }
 }
 
-// The attention of one token over its positions (attention.cpp), one SIMD group per query
-// head. Lane l holds values l, l + 32, ... of the head. The keys and values are bfloat16. An
-// online softmax keeps the largest score so far, and the output is multiplied by
-// sigmoid(gate) per value.
+// The attention of one token over its positions (attention.cpp), one threadgroup of
+// MACINFER_QWEN4_ATTENTION_SIMDGROUPS SIMD groups per query head. The SIMD groups split the
+// positions: SIMD group s reads positions s, s + S, ... with an online softmax of its own,
+// which keeps its largest score so far. Lane l holds values l, l + 32, ... of the head. At the
+// end the threadgroup joins the SIMD groups: it scales each one's sum and output to the
+// largest score of all, adds them, and multiplies the output by sigmoid(gate) per value. The
+// keys and values are bfloat16. A negative position is skipped.
+//
+// One SIMD group per head, reading the positions one after another, left most of the GPU idle:
+// each position waits for its key's load, and a sparse attention layer took 0.5 ms.
 kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
                                    device const ushort* keys [[buffer(1)]],
                                    device const ushort* values [[buffer(2)]],
@@ -214,8 +218,14 @@ kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
                                    device float* out [[buffer(5)]],
                                    constant Qwen4AttentionParams& p [[buffer(6)]],
                                    uint head [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint simdgroup [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kGroups = MACINFER_QWEN4_ATTENTION_SIMDGROUPS;
     constexpr uint kLaneValues = MACINFER_QWEN4_MAX_HEAD_DIM / 32;
+    threadgroup float tops[kGroups];
+    threadgroup float sums[kGroups];
+    threadgroup float partial[kGroups * MACINFER_QWEN4_MAX_HEAD_DIM];
     const uint per_lane = p.head_dim / 32;
     const uint kv = head / (p.heads / p.kv_heads);
     const uint row = p.kv_heads * p.head_dim;
@@ -227,7 +237,7 @@ kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
     }
     float top = -INFINITY;
     float sum = 0.0f;
-    for (uint i = 0; i < p.count; ++i) {
+    for (uint i = simdgroup; i < p.count; i += kGroups) {
         const int position = positions[i];
         if (position < 0) {
             continue;
@@ -248,8 +258,32 @@ kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
         sum = sum * rescale + weight;
         top = new_top;
     }
+
+    // Join the SIMD groups. A SIMD group without a position has no weight.
+    if (lane == 0) {
+        tops[simdgroup] = top;
+        sums[simdgroup] = sum;
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    float best = -INFINITY;
+    for (uint g = 0; g < kGroups; ++g) {
+        best = metal::max(best, tops[g]);
+    }
+    const float mine = top == -INFINITY ? 0.0f : metal::precise::exp(top - best);
     for (uint v = 0; v < per_lane; ++v) {
-        const uint at = head * p.head_dim + lane + 32 * v;
-        out[at] = acc[v] / sum * qwen4_sigmoid(gate[at]);
+        partial[simdgroup * p.head_dim + lane + 32 * v] = acc[v] * mine;
+    }
+    float total = 0.0f;
+    for (uint g = 0; g < kGroups; ++g) {
+        total += tops[g] == -INFINITY ? 0.0f : sums[g] * metal::precise::exp(tops[g] - best);
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (uint i = tid; i < p.head_dim; i += kGroups * 32) {
+        float value = 0.0f;
+        for (uint g = 0; g < kGroups; ++g) {
+            value += partial[g * p.head_dim + i];
+        }
+        const uint at = head * p.head_dim + i;
+        out[at] = value / total * qwen4_sigmoid(gate[at]);
     }
 }

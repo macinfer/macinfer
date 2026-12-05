@@ -21,6 +21,8 @@
 #define MACINFER_QWEN4_MAX_KEY_DIM 128
 // The threads of the top-k selection of the indexer: one threadgroup.
 #define MACINFER_QWEN4_TOPK_THREADS 1024
+// The SIMD groups of the sparse attention of one query head. They split the positions.
+#define MACINFER_QWEN4_ATTENTION_SIMDGROUPS 16
 
 MACINFER_KERNEL_NAMESPACE_BEGIN
 

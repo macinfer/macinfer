@@ -27,6 +27,19 @@
 // values. A threadgroup has value dim * 4 threads, at most 1024.
 #define MACINFER_QWEN4_DELTANET_PARTS 4
 
+// ----- Prompt passes ---------------------------------------------------------------------
+
+// The matrix products of a pass compute tiles of this many tokens by outputs, with this many
+// SIMD groups: the shape of the Inkling-2-Mini passes (ADR-074). The tile's outputs match the
+// 128 rows of an FP8 scale block, so one tile reads one scale per block of inputs.
+#define MACINFER_QWEN4_MATMUL_TILE_TOKENS 32
+#define MACINFER_QWEN4_MATMUL_TILE_OUTPUTS 128
+#define MACINFER_QWEN4_MATMUL_SIMDGROUPS 4
+// The inputs along K that the FP8 product decodes into threadgroup memory at a time, and the
+// side of an FP8 scale block.
+#define MACINFER_QWEN4_MATMUL_BLOCK 64
+#define MACINFER_QWEN4_FP8_BLOCK 128
+
 MACINFER_KERNEL_NAMESPACE_BEGIN
 
 // count values, for the element-wise kernels.
@@ -246,6 +259,181 @@ struct Qwen4StoreRowParams {
 struct Qwen4StoreKvParams {
     u32 size; // kv_heads * head_dim
     u32 position;
+};
+
+// ----- Prompt passes ---------------------------------------------------------------------
+
+// Y = X W^T for a pass (qwen4_matmul_*): X holds a row of `cols` values per token, x_stride
+// values apart, W is [rows][cols], and Y a row of `rows` floats per token, y_stride apart.
+struct Qwen4MatmulParams {
+    u32 tokens;
+    u32 rows;
+    u32 cols;
+    u32 x_stride;
+    u32 y_stride;
+    u32 pad;
+};
+
+// The FP8 product of a pass (qwen4_matmul_fp8*): W [rows][cols] E4M3 codes with one float
+// scale per block of 128 x 128 values, scales [rows / 128][scale_cols].
+struct Qwen4Fp8MatmulParams {
+    u32 tokens;
+    u32 rows;
+    u32 cols;
+    u32 x_stride;
+    u32 y_stride;
+    u32 scale_cols;
+};
+
+// `count` values of a pass, or `rows` rows of `cols` values. As a gather: row i of the output
+// comes from row index[i] of the input, rows src_stride and dst_stride values apart.
+struct Qwen4RowsParams {
+    u32 rows;
+    u32 cols;
+    u32 src_stride;
+    u32 dst_stride;
+};
+
+// RoPE of a pass: `heads` heads of head_dim values per token, the first rotary_dim of each
+// rotated, at position first + token.
+struct Qwen4RopePassParams {
+    u32 tokens;
+    u32 heads;
+    u32 head_dim;
+    u32 rotary_dim;
+    u32 first;
+    u32 pad;
+};
+
+// The causal convolution of a pass (deltanet.cpp, ple.cpp): x [tokens][channels], weight
+// [channels][taps], tap k reading (taps - 1 - k) * dilation tokens back. The ring state holds
+// the last state_rows inputs before the pass, the input of position q at row q % state_rows.
+struct Qwen4ConvPassParams {
+    u32 tokens;
+    u32 channels;
+    u32 taps;
+    u32 dilation;
+    u32 state_rows;
+    u32 first; // the position of the pass's first token
+};
+
+// The DeltaNet of a pass: the decode step for each token, in order.
+struct Qwen4DeltaNetPassParams {
+    u32 tokens;
+    u32 key_heads;
+    u32 value_heads;
+    u32 key_dim;
+    u32 value_dim;
+    float eps;
+};
+
+// The gated mix of a pass: mixed[t][j] = mean over s of sigmoid(gate[t][s][j]) *
+// normed[t][s][j].
+struct Qwen4StreamMixPassParams {
+    u32 tokens;
+    u32 hidden;
+    u32 streams;
+    u32 pad;
+};
+
+// streams[t][s][j] += 2 * sigmoid(inject[t][s] / streams) * out[t][j], and the n-gram gate of
+// a pass (qwen4_ple_gate_pass).
+struct Qwen4StreamsPassParams {
+    u32 tokens;
+    u32 hidden;
+    u32 streams;
+    u32 pad;
+};
+
+// x = silu(x * scale), `count` values.
+struct Qwen4SiluScaleParams {
+    u32 count;
+    float scale;
+};
+
+// The group keys that finish in a pass: groups first_group ... first_group + groups - 1.
+// Group g reads the raw keys of positions g * ratio ... g * ratio + ratio - 1: those before
+// the pass from `open` (row position % ratio), the others from the pass's raw keys.
+struct Qwen4GroupKeyPassParams {
+    u32 groups;
+    u32 first_group;
+    u32 first; // the pass's first position
+    u32 dim;
+    u32 ratio;
+    u32 rotary_dim;
+    float eps;
+    u32 pad;
+};
+
+// The unfinished group after a pass: the raw keys of positions from ... first + tokens - 1 go
+// into `open`, at row position % ratio.
+struct Qwen4OpenPassParams {
+    u32 from;
+    u32 first;
+    u32 tokens;
+    u32 dim;
+    u32 ratio;
+    u32 pad;
+};
+
+// The index scores of a pass: token t at position first + t scores the groups that its
+// position finished, when it finished more than `pick`. scores [tokens][stride].
+struct Qwen4IndexScorePassParams {
+    u32 tokens;
+    u32 first;
+    u32 heads;
+    u32 dim;
+    u32 ratio;
+    u32 pick;
+    u32 stride;
+    u32 pad;
+};
+
+// The positions of a pass: qwen4_topk per token, positions [tokens][stride], scores
+// [tokens][score_stride].
+struct Qwen4TopkPassParams {
+    u32 tokens;
+    u32 first;
+    u32 pick;
+    u32 ratio;
+    u32 stride;
+    u32 score_stride;
+};
+
+// The sparse attention of a pass: qwen4_sparse_attention per token, the token's count from its
+// position. queries, gates and out are [tokens][heads][head_dim].
+struct Qwen4AttentionPassParams {
+    u32 tokens;
+    u32 heads;
+    u32 kv_heads;
+    u32 head_dim;
+    u32 first;
+    u32 pick;
+    u32 ratio;
+    u32 stride; // of positions
+    float scale;
+    u32 pad;
+};
+
+// The router of a pass: qwen4_router per token, logits [tokens][experts], experts and weights
+// [tokens][top_k].
+struct Qwen4RouterPassParams {
+    u32 tokens;
+    u32 experts;
+    u32 top_k;
+    u32 normalize;
+};
+
+// The expert output of a pass: out[t][j] = sigmoid(gate[t]) * shared[t][j] to start, then each
+// chunk adds weight * down[row][j] for each choice of token t whose grouped row lies in
+// first ... first + rows - 1, in the router's order.
+struct Qwen4ExpertSumParams {
+    u32 tokens;
+    u32 hidden;
+    u32 k;
+    u32 first;
+    u32 rows;
+    u32 pad;
 };
 
 MACINFER_KERNEL_NAMESPACE_END

@@ -27,3 +27,5 @@
 #include "qwen4_ops.h"
 #include "qwen4_deltanet.h"
 #include "qwen4_attention.h"
+#include "qwen4_matmul.h"
+#include "qwen4_prompt.h"

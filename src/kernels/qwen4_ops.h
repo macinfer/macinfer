@@ -161,18 +161,13 @@ kernel void qwen4_rope(device float* x [[buffer(0)]],
 // expert first on equal probabilities, with weights that sum to 1 when normalize is set. One
 // threadgroup of 256 threads, one thread per expert. The maximum, the sum and each pick are
 // reductions over the threadgroup; a pick keeps the lowest expert among the largest values.
-kernel void qwen4_router(device const float* logits [[buffer(0)]],
-                         device uint* experts [[buffer(1)]],
-                         device float* weights [[buffer(2)]],
-                         constant Qwen4RouterParams& p [[buffer(3)]],
-                         uint tid [[thread_index_in_threadgroup]],
-                         uint simdgroup [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+// The body of qwen4_router for one token, which qwen4_router_pass shares. values and indexes
+// hold one value per SIMD group, picked and picked_prob MACINFER_QWEN4_MAX_TOP_K.
+inline void qwen4_route(device const float* logits, device uint* experts, device float* weights,
+                        const Qwen4RouterParams p, threadgroup float* values,
+                        threadgroup uint* indexes, threadgroup uint* picked,
+                        threadgroup float* picked_prob, uint tid, uint simdgroup, uint lane) {
     constexpr uint kGroups = MACINFER_QWEN4_ROUTER_THREADS / 32;
-    threadgroup float values[kGroups];
-    threadgroup uint indexes[kGroups];
-    threadgroup uint picked[MACINFER_QWEN4_MAX_TOP_K];
-    threadgroup float picked_prob[MACINFER_QWEN4_MAX_TOP_K];
     const bool valid = tid < p.experts;
     const float logit = valid ? logits[tid] : -INFINITY;
 
@@ -235,6 +230,22 @@ kernel void qwen4_router(device const float* logits [[buffer(0)]],
             weights[k] = p.normalize != 0 ? picked_prob[k] / chosen : picked_prob[k];
         }
     }
+}
+
+kernel void qwen4_router(device const float* logits [[buffer(0)]],
+                         device uint* experts [[buffer(1)]],
+                         device float* weights [[buffer(2)]],
+                         constant Qwen4RouterParams& p [[buffer(3)]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint simdgroup [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float values[MACINFER_QWEN4_ROUTER_THREADS / 32];
+    threadgroup uint indexes[MACINFER_QWEN4_ROUTER_THREADS / 32];
+    threadgroup uint picked[MACINFER_QWEN4_MAX_TOP_K];
+    threadgroup float picked_prob[MACINFER_QWEN4_MAX_TOP_K];
+    const Qwen4RouterParams copy = p;
+    qwen4_route(logits, experts, weights, copy, values, indexes, picked, picked_prob, tid,
+                simdgroup, lane);
 }
 
 // y = W x, W BF16 [rows][cols], one threadgroup of 256 threads per row: for matrices with few

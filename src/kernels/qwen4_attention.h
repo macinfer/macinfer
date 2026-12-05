@@ -131,14 +131,12 @@ inline uint qwen4_scan(uint value, threadgroup uint* sums, uint tid, uint simdgr
 // after them the unfinished group's positions up to the token's position. So the first
 // min(pick, groups) * ratio + (position + 1) % ratio entries are the positions, with no gap,
 // and the host passes that count to qwen4_sparse_attention. Later entries are not written.
-kernel void qwen4_topk(device const float* scores [[buffer(0)]],
-                       device int* positions [[buffer(1)]],
-                       constant Qwen4TopkParams& p [[buffer(2)]],
-                       uint tid [[thread_index_in_threadgroup]],
-                       uint simdgroup [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
+// The body of qwen4_topk for one token, which qwen4_topk_pass shares. sums holds 65 values.
+inline void qwen4_topk_one(device const float* scores, device int* positions, uint groups,
+                           uint pick, uint ratio, uint position, threadgroup uint* sums, uint tid,
+                           uint simdgroup, uint lane) {
     constexpr uint threads = MACINFER_QWEN4_TOPK_THREADS;
-    threadgroup uint sums[65];
+    const Qwen4TopkParams p{.groups = groups, .pick = pick, .ratio = ratio, .position = position};
     const uint chosen_count = metal::min(p.pick, p.groups);
     uint threshold = 0; // every group is picked when there are no more than `pick`
     if (p.groups > p.pick) {
@@ -200,6 +198,17 @@ kernel void qwen4_topk(device const float* scores [[buffer(0)]],
     }
 }
 
+kernel void qwen4_topk(device const float* scores [[buffer(0)]],
+                       device int* positions [[buffer(1)]],
+                       constant Qwen4TopkParams& p [[buffer(2)]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint simdgroup [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint sums[65];
+    qwen4_topk_one(scores, positions, p.groups, p.pick, p.ratio, p.position, sums, tid,
+                   simdgroup, lane);
+}
+
 // The attention of one token over its positions (attention.cpp), one threadgroup of
 // MACINFER_QWEN4_ATTENTION_SIMDGROUPS SIMD groups per query head. The SIMD groups split the
 // positions: SIMD group s reads positions s, s + S, ... with an online softmax of its own,
@@ -210,22 +219,18 @@ kernel void qwen4_topk(device const float* scores [[buffer(0)]],
 //
 // One SIMD group per head, reading the positions one after another, left most of the GPU idle:
 // each position waits for its key's load, and a sparse attention layer took 0.5 ms.
-kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
-                                   device const ushort* keys [[buffer(1)]],
-                                   device const ushort* values [[buffer(2)]],
-                                   device const int* positions [[buffer(3)]],
-                                   device const float* gate [[buffer(4)]],
-                                   device float* out [[buffer(5)]],
-                                   constant Qwen4AttentionParams& p [[buffer(6)]],
-                                   uint head [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]],
-                                   uint simdgroup [[simdgroup_index_in_threadgroup]],
-                                   uint lane [[thread_index_in_simdgroup]]) {
+// The body of qwen4_sparse_attention for one head of one token, which
+// qwen4_sparse_attention_pass shares: queries, gate and out point at the token's rows, and p
+// is a copy with the token's count. tops and sums hold one value per SIMD group, partial one
+// head per SIMD group.
+inline void qwen4_attend(device const float* queries, device const ushort* keys,
+                         device const ushort* values, device const int* positions,
+                         device const float* gate, device float* out,
+                         const Qwen4AttentionParams p, uint head, threadgroup float* tops,
+                         threadgroup float* sums, threadgroup float* partial, uint tid,
+                         uint simdgroup, uint lane) {
     constexpr uint kGroups = MACINFER_QWEN4_ATTENTION_SIMDGROUPS;
     constexpr uint kLaneValues = MACINFER_QWEN4_MAX_HEAD_DIM / 32;
-    threadgroup float tops[kGroups];
-    threadgroup float sums[kGroups];
-    threadgroup float partial[kGroups * MACINFER_QWEN4_MAX_HEAD_DIM];
     const uint per_lane = p.head_dim / 32;
     const uint kv = head / (p.heads / p.kv_heads);
     const uint row = p.kv_heads * p.head_dim;
@@ -286,4 +291,23 @@ kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
         const uint at = head * p.head_dim + i;
         out[at] = value / total * qwen4_sigmoid(gate[at]);
     }
+}
+
+kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],
+                                   device const ushort* keys [[buffer(1)]],
+                                   device const ushort* values [[buffer(2)]],
+                                   device const int* positions [[buffer(3)]],
+                                   device const float* gate [[buffer(4)]],
+                                   device float* out [[buffer(5)]],
+                                   constant Qwen4AttentionParams& p [[buffer(6)]],
+                                   uint head [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tops[MACINFER_QWEN4_ATTENTION_SIMDGROUPS];
+    threadgroup float sums[MACINFER_QWEN4_ATTENTION_SIMDGROUPS];
+    threadgroup float partial[MACINFER_QWEN4_ATTENTION_SIMDGROUPS * MACINFER_QWEN4_MAX_HEAD_DIM];
+    const Qwen4AttentionParams copy = p;
+    qwen4_attend(queries, keys, values, positions, gate, out, copy, head, tops, sums, partial,
+                 tid, simdgroup, lane);
 }

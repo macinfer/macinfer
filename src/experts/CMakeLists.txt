@@ -10,6 +10,7 @@ target_sources(macinfer_engine PRIVATE
   expert_store.cpp
   prefetcher.cpp
   memory_watch.cpp
+  cache_watch.cpp
   routing_trace.cpp
   cache_simulator.cpp
   token_groups.cpp

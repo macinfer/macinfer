@@ -63,6 +63,7 @@ add_executable(macinfer_tests
   experts/cache_policy_test.cpp
   experts/expert_store_test.cpp
   experts/memory_watch_test.cpp
+  experts/cache_watch_test.cpp
   experts/routing_trace_test.cpp
   experts/cache_simulator_test.cpp
   experts/token_groups_test.cpp

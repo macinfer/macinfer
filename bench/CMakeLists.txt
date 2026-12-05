@@ -47,6 +47,10 @@ add_executable(bench_inkling2_decode inkling2_decode.cpp)
 target_link_libraries(bench_inkling2_decode PRIVATE macinfer_engine macinfer_options)
 target_compile_definitions(bench_inkling2_decode PRIVATE MACINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
+add_executable(bench_qwen4_decode qwen4_decode.cpp)
+target_link_libraries(bench_qwen4_decode PRIVATE macinfer_engine macinfer_options)
+target_compile_definitions(bench_qwen4_decode PRIVATE MACINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
 # DeepSeek-V4-Flash's replies to a quality test with right and wrong answers (ADR-059).
 add_executable(bench_v4_quality v4_quality.cpp)
 target_link_libraries(bench_v4_quality PRIVATE macinfer_engine macinfer_options)

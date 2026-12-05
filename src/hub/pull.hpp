@@ -3,7 +3,8 @@
 //
 // A pull runs these steps:
 // 1. It reads the commit and the file list of the repo, and its config.json. If the config
-//    names a family that MacInfer does not run, the pull stops before the first large file.
+//    names a family that MacInfer does not run, or a Qwen 4 release that is not the FP8 one,
+//    the pull stops before the first large file.
 // 2. It picks the files. It takes every file except the weight files that the engine never
 //    reads: weight files that model.safetensors.index.json does not list. Examples are the
 //    drafter of Inkling-2-Mini and the copies for other engines in gpt-oss-20b.

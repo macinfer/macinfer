@@ -8,6 +8,7 @@
 #include "model/deepseek_v4/config.hpp"
 #include "model/gpt_oss/config.hpp"
 #include "model/inkling2/config.hpp"
+#include "model/qwen4/config.hpp"
 
 namespace macinfer {
 
@@ -39,6 +40,9 @@ ModelFamily model_family_from_config(std::string_view config_json) {
     if (type == "gpt_oss") {
         return ModelFamily::GptOss;
     }
+    if (type == "qwen4_moe") {
+        return ModelFamily::Qwen4;
+    }
     return ModelFamily::Unknown;
 }
 
@@ -50,6 +54,8 @@ std::optional<std::string_view> family_id(ModelFamily family) {
         return "deepseek-v4";
     case ModelFamily::Inkling2:
         return "inkling-2-mini";
+    case ModelFamily::Qwen4:
+        return "qwen4";
     case ModelFamily::Unknown:
         break;
     }
@@ -72,6 +78,8 @@ std::optional<std::int64_t> model_max_context(const std::filesystem::path& dir) 
         return positions(inkling2::Inkling2Config::load(path));
     case ModelFamily::GptOss:
         return positions(gpt_oss::GptOssConfig::load(path));
+    case ModelFamily::Qwen4:
+        return positions(qwen4::Qwen4Config::load(path));
     case ModelFamily::Unknown:
         break;
     }

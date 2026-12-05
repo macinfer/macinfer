@@ -75,6 +75,7 @@ All GPU kernels live in `src/kernels/` and compile through `src/kernels/engine.m
 - Shared and gpt-oss kernels: `calibrate.h`, `matvec.h`, `matmul.h`, `elementwise.h`, `norms.h`, `rope.h`, `attention.h`, `attention_prefill.h`, `routers.h`.
 - DeepSeek-V4 kernels: `v4_linear.h`, `v4_ops.h`, `v4_attention.h`, `v4_matmul.h`, `v4_prompt.h`.
 - Inkling-2-Mini kernels: `inkling2_ops.h`, `inkling2_attention.h`, `inkling2_attention_tiled.h`, `inkling2_attention_split.h`, `inkling2_experts.h`, `inkling2_matmul.h`, `inkling2_prompt.h`.
+- Qwen 4 decode kernels (milestone 11, in progress): `qwen4_ops.h` (BF16 and FP8 products, norms, the gated residual, RoPE, the router, the n-gram gate, convolution steps), `qwen4_deltanet.h` (the Gated DeltaNet step), `qwen4_attention.h` (the indexer, its top-k and the sparse attention).
 
 Decode uses custom matrix-vector kernels (bound by memory bandwidth) that decode MXFP4, NVFP4, MXFP8, and FP8 weights in registers without constant lookup tables ([ADR-022](adr/ADR-022-mxfp4-decode-without-a-table.md)). Prompt passes group tokens by selected expert ([ADR-030](adr/ADR-030-prefill-expert-groups.md)). They run tiled matrix multiplications and tiled attention on Metal 4 TensorOps (`matmul2d`, Apple GPU matrix units, see [ADR-028](adr/ADR-028-tensorops-matmul.md), [ADR-036](adr/ADR-036-tiled-prompt-attention.md), and [ADR-075](adr/ADR-075-inkling-2-mini-attention-on-the-matrix-units.md)).
 
@@ -151,6 +152,7 @@ Open roadmap items:
 - Publish prebuilt binary releases and a Homebrew formula on top of CMake `install()` and relocatable `engine.metallib` lookup.
 - Explore speculative decoding (DSpark / MTP) on Macs with 48 GB or more RAM where expert reads are not SSD-bound ([ADR-063](adr/ADR-063-v4-dspark-acceptance.md)).
 - Add newer 4-bit and 8-bit MoE model families such as DeepSeek-V4.1-Flash and Inkling-2-Small ([ADR-037](adr/ADR-037-target-models.md)).
+- Milestone 11, in progress: Qwen 4, first Qwen4-35B-A3B in its official FP8 release. It has a CPU reference checked against transformers 5.26.0, a repack, and its own kernels and GPU runner. The runner reads prompts in passes. If RAM is short, it gives cache memory back. `chat`, `generate`, `chat-prompt` and `serve` run it. `serve` uses the shared server in `src/server/shared/`, with the Messages API and the Chat Completions API. It does not answer the Responses API of ADR-090 yet. `macinfer pull` takes the FP8 release and refuses a release in BF16, because MacInfer never quantizes weights. See [ADR-091](adr/ADR-091-qwen4-formats-reference-and-repack.md), [ADR-092](adr/ADR-092-qwen4-on-the-gpu.md), [ADR-093](adr/ADR-093-shared-code-for-new-families.md) and [ADR-094](adr/ADR-094-qwen4-runner-after-a-failed-step.md).
 
 ## Measured facts
 

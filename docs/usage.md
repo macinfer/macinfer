@@ -10,9 +10,10 @@ Each model runs text generation only. The speeds below are examples from one Mac
 | --- | --- | --- | --- | --- | --- |
 | `openai/gpt-oss-20b` | 20B / 3.6B | MXFP4, BF16 | 13.8 GB | `generate`, `info`, `plan` | 65 to 67 tok/s decode (in RAM), 2,179 to 2,804 tok/s prefill |
 | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4, MXFP8, BF16 | 18.9 GB | `generate`, `chat`, `serve` | 24.8 to 25.0 tok/s decode (6 GB cache), 21.0 tok/s at 31.2K context, up to 262K context |
+| `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8, BF16 | 58.5 GB | `generate`, `chat`, `serve` | 30.0 to 30.4 tok/s decode (10 GB cache), 21.3 tok/s after a 2.4K prompt, 8.7 s for a 2.4K prompt |
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
 
-`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731` run on the GPU. If other apps need RAM, these two models give memory back.
+`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini`, `Qwen4-35B-A3B` and `DeepSeek-V4-Flash-0731` run on the GPU. If other apps need RAM, these three models give memory back.
 
 ## Download models with `macinfer pull`
 
@@ -22,9 +23,10 @@ Each model runs text generation only. The speeds below are examples from one Mac
 macinfer pull inkling-2-mini
 macinfer pull gpt-oss-20b
 macinfer pull deepseek-v4-flash-0731
+macinfer pull qwen4-35b-a3b-fp8
 ```
 
-Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run.
+Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run. It also refuses a Qwen 4 release in BF16. MacInfer runs Qwen 4 only from its FP8 release, and it never quantizes weights.
 
 The pull works in this order:
 
@@ -105,7 +107,7 @@ Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (s
 
 Tools that speak only the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and the key as a Bearer token. The answer gives the reasoning of the model in `reasoning_content`, as the DeepSeek API does. Set the effort with `reasoning_effort`, from `none` to `max`. The route has no images, no JSON output mode, no `logprobs` and no `n` above 1. For these, it answers 400. Read [ADR-089](adr/ADR-089-serve-openai-chat-completions.md) for the details.
 
-Newer OpenAI tools, Codex among them, use the Responses API (`POST /v1/responses`) at the same base URL. The server keeps no responses, so the client must send the whole conversation in `input` each time, as Codex does with `store: false`. A request with `previous_response_id` gets 400. The answer has a `reasoning` item with the reasoning of the model, then a `message` item and one `function_call` item for each call. Set the effort with `reasoning.effort`. Read [ADR-090](adr/ADR-090-serve-openai-responses.md) for the details.
+Newer OpenAI tools, Codex among them, use the Responses API (`POST /v1/responses`) at the same base URL. The server keeps no responses, so the client must send the whole conversation in `input` each time, as Codex does with `store: false`. A request with `previous_response_id` gets 400. The answer has a `reasoning` item with the reasoning of the model, then a `message` item and one `function_call` item for each call. Set the effort with `reasoning.effort`. Read [ADR-090](adr/ADR-090-serve-openai-responses.md) for the details. The Qwen 4 server does not answer the Responses API yet.
 
 ```python
 from openai import OpenAI

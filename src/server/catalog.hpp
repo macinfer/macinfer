@@ -5,8 +5,9 @@
 // that list cannot drift from the server.
 //
 // One server process runs one family: a folder of Inkling-2-Mini starts the server of
-// Inkling-2-Mini, and any other start gives the server of DeepSeek-V4 (server/serve.hpp,
-// server/inkling2/serve.hpp). Each family's request parser accepts its efforts.
+// Inkling-2-Mini, a folder of Qwen 4 the shared server with the Qwen 4 format, and any other
+// start gives the server of DeepSeek-V4 (server/serve.hpp, server/inkling2/serve.hpp,
+// server/shared/serve.hpp). Each family's request parser accepts its efforts.
 #pragma once
 
 #include <cstdint>

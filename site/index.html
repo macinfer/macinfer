@@ -98,6 +98,7 @@
       <div class="seg-tabs" role="tablist" aria-label="Quick start model">
         <button class="seg-btn active" role="tab" aria-selected="true" data-qs="inkling">Inkling-2-Mini</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gptoss">gpt-oss-20b</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-qs="qwen">Qwen4-35B-A3B</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="deepseek">DeepSeek-V4-Flash</button>
       </div>
 
@@ -243,6 +244,7 @@ curl http://127.0.0.1:8740/v1/messages \
             <div class="pill-group" id="model-pills" role="radiogroup" aria-label="Model">
               <button type="button" class="pill active" data-model="deepseek-v4" aria-checked="true">DeepSeek-V4-Flash (156 GB)</button>
               <button type="button" class="pill" data-model="inkling-2-mini" aria-checked="false">Inkling-2-Mini (18.9 GB)</button>
+              <button type="button" class="pill" data-model="qwen4-35b-a3b" aria-checked="false">Qwen4-35B-A3B (58.5 GB)</button>
               <button type="button" class="pill" data-model="gpt-oss-20b" aria-checked="false">gpt-oss-20b (13.8 GB)</button>
             </div>
           </div>
@@ -275,7 +277,7 @@ curl http://127.0.0.1:8740/v1/messages \
             <button type="button" class="copy-btn" id="copy-calc-cmd">Copy</button>
           </div>
           <p class="footnote">
-            Uses Metal's typical working set (about 75% of RAM) minus each family's fixed weights, state buffers, and safety margin (1 GiB for gpt-oss, 2 GiB for DeepSeek-V4 and Inkling-2-Mini).
+            Uses Metal's typical working set (about 75% of RAM) minus each family's fixed weights, state buffers, and safety margin (1 GiB for gpt-oss, 2 GiB for DeepSeek-V4, Inkling-2-Mini and Qwen 4).
           </p>
         </div>
       </div>
@@ -299,7 +301,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="models">
       <div class="section-head">
         <h2>Supported models</h2>
-        <p>Three open-weight MoE families running official checkpoints with text generation.</p>
+        <p>Four open-weight MoE families running official checkpoints with text generation.</p>
       </div>
 
       <div class="table-wrap">
@@ -330,6 +332,14 @@ curl http://127.0.0.1:8740/v1/messages \
               <td class="mono">18.9 GB</td>
               <td class="mono">24.8 to 25.0 tok/s<span class="cell-sub">6 GB cache</span></td>
               <td class="mono">490 tok/s<span class="cell-sub">2.1 s / 1K tokens</span></td>
+            </tr>
+            <tr>
+              <td class="col-model"><code>Qwen/Qwen4-35B-A3B-FP8</code></td>
+              <td class="mono">35B / 3B</td>
+              <td>FP8, BF16</td>
+              <td class="mono">58.5 GB</td>
+              <td class="mono">30.0 to 30.4 tok/s<span class="cell-sub">10 GB cache</span></td>
+              <td class="mono">279 tok/s<span class="cell-sub">8.7 s / 2.4K tokens</span></td>
             </tr>
             <tr>
               <td class="col-model"><code>deepseek-ai/DeepSeek-V4-Flash-0731</code></td>

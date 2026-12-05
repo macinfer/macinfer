@@ -19,6 +19,7 @@
 #include "hub/digest.hpp"
 #include "hub/http.hpp"
 #include "hub/model_store.hpp"
+#include "model/qwen4/config.hpp"
 
 namespace macinfer::hub {
 namespace {
@@ -562,9 +563,27 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                 ? root["model_type"].get<std::string>()
                 : std::string("none");
         return fail(ErrorCode::Unsupported,
-                    "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4 and "
-                    "inkling2_loop.",
+                    "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4, "
+                    "inkling2_loop and qwen4_moe.",
                     ref.repo, type);
+    }
+    // MacInfer runs Qwen 4 from its FP8 release: the repack copies the FP8 experts and n-gram
+    // table with their block scales as they ship (milestone 11). A release in BF16 would need
+    // weights that MacInfer quantizes itself, which it never does. So pull reads the config as
+    // the engine does, and stops before the weights of a repo that the engine would refuse.
+    if (family == ModelFamily::Qwen4) {
+        auto qwen = qwen4::Qwen4Config::parse(*config);
+        if (!qwen) {
+            return fail(ErrorCode::Unsupported, "{} is a Qwen 4 model that MacInfer cannot run: {}",
+                        ref.repo, qwen.error().message);
+        }
+        if (!qwen->fp8) {
+            return fail(ErrorCode::Unsupported,
+                        "{} holds Qwen 4 weights in BF16. MacInfer runs Qwen 4 from its FP8 "
+                        "release, which `macinfer pull` knows as qwen4-35b-a3b-fp8 "
+                        "(Qwen/Qwen4-35B-A3B-FP8), and never quantizes weights itself.",
+                        ref.repo);
+        }
     }
 
     // 2. The files that the engine reads.

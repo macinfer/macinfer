@@ -30,7 +30,14 @@ elseif(MACINFER_HAVE_METAL_COMPILER)
       "${CMAKE_CURRENT_SOURCE_DIR}/inkling2_matmul.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/inkling2_prompt.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/inkling2_attention_tiled.h"
-      "${CMAKE_CURRENT_SOURCE_DIR}/inkling2_attention_split.h")
+      "${CMAKE_CURRENT_SOURCE_DIR}/inkling2_attention_split.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_params.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_common.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_ops.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_deltanet.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attention.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_matmul.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_prompt.h")
   install(FILES "${CMAKE_BINARY_DIR}/engine.metallib"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/macinfer")
 else()

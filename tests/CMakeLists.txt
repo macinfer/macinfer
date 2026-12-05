@@ -26,6 +26,9 @@ add_executable(macinfer_tests
   kernels/v4_prompt_test.cpp
   kernels/inkling2_prompt_test.cpp
   kernels/inkling2_attention_test.cpp
+  kernels/qwen4_layer_gpu_test.cpp
+  kernels/qwen4_kernels_test.cpp
+  kernels/qwen4_prompt_test.cpp
   tokenizer/tokenizer_test.cpp
   tokenizer/bpe_test.cpp
   tokenizer/hash_tables_test.cpp
@@ -33,6 +36,8 @@ add_executable(macinfer_tests
   tokenizer/harmony_parser_test.cpp
   tokenizer/deepseek_tokenizer_test.cpp
   tokenizer/inkling2_tokenizer_test.cpp
+  tokenizer/qwen4_tokenizer_test.cpp
+  tokenizer/qwen4_parser_test.cpp
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp
@@ -42,6 +47,9 @@ add_executable(macinfer_tests
   server/inkling2_server_test.cpp
   server/inkling2_control_test.cpp
   server/inkling2_chat_completions_test.cpp
+  server/qwen4_server_test.cpp
+  server/qwen4_control_test.cpp
+  server/qwen4_chat_completions_test.cpp
   server/responses_test.cpp
   server/inkling2_responses_test.cpp
   hub/hub_test.cpp
@@ -52,6 +60,7 @@ add_executable(macinfer_tests
   generate/session_test.cpp
   generate/conversation_test.cpp
   generate/inkling2_conversation_test.cpp
+  generate/qwen4_conversation_test.cpp
   generate/greedy_gate_test.cpp
   generate/prefix_state_test.cpp
   generate/state_slots_test.cpp
@@ -62,6 +71,7 @@ add_executable(macinfer_tests
   experts/cache_policy_test.cpp
   experts/expert_store_test.cpp
   experts/memory_watch_test.cpp
+  experts/cache_watch_test.cpp
   experts/routing_trace_test.cpp
   experts/cache_simulator_test.cpp
   experts/token_groups_test.cpp
@@ -98,6 +108,16 @@ add_executable(macinfer_tests
   model/inkling2_gpu_test.cpp
   model/inkling2_real_layer_test.cpp
   model/inkling2_real_gpu_test.cpp
+  model/qwen4_config_test.cpp
+  model/qwen4_linear_test.cpp
+  model/qwen4_layer_test.cpp
+  model/qwen4_model_test.cpp
+  model/qwen4_repack_test.cpp
+  model/qwen4_gpu_test.cpp
+  model/qwen4_real_gpu_test.cpp
+  model/qwen4_real_model_test.cpp
+  model/qwen4_real_layer_test.cpp
+  model/qwen4_runner_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp
   end_to_end/deepseek_v4_chat_test.cpp
   end_to_end/inkling2_chat_test.cpp

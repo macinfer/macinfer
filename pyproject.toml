@@ -21,6 +21,16 @@ fixtures = [
     # The Inkling-2-Mini fixtures run the inkling2_loop port of this exact version (ADR-066).
     "transformers==5.24.1",
 ]
+# The Qwen 4 fixtures run the qwen4_moe code of this exact version. It conflicts with the
+# Inkling pin above, so it has its own group: uv run --group fixtures-qwen4 ...
+fixtures-qwen4 = [
+    "torch",
+    "transformers==5.26.0",
+    # transformers needs it to read an FP8 checkpoint, which it decodes at load time.
+    "accelerate",
+    # The release's own tokenizer reads its BPE ranks with tiktoken.
+    "tiktoken",
+]
 plots = [
     "matplotlib",
 ]
@@ -28,3 +38,6 @@ plots = [
 # The Python files are scripts, not a package to install.
 [tool.uv]
 package = false
+conflicts = [
+    [{ group = "fixtures" }, { group = "fixtures-qwen4" }],
+]

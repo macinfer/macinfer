@@ -5,7 +5,8 @@
 // the whole conversation as messages with roles, the tools as functions, and the sampling
 // settings. parse_chat_request() reads the body into a ChatRequest. Each model maps it to its
 // own format: server/chat_completions.hpp for DeepSeek-V4, server/inkling2/chat_completions.hpp
-// for Inkling-2-Mini. The messages:
+// for Inkling-2-Mini, and the format's chat_request() on the shared server
+// (server/shared/format.hpp), for example Qwen 4's. The messages:
 //   system, developer  instructions; the text of a string or of text parts
 //   user               the user's text; image, audio and file parts get 400
 //   assistant          an earlier answer: its text, its tool_calls with JSON-string

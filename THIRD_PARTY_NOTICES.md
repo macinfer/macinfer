@@ -11,6 +11,18 @@ MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICE
 - Use: `src/model/inkling2/` is a C++ port of that Python code. `tools/fixtures/make_inkling2_fixtures.py` runs it to write reference values.
 - Changes: MacInfer wrote the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
 
+- Source: the `qwen4_moe` model code of Hugging Face transformers 5.26.0. Copyright 2026 The Qwen Team and The HuggingFace Inc. team.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/model/qwen4/` is a C++ port of that Python code. `tools/fixtures/make_qwen4_fixtures.py` runs it to write reference values into `tests/fixtures/qwen4/`, with random weights.
+- Changes: MacInfer writes the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
+
+### Qwen 4 chat encoding
+
+- Source: `encoding_qwen4.py` and `tokenization_qwen4.py`, which come with the Qwen4-35B-A3B release (`Qwen/Qwen4-35B-A3B`). Copyright 2026 the Qwen Team, Alibaba Group.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/tokenizer/qwen4_chat.cpp` is a C++ port of the chat encoder. `tools/fixtures/make_qwen4_tokenizer_fixtures.py` runs the release's encoder and its BPE to write `tests/fixtures/qwen4/chat.json`: texts, conversations and their token IDs.
+- Changes: MacInfer writes the port in C++. No file of the release is in this repository.
+
 ### DeepSeek-V4 reference code
 
 - Source: `inference/model.py` and `inference/kernel.py`, which come with the DeepSeek-V4-Flash-0731 checkpoint. Copyright (c) 2023 DeepSeek.

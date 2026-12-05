@@ -2589,8 +2589,9 @@ int cmd_serve_qwen4(const std::vector<std::string>& args) {
     const server::shared::ModelRequest first{.path = dir};
     const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
-                     "Serving Qwen 4 on http://127.0.0.1:{}: POST /v1/messages, and the control "
-                     "API under /macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
+                     "Serving Qwen 4 on http://127.0.0.1:{}: POST /v1/messages, POST "
+                     "/v1/chat/completions, and the control API under /macinfer/v1/; {}. The "
+                     "model loads now. Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key");
     });
     if (!served) {

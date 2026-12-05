@@ -734,6 +734,7 @@ select {
 .bar-fill.is-blue { background: var(--blue); }
 .bar-fill.is-green { background: var(--green); }
 .bar-fill.is-grey { background: #a3a3a3; }
+.bar-fill.is-violet { background: #6d28d9; }
 
 .bench-foot {
   margin-top: 1.25rem;

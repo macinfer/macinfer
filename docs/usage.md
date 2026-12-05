@@ -10,9 +10,10 @@ Each model runs text generation only. The speeds below are examples from one Mac
 | --- | --- | --- | --- | --- | --- |
 | `openai/gpt-oss-20b` | 20B / 3.6B | MXFP4, BF16 | 13.8 GB | `generate`, `info`, `plan` | 65 to 67 tok/s decode (in RAM), 2,179 to 2,804 tok/s prefill |
 | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4, MXFP8, BF16 | 18.9 GB | `generate`, `chat`, `serve` | 24.8 to 25.0 tok/s decode (6 GB cache), 21.0 tok/s at 31.2K context, up to 262K context |
+| `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8, BF16 | 58.5 GB | `generate`, `chat`, `serve` | 30.0 to 30.4 tok/s decode (10 GB cache), 21.3 tok/s after a 2.4K prompt, 8.7 s for a 2.4K prompt |
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
 
-`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731` run on the GPU. If other apps need RAM, these two models give memory back.
+`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini`, `Qwen4-35B-A3B` and `DeepSeek-V4-Flash-0731` run on the GPU. If other apps need RAM, these three models give memory back.
 
 ## Download models with `macinfer pull`
 

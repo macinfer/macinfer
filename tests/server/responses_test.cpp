@@ -94,8 +94,9 @@ TEST(ResponsesRequest, ReadsACodexToolRound) {
         chat.tools[0].dump(),
         R"({"name":"bash","description":"Run.","parameters":{"type":"object","properties":{"command":{"type":"string"}}}})");
     EXPECT_EQ(chat.tools[1]["name"], "spawn_agent");
-    EXPECT_EQ(request->namespaces.at("spawn_agent"), "agents");
-    EXPECT_FALSE(request->namespaces.contains("bash"));
+    EXPECT_EQ(request->origins.at("spawn_agent").space, "agents");
+    EXPECT_EQ(request->origins.at("spawn_agent").name, "spawn_agent");
+    EXPECT_FALSE(request->origins.contains("bash"));
 
     EXPECT_EQ(request->echo["tool_choice"], "auto");
     EXPECT_EQ(request->echo["max_output_tokens"], 300);
@@ -119,6 +120,76 @@ TEST(ResponsesRequest, ReadsACodexToolRound) {
     EXPECT_EQ(plain->chat.tool_choice.mode, ToolChoice::Mode::None);
 }
 
+// Items that Codex can put in the history must not stop a conversation: an image in a tool's
+// output becomes a note, a configuration_update is ignored, and additional_tools join the
+// tools.
+TEST(ResponsesRequest, KeepsACodexConversationGoing) {
+    const auto request = parse_responses_request(R"({
+      "tools": [{"type": "function", "name": "view_image", "parameters": {"type": "object"}}],
+      "input": [
+        {"role": "user", "content": "Look at a.png."},
+        {"type": "function_call", "call_id": "call_1_0", "name": "view_image",
+         "arguments": "{\"path\":\"a.png\"}"},
+        {"type": "function_call_output", "call_id": "call_1_0", "output": [
+          {"type": "input_text", "text": "a.png:"},
+          {"type": "input_image", "image_url": "data:image/png;base64,iVBOR"}]},
+        {"type": "configuration_update", "reasoning": {"effort": "low"}},
+        {"type": "additional_tools", "role": "developer", "tools": [
+          {"type": "function", "name": "view_image", "parameters": {"type": "object"}},
+          {"type": "function", "name": "lookup", "parameters": {"type": "object"}}]},
+        {"role": "user", "content": "And now?"}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    const ChatRequest& chat = request->chat;
+    ASSERT_EQ(chat.messages.size(), 4U);
+    EXPECT_EQ(chat.messages[2].role, Role::Tool);
+    EXPECT_EQ(chat.messages[2].text, "a.png:\n\n(an image: this model reads text only)");
+    EXPECT_EQ(chat.messages[3].text, "And now?");
+    ASSERT_EQ(chat.tools.size(), 2U) << "view_image comes again and is not added twice";
+    EXPECT_EQ(chat.tools[1]["name"], "lookup");
+}
+
+// Two namespaces can hold tools with one name, as two MCP servers can. The model then sees a
+// clashing tool as "<namespace>__<name>", and the call goes back with its own name and its
+// namespace.
+TEST(ResponsesRequest, GivesClashingNamespaceToolsTheirNamespace) {
+    const auto request = parse_responses_request(R"({
+      "tools": [
+        {"type": "namespace", "name": "docs", "tools": [{"type": "function", "name": "search"}]},
+        {"type": "function", "name": "search"},
+        {"type": "namespace", "name": "web", "tools": [{"type": "function", "name": "search"},
+                                                      {"type": "function", "name": "open"}]}],
+      "input": [
+        {"role": "user", "content": "Find it."},
+        {"type": "function_call", "call_id": "call_1_0", "name": "search", "namespace": "web",
+         "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1_0", "output": "found"}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    const ChatRequest& chat = request->chat;
+    ASSERT_EQ(chat.tools.size(), 4U);
+    EXPECT_EQ(chat.tools[0]["name"], "docs__search") << "the plain name is the function's";
+    EXPECT_EQ(chat.tools[1]["name"], "search");
+    EXPECT_EQ(chat.tools[2]["name"], "web__search");
+    EXPECT_EQ(chat.tools[3]["name"], "open");
+    EXPECT_EQ(request->origins.at("web__search").space, "web");
+    EXPECT_EQ(request->origins.at("open").space, "web");
+    ASSERT_EQ(chat.messages[1].tool_calls.size(), 1U);
+    EXPECT_EQ(chat.messages[1].tool_calls[0].name, "web__search") << "the name the model wrote";
+
+    ResponseStream stream("msg_1", "m", 1, *request);
+    const std::vector<tokenizer::ToolCall> calls{
+        {"", "web__search", "{}"}, {"", "search", "{}"}, {"", "open", "{}"}};
+    const auto checked = test::check_responses(stream.start(1, 0) + stream.tool_calls(calls) +
+                                               stream.finish("tool_use", 3));
+    ASSERT_EQ(checked.error, "");
+    ASSERT_EQ(checked.calls.size(), 3U);
+    EXPECT_EQ(checked.calls[0].name, "search");
+    EXPECT_EQ(checked.calls[0].space, "web");
+    EXPECT_EQ(checked.calls[1].name, "search");
+    EXPECT_EQ(checked.calls[1].space, "");
+    EXPECT_EQ(checked.calls[2].name, "open");
+    EXPECT_EQ(checked.calls[2].space, "web");
+}
+
 TEST(ResponsesRequest, RefusesWhatTheServerCannotDo) {
     const auto refused = [](const std::string& body, std::string_view part) {
         const auto request = parse_responses_request(body);
@@ -137,6 +208,10 @@ TEST(ResponsesRequest, RefusesWhatTheServerCannotDo) {
             "image_url": "https://example.com/a.png"}]}]})",
             "input_image");
     refused(R"({"input": [{"type": "item_reference", "id": "msg_1"}]})", "keeps no responses");
+    refused(R"({"input": [{"type": "compaction", "encrypted_content": "gAAAAB..."}]})",
+            "remote_compaction");
+    refused(R"({"input": [{"role": "user", "content": "Hi"}, {"type": "compaction_trigger"}]})",
+            "remote_compaction");
     refused(R"({"input": [{"type": "local_shell_call", "call_id": "c"}]})", "local_shell_call");
     refused(R"({"input": [{"type": "function_call", "name": "bash"}]})", "call_id");
     refused(R"({"input": [{"type": "function_call_output", "output": "x"}]})", "call_id");
@@ -219,6 +294,16 @@ TEST(ResponseStream, StreamsEventsThatCodexReads) {
     ASSERT_EQ(failed_checked.error, "") << failed;
     EXPECT_EQ(failed_checked.status, "failed");
     EXPECT_EQ(failed_checked.response["error"]["message"], "the request was cancelled");
+    EXPECT_EQ(failed_checked.response["error"]["code"], "invalid_prompt")
+        << "a code that Codex does not retry, so a cancel stays a cancel";
+    ResponseStream busy("msg_3", "m", 1, *plain_request);
+    const auto busy_checked =
+        test::check_responses(busy.start(1, 0) + busy.error({529, "overloaded_error", "busy"}));
+    EXPECT_EQ(busy_checked.response["error"]["code"], "server_is_overloaded");
+    ResponseStream broken("msg_4", "m", 1, *plain_request);
+    const auto broken_checked =
+        test::check_responses(broken.start(1, 0) + broken.error({500, "api_error", "bad"}));
+    EXPECT_EQ(broken_checked.response["error"]["code"], "api_error");
 }
 
 // The Responses request gives DeepSeek-V4 the prompt that the same conversation gives on the

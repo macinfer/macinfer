@@ -66,7 +66,7 @@ export MACINFER_API_KEY=macinfer
 codex
 ```
 
-Keep `model_context_window` at the context of the server. Codex does not know the model, so it prints `Model metadata for inkling-2-mini not found` once. You can ignore it. Do not set `wire_api = "chat"`: Codex refuses to start with it. Codex offers its web search in every request, but the model does not see that tool, because the server cannot search the web. Codex sends no effort unless you set `model_reasoning_effort`, so Inkling-2-Mini thinks at `high`.
+Keep `model_context_window` at the context of the server. Codex does not know the model, so it prints `Model metadata for inkling-2-mini not found` once. You can ignore it. Do not set `wire_api = "chat"`: Codex refuses to start with it. Codex offers its web search in every request, but the model does not see that tool, because the server cannot search the web. Codex sends no effort unless you set `model_reasoning_effort`, so Inkling-2-Mini thinks at `high`. The models read text only: an image that a tool such as `view_image` returns reaches the model as a short note. Do not set `capabilities.remote_compaction` for this provider. Codex then compacts a long session with a normal turn.
 
 Test on an M5 Pro with 24 GB, with Codex 0.174.0 and Inkling-2-Mini: Codex sends about 11,000 tokens of instructions and tool definitions. The first answer of a new session took 17 s. A task that read, fixed and ran a Python file took 31.7 s in three turns. The second and third turns reused all but 95 and 48 tokens of the prompt.
 

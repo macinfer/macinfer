@@ -3,6 +3,7 @@
 #include "server/responses.hpp"
 
 #include <format>
+#include <set>
 
 namespace macinfer::server {
 namespace {
@@ -33,8 +34,11 @@ std::unexpected<ApiError> refuse(std::string message) {
 
 // The text of a message's content or of a call's output: a string, or an array of parts. The
 // text parts join with blank lines, as in a Chat Completions request. This server reads text
-// only, so an image, file or audio part gets 400.
-std::expected<std::string, ApiError> content_text(const Json* content, std::string_view where) {
+// only, so an image, file or audio part of a message gets 400. In a call's output
+// (`tool_output`) it becomes a short note instead: the client sends that output again in every
+// later request, so a 400 would stop the whole conversation.
+std::expected<std::string, ApiError> content_text(const Json* content, std::string_view where,
+                                                  bool tool_output) {
     if (content == nullptr) {
         return std::string();
     }
@@ -53,6 +57,11 @@ std::expected<std::string, ApiError> content_text(const Json* content, std::stri
             text = string_field(part, "text");
         } else if (type == "refusal") {
             text = string_field(part, "refusal");
+        } else if ((type == "input_image" || type == "input_file" || type == "input_audio") &&
+                   tool_output) {
+            text = type == "input_image"  ? "(an image: this model reads text only)"
+                   : type == "input_file" ? "(a file: this model reads text only)"
+                                          : "(audio: this model reads text only)";
         } else if (type == "input_image" || type == "input_file" || type == "input_audio") {
             return refuse(std::format("{}[{}]: {} parts are not supported; this server reads "
                                       "text only",
@@ -109,8 +118,142 @@ std::string reasoning_text(const Json& item) {
     return out;
 }
 
+// A function tool as the Chat Completions route keeps it: {"name", "description",
+// "parameters"}, in that order, so the same tool gives the same prompt on every API.
+std::expected<Json, ApiError> function_tool(const Json& tool, std::string_view where) {
+    const std::string_view name = string_field(tool, "name");
+    if (name.empty()) {
+        return refuse(std::string(where) + ".name: a non-empty string");
+    }
+    Json out = Json::object();
+    out["name"] = name;
+    if (const Json* description = field_ptr(tool, "description");
+        description != nullptr && description->is_string()) {
+        out["description"] = *description;
+    }
+    if (const Json* parameters = field_ptr(tool, "parameters")) {
+        if (!parameters->is_object()) {
+            return refuse(std::string(where) + ".parameters: a JSON Schema object");
+        }
+        out["parameters"] = *parameters;
+    }
+    return out;
+}
+
+// The model's name of a namespace's tool when another tool has its own name. Codex groups
+// tools in namespaces so that two of them can share a name, for example the tools of two MCP
+// servers.
+std::string qualified_name(std::string_view space, std::string_view name) {
+    return std::format("{}__{}", space, name);
+}
+
+bool has_tool(const ResponsesRequest& request, std::string_view name) {
+    for (const Json& tool : request.chat.tools) {
+        if (tool["name"] == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The name that the model sees for the tool `name` of the namespace `space` (empty: no
+// namespace), or empty when the request has no such tool.
+std::string model_name(const ResponsesRequest& request, std::string_view space,
+                       std::string_view name) {
+    if (space.empty()) {
+        return has_tool(request, name) && !request.origins.contains(name) ? std::string(name)
+                                                                          : std::string();
+    }
+    for (const auto& [seen, origin] : request.origins) {
+        if (origin.space == space && origin.name == name) {
+            return seen;
+        }
+    }
+    return {};
+}
+
+// Adds one function tool. `reserved` holds the names of the function tools outside
+// namespaces in the same list, which a namespace's tool never takes. `again`: a tool that the
+// request has already is skipped, because Codex can repeat tools in additional_tools items.
+std::expected<void, ApiError> add_function(ResponsesRequest& request, const Json& tool,
+                                           const std::string& where, std::string_view space,
+                                           const std::set<std::string, std::less<>>& reserved,
+                                           bool again) {
+    auto function = function_tool(tool, where);
+    if (!function) {
+        return std::unexpected(function.error());
+    }
+    const std::string name = (*function)["name"].get<std::string>();
+    if (again && !model_name(request, space, name).empty()) {
+        return {};
+    }
+    std::string seen = name;
+    if (!space.empty() && (reserved.contains(name) || has_tool(request, name))) {
+        seen = qualified_name(space, name);
+    }
+    if (has_tool(request, seen)) {
+        return refuse(std::format("{}: two tools are named \"{}\"", where, seen));
+    }
+    if (!space.empty()) {
+        request.origins.emplace(seen, ToolOrigin{std::string(space), name});
+        (*function)["name"] = seen;
+    }
+    request.chat.tools.push_back(std::move(*function));
+    return {};
+}
+
+// Adds a list of tools: the request's tools, or those of an additional_tools item (`again`).
+std::expected<void, ApiError> add_tools(const Json& tools, std::string_view where,
+                                        ResponsesRequest& request, bool again) {
+    if (!tools.is_array()) {
+        return refuse(std::string(where) + ": an array");
+    }
+    std::set<std::string, std::less<>> reserved;
+    for (const Json& tool : tools) {
+        if (string_field(tool, "type") == "function" && !string_field(tool, "name").empty()) {
+            reserved.emplace(string_field(tool, "name"));
+        }
+    }
+    for (std::size_t i = 0; i < tools.size(); ++i) {
+        const Json& tool = tools[i];
+        const std::string place = std::format("{}[{}]", where, i);
+        const std::string_view type = string_field(tool, "type");
+        if (type == "function") {
+            if (auto added = add_function(request, tool, place, {}, reserved, again); !added) {
+                return added;
+            }
+        } else if (type == "namespace") {
+            const std::string_view space = string_field(tool, "name");
+            const Json* inner = field_ptr(tool, "tools");
+            if (space.empty() || inner == nullptr || !inner->is_array()) {
+                return refuse(place + ": a namespace needs a name and an array of tools");
+            }
+            for (std::size_t j = 0; j < inner->size(); ++j) {
+                const std::string at = std::format("{}.tools[{}]", place, j);
+                if (string_field((*inner)[j], "type") != "function") {
+                    return refuse(at + ".type: function");
+                }
+                if (auto added = add_function(request, (*inner)[j], at, space, reserved, again);
+                    !added) {
+                    return added;
+                }
+            }
+        } else if (type == "web_search" || type == "web_search_preview") {
+            // Codex offers it in every request. This server cannot search the web, so the
+            // model does not see the tool.
+            continue;
+        } else {
+            return refuse(std::format("{}.type: {} tools are not supported; this server runs "
+                                      "function tools",
+                                      place, type));
+        }
+    }
+    return {};
+}
+
 std::expected<void, ApiError> parse_item(const Json& item, std::size_t index,
-                                         std::vector<ChatTurn>& turns) {
+                                         ResponsesRequest& request) {
+    std::vector<ChatTurn>& turns = request.chat.messages;
     const std::string where = std::format("input[{}]", index);
     if (!item.is_object()) {
         return refuse(where + ": an object");
@@ -122,7 +265,7 @@ std::expected<void, ApiError> parse_item(const Json& item, std::size_t index,
     }
     if (type == "message") {
         const std::string_view role = string_field(item, "role");
-        auto text = content_text(field_ptr(item, "content"), where + ".content");
+        auto text = content_text(field_ptr(item, "content"), where + ".content", false);
         if (!text) {
             return std::unexpected(text.error());
         }
@@ -162,8 +305,13 @@ std::expected<void, ApiError> parse_item(const Json& item, std::size_t index,
         if (arguments != nullptr && !arguments->is_string()) {
             return refuse(where + ".arguments: a JSON object as a string");
         }
+        // The name that the model wrote: a namespace's tool can have its namespace in it.
+        std::string seen = model_name(request, string_field(item, "namespace"), name);
+        if (seen.empty()) {
+            seen = name;
+        }
         assistant_turn(turns).tool_calls.push_back(
-            {std::string(call_id), std::string(name),
+            {std::string(call_id), std::move(seen),
              arguments != nullptr ? arguments->get<std::string>() : "{}"});
         return {};
     }
@@ -172,7 +320,7 @@ std::expected<void, ApiError> parse_item(const Json& item, std::size_t index,
         if (call_id.empty()) {
             return refuse(where + ".call_id: the id of the call that this result answers");
         }
-        auto text = content_text(field_ptr(item, "output"), where + ".output");
+        auto text = content_text(field_ptr(item, "output"), where + ".output", true);
         if (!text) {
             return std::unexpected(text.error());
         }
@@ -180,94 +328,29 @@ std::expected<void, ApiError> parse_item(const Json& item, std::size_t index,
             {.role = Role::Tool, .text = std::move(*text), .tool_call_id = std::string(call_id)});
         return {};
     }
+    if (type == "additional_tools") {
+        const Json* tools = field_ptr(item, "tools");
+        if (tools == nullptr) {
+            return {};
+        }
+        return add_tools(*tools, where + ".tools", request, /*again=*/true);
+    }
+    if (type == "configuration_update") {
+        return {}; // the request's own reasoning field sets the effort
+    }
+    if (type == "compaction" || type == "context_compaction" || type == "compaction_trigger") {
+        return refuse(std::format(
+            "{}.type: {}: this server cannot compact a conversation; leave "
+            "capabilities.remote_compaction unset in the Codex provider, so Codex compacts with "
+            "a normal turn",
+            where, type));
+    }
     if (type == "item_reference") {
         return refuse(where + ": this server keeps no responses; send the items themselves");
     }
     return refuse(std::format("{}.type: {} items are not supported; this server reads message, "
                               "reasoning, function_call and function_call_output",
                               where, type));
-}
-
-// A function tool as the Chat Completions route keeps it: {"name", "description",
-// "parameters"}, in that order, so the same tool gives the same prompt on every API.
-std::expected<Json, ApiError> function_tool(const Json& tool, std::string_view where) {
-    const std::string_view name = string_field(tool, "name");
-    if (name.empty()) {
-        return refuse(std::string(where) + ".name: a non-empty string");
-    }
-    Json out = Json::object();
-    out["name"] = name;
-    if (const Json* description = field_ptr(tool, "description");
-        description != nullptr && description->is_string()) {
-        out["description"] = *description;
-    }
-    if (const Json* parameters = field_ptr(tool, "parameters")) {
-        if (!parameters->is_object()) {
-            return refuse(std::string(where) + ".parameters: a JSON Schema object");
-        }
-        out["parameters"] = *parameters;
-    }
-    return out;
-}
-
-std::expected<void, ApiError> parse_tools(const Json& tools, ResponsesRequest& request) {
-    if (!tools.is_array()) {
-        return refuse("tools: an array");
-    }
-    const auto add = [&](const Json& tool, const std::string& where,
-                         std::string_view space) -> std::expected<void, ApiError> {
-        auto function = function_tool(tool, where);
-        if (!function) {
-            return std::unexpected(function.error());
-        }
-        const std::string& name = (*function)["name"].get_ref<const std::string&>();
-        for (const Json& known : request.chat.tools) {
-            if (known["name"] == name) {
-                return refuse(std::format("{}: two tools are named \"{}\"", where, name));
-            }
-        }
-        if (!space.empty()) {
-            request.namespaces.emplace(name, space);
-        }
-        request.chat.tools.push_back(std::move(*function));
-        return {};
-    };
-    for (std::size_t i = 0; i < tools.size(); ++i) {
-        const Json& tool = tools[i];
-        const std::string where = std::format("tools[{}]", i);
-        const std::string_view type = string_field(tool, "type");
-        if (type == "function") {
-            if (auto added = add(tool, where, {}); !added) {
-                return added;
-            }
-        } else if (type == "namespace") {
-            // The model sees each tool of the namespace by its own name. A call of one goes
-            // back to the client with the namespace.
-            const std::string_view space = string_field(tool, "name");
-            const Json* inner = field_ptr(tool, "tools");
-            if (space.empty() || inner == nullptr || !inner->is_array()) {
-                return refuse(where + ": a namespace needs a name and an array of tools");
-            }
-            for (std::size_t j = 0; j < inner->size(); ++j) {
-                const std::string place = std::format("{}.tools[{}]", where, j);
-                if (string_field((*inner)[j], "type") != "function") {
-                    return refuse(place + ".type: function");
-                }
-                if (auto added = add((*inner)[j], place, space); !added) {
-                    return added;
-                }
-            }
-        } else if (type == "web_search" || type == "web_search_preview") {
-            // Codex offers it in every request. This server cannot search the web, so the
-            // model does not see the tool.
-            continue;
-        } else {
-            return refuse(std::format("{}.type: {} tools are not supported; this server runs "
-                                      "function tools",
-                                      where, type));
-        }
-    }
-    return {};
 }
 
 std::expected<ToolChoice, ApiError> parse_tool_choice(const Json* choice,
@@ -356,12 +439,18 @@ std::expected<ResponsesRequest, ApiError> parse_responses_request(std::string_vi
                 {.role = Role::System, .text = instructions->get<std::string>()});
         }
     }
+    // The tools first: a call in the input names a tool by the name that the model sees.
+    if (const Json* tools = field_ptr(json, "tools")) {
+        if (auto added = add_tools(*tools, "tools", out, /*again=*/false); !added) {
+            return std::unexpected(added.error());
+        }
+    }
     const Json* input = field_ptr(json, "input");
     if (input != nullptr && input->is_string()) {
         chat.messages.push_back({.role = Role::User, .text = input->get<std::string>()});
     } else if (input != nullptr && input->is_array() && !input->empty()) {
         for (std::size_t i = 0; i < input->size(); ++i) {
-            if (auto parsed = parse_item((*input)[i], i, chat.messages); !parsed) {
+            if (auto parsed = parse_item((*input)[i], i, out); !parsed) {
                 return std::unexpected(parsed.error());
             }
         }
@@ -369,11 +458,6 @@ std::expected<ResponsesRequest, ApiError> parse_responses_request(std::string_vi
         return refuse("input: a string or a non-empty array of items");
     }
 
-    if (const Json* tools = field_ptr(json, "tools")) {
-        if (auto parsed = parse_tools(*tools, out); !parsed) {
-            return std::unexpected(parsed.error());
-        }
-    }
     auto choice = parse_tool_choice(field_ptr(json, "tool_choice"), chat.tools);
     if (!choice) {
         return std::unexpected(choice.error());
@@ -443,7 +527,7 @@ std::expected<ResponsesRequest, ApiError> parse_responses_request(std::string_vi
 ResponseStream::ResponseStream(std::string message_id, std::string model, std::int64_t created,
                                const ResponsesRequest& request)
     : message_id_(std::move(message_id)), model_(std::move(model)), created_(created),
-      namespaces_(request.namespaces), encrypted_reasoning_(request.encrypted_reasoning),
+      origins_(request.origins), encrypted_reasoning_(request.encrypted_reasoning),
       echo_(request.echo) {
     const std::string_view id = message_id_;
     digits_ = std::string(id.starts_with(kMessagePrefix) ? id.substr(kMessagePrefix.size()) : id);
@@ -594,8 +678,10 @@ std::string ResponseStream::tool_calls(std::span<const tokenizer::ToolCall> call
                                   : parsed.dump(-1, ' ', false, Json::error_handler_t::replace);
         Json item = {{"type", "function_call"}, {"id", item_id},   {"call_id", call_id},
                      {"name", call.name},       {"arguments", ""}, {"status", "in_progress"}};
-        if (const auto space = namespaces_.find(call.name); space != namespaces_.end()) {
-            item["namespace"] = space->second;
+        // A namespace's tool goes back with its own name and its namespace.
+        if (const auto origin = origins_.find(call.name); origin != origins_.end()) {
+            item["name"] = origin->second.name;
+            item["namespace"] = origin->second.space;
         }
         out += event("response.output_item.added", {{"output_index", index}, {"item", item}});
         out += event("response.function_call_arguments.delta",
@@ -622,7 +708,13 @@ std::string ResponseStream::finish(std::string_view stop_reason, std::int64_t ou
 
 std::string ResponseStream::error(const ApiError& error) {
     status_ = "failed";
-    error_ = {{"code", error.type}, {"message", error.message}};
+    // Codex retries a failed response unless its code says not to. A cancelled request must
+    // stay cancelled: invalid_prompt is a code that Codex shows without a retry. An overload
+    // gets the code that Codex waits on before it tries again.
+    const std::string code = error.status == 499   ? "invalid_prompt"
+                             : error.status == 529 ? "server_is_overloaded"
+                                                   : error.type;
+    error_ = {{"type", error.type}, {"code", code}, {"message", error.message}};
     return begin() + event("response.failed", {{"response", object(status_)}});
 }
 

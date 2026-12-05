@@ -1,6 +1,7 @@
 # The local server of `macinfer serve`: the Anthropic Messages API and the OpenAI Chat
-# Completions API for DeepSeek-V4, a copy of it for Inkling-2-Mini in inkling2/ (milestone 10,
-# ADR-089), and the shared server in shared/ with the Qwen 4 format in qwen4/ (milestone 11).
+# Completions and Responses APIs for DeepSeek-V4, a copy of it for Inkling-2-Mini in inkling2/
+# (milestone 10, ADR-089, ADR-090), and the shared server in shared/ with the Qwen 4 format in
+# qwen4/ (milestone 11).
 target_sources(macinfer_engine PRIVATE
   anthropic.cpp
   answers.cpp
@@ -10,6 +11,7 @@ target_sources(macinfer_engine PRIVATE
   engine.cpp
   http.cpp
   openai.cpp
+  responses.cpp
   serve.cpp
   status.cpp
 

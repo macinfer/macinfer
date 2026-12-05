@@ -35,6 +35,7 @@ add_executable(macinfer_tests
   tokenizer/harmony_parser_test.cpp
   tokenizer/deepseek_tokenizer_test.cpp
   tokenizer/inkling2_tokenizer_test.cpp
+  tokenizer/qwen4_tokenizer_test.cpp
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp

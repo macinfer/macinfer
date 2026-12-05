@@ -12,4 +12,5 @@ target_sources(macinfer_engine PRIVATE
   deepseek_parser.cpp
   inkling2_chat.cpp
   inkling2_parser.cpp
+  qwen4_chat.cpp
 )

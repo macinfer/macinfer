@@ -28,6 +28,8 @@ fixtures-qwen4 = [
     "transformers==5.26.0",
     # transformers needs it to read an FP8 checkpoint, which it decodes at load time.
     "accelerate",
+    # The release's own tokenizer reads its BPE ranks with tiktoken.
+    "tiktoken",
 ]
 plots = [
     "matplotlib",

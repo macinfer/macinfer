@@ -45,6 +45,8 @@ add_executable(macinfer_tests
   server/server_test.cpp
   server/inkling2_server_test.cpp
   server/inkling2_control_test.cpp
+  server/qwen4_server_test.cpp
+  server/qwen4_control_test.cpp
   hub/hub_test.cpp
   hub/pull_test.cpp
   sampler/sampler_test.cpp

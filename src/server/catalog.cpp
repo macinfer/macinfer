@@ -106,7 +106,8 @@ Result<std::vector<ModelFolder>> find_model_folders(const std::filesystem::path&
                            .path = path,
                            .family = model_family(path),
                            .repacked = experts::is_repacked(path / "macinfer"),
-                           .max_context = model_max_context(path)});
+                           .max_context = model_max_context(path),
+                           .disk = hub::read_folder_disk(path)});
     }
     if (error) {
         return fail(ErrorCode::Io, "cannot read {}: {}", root.string(), error.message());
@@ -124,7 +125,11 @@ Json model_folder_json(const ModelFolder& folder) {
                 {"family", id ? Json(*id) : Json(nullptr)},
                 {"serve", served != nullptr},
                 {"repacked", folder.repacked},
-                {"max_context", folder.max_context ? Json(*folder.max_context) : Json(nullptr)}};
+                {"max_context", folder.max_context ? Json(*folder.max_context) : Json(nullptr)},
+                {"state", hub::folder_state_id(folder.disk.state)},
+                {"bytes", folder.disk.bytes},
+                {"repo", folder.disk.repo ? Json(*folder.disk.repo) : Json(nullptr)},
+                {"commit", folder.disk.commit ? Json(*folder.disk.commit) : Json(nullptr)}};
     if (served != nullptr) {
         out["default_thinking"] = served->default_thinking;
         out["efforts"] = efforts_json(*served);

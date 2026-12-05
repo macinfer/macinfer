@@ -44,7 +44,7 @@ MacInfer compiles into one static library, `macinfer_engine`, linked by `macinfe
 - `src/sampler/`: greedy, temperature, and top-p sampling.
 - `src/generate/`: token loop, single-prompt session, multi-turn conversation state, prefix checkpoints, and SSD conversation slots.
 - `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the OpenAI Chat Completions API (`POST /v1/chat/completions`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). Both APIs share the prompt tokens, the answer memory and the engine. See [ADR-062](adr/ADR-062-macinfer-serve.md), [ADR-077](adr/ADR-077-inkling-2-mini-serve.md) and [ADR-089](adr/ADR-089-serve-openai-chat-completions.md).
-- `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)).
+- `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)). It also gives the size, the state and the removal of model folders for `macinfer models` and `macinfer rm` ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)).
 - `src/profile/`: per-token profile row types and `macinfer profile-report`.
 - `src/cli/`: the `macinfer` command-line interface.
 
@@ -99,6 +99,8 @@ The pull reads `config.json` first. If no supported family has its `model_type`,
 Each file downloads into `<name>.part`. After a break, the next pull continues at the end of the part file with an HTTP Range request. When the size and the checksum match the file list of the Hub, the file gets its final name. The checksum is the SHA-256 of a large file, or the git object id of a small file. The record `.macinfer-pull.json` keeps the checked files, so a second pull reads nothing. libcurl and CommonCrypto, both part of macOS, do the transfer and the checksums.
 
 The folder of model folders is `--dir`, else `MACINFER_MODELS_DIR`, else `~/.macinfer/models`. `HF_TOKEN` gives a token for gated repos, and `HF_ENDPOINT` names a mirror of the Hub.
+
+`macinfer models` shows the state, the size and the source of each model folder, and `macinfer rm <model>` deletes one after a question ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)). A folder is `ready`, `not repacked`, `repack due` or `download stopped`. The repack is due when `config.json`, the index or a weight file that the index lists is newer than `macinfer/experts.json`. A stopped download leaves part files. The source is the repo and the commit in `.macinfer-pull.json`. rm takes only a folder name inside the models folder, and the folder must hold a file that only a model folder has.
 
 ## Toolchain
 

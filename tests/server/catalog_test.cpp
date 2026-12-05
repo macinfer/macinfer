@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <nlohmann/json.hpp>
@@ -153,6 +154,15 @@ TEST(Catalog, FindsModelFoldersWithTheirFamilyAndRepack) {
     EXPECT_TRUE(v4["max_context"].is_null()) << "its config has only a model_type";
     EXPECT_EQ(by_id("v4-link")["repacked"], true);
     EXPECT_EQ(by_id("half")["repacked"], false);
+    // What the folder holds on the SSD (hub/model_store.hpp). A link shows the files that it
+    // names. No folder here came from `macinfer pull`, so none has a source.
+    EXPECT_EQ(v4["state"], "ready");
+    EXPECT_TRUE(v4["bytes"].is_number_unsigned());
+    EXPECT_GT(v4["bytes"].get<std::uint64_t>(), 0u);
+    EXPECT_EQ(by_id("v4-link")["bytes"], v4["bytes"]);
+    EXPECT_EQ(by_id("half")["state"], "not_repacked");
+    EXPECT_TRUE(v4["repo"].is_null());
+    EXPECT_TRUE(v4["commit"].is_null());
 
     const auto ink = by_id("ink");
     EXPECT_EQ(ink["family"], "inkling-2-mini");

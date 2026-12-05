@@ -2,6 +2,7 @@
 // an app runs it, and read its output as an app reads it.
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -39,11 +40,39 @@ TEST(ModelsCommand, JsonListsTheFoldersOfDir) {
     EXPECT_EQ(deepseek["default_context"], 65536);
     EXPECT_EQ(deepseek["default_thinking"], false);
     EXPECT_TRUE(deepseek["max_context"].is_null()) << "its config has only a model_type";
+    EXPECT_EQ(deepseek["state"], "ready");
+    EXPECT_TRUE(deepseek["bytes"].is_number_unsigned());
+    EXPECT_TRUE(deepseek["repo"].is_null());
     const auto& gpt = json["models"][1];
     EXPECT_EQ(gpt["family"], "gpt-oss");
     EXPECT_EQ(gpt["serve"], false);
     EXPECT_EQ(gpt["repacked"], false);
+    EXPECT_EQ(gpt["state"], "not_repacked");
     EXPECT_FALSE(gpt.contains("efforts"));
+}
+
+TEST(ModelsCommand, ShowsTheSourceOfPullAndAStoppedDownload) {
+    TempDir root;
+    write_model_folder(root / "gpt-oss-20b", "gpt_oss", true);
+    write_file(root / "gpt-oss-20b" / ".macinfer-pull.json",
+               R"({"repo": "openai/gpt-oss-20b", "commit": "6cee5e81ee83917806bb", "files": {}})");
+    write_file(root / "gpt-oss-20b" / "model.safetensors.part", std::string(2'500'000, 'w'));
+
+    const auto json = run_macinfer({"models", "--dir", root.path().string(), "--json"});
+    ASSERT_EQ(json.exit_code, 0) << json.err;
+    const auto model = nlohmann::json::parse(json.out)["models"][0];
+    EXPECT_EQ(model["state"], "download_stopped");
+    EXPECT_EQ(model["repo"], "openai/gpt-oss-20b");
+    EXPECT_EQ(model["commit"], "6cee5e81ee83917806bb");
+    EXPECT_GE(model["bytes"].get<std::uint64_t>(), 2'500'000u);
+
+    const auto table = run_macinfer({"models", "--dir", root.path().string()});
+    ASSERT_EQ(table.exit_code, 0) << table.err;
+    for (const char* text :
+         {"download stopped", "2.5 MB", "openai/gpt-oss-20b@6cee5e8", "in 1 folder",
+          "macinfer rm <id>", "gpt-oss-20b: run the same macinfer pull again"}) {
+        EXPECT_NE(table.out.find(text), std::string::npos) << text << " in:\n" << table.out;
+    }
 }
 
 TEST(ModelsCommand, TheEnvironmentNamesTheFolderWithoutDir) {
@@ -88,10 +117,16 @@ TEST(ModelsCommand, PrintsATableWithoutJson) {
     ASSERT_EQ(run.exit_code, 0) << run.err;
     for (const char* text :
          {"deepseek-v4", "inkling-2-mini", "low, high, max", "65536", "deepseek-v4-flash",
-          "gpt-oss-20b", "repacked", "thinks by default", "max context"}) {
+          "gpt-oss-20b", "state", "ready", "not repacked", "size", "source", "thinks by default",
+          "max context", "in 2 folders"}) {
         EXPECT_NE(run.out.find(text), std::string::npos) << text << " in:\n" << run.out;
     }
     EXPECT_EQ(run.out.find('{'), std::string::npos) << "no JSON in the table";
+    // The folder that needs a repack gets the command for that folder.
+    EXPECT_NE(run.out.find("gpt-oss-20b: run macinfer-repack " + (root / "gpt-oss-20b").string()),
+              std::string::npos)
+        << run.out;
+    EXPECT_EQ(run.out.find("deepseek-v4-flash: run"), std::string::npos) << "it is ready";
 }
 
 TEST(ModelsCommand, BadArgumentsFail) {

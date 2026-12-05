@@ -99,3 +99,7 @@ Consequences:
 - `macinfer models --dir models` on the M5 Pro lists `deepseek-v4-flash-0731` and `inkling-2-mini` as served and repacked, with a longest context of 1,048,576 each. It lists `gpt-oss-20b` as repacked but not served, with 131,072.
 - Tests compare the table with both request parsers, scan test folders, run the `macinfer` program with and without `--dir` and `$MACINFER_MODELS_DIR`, and call the new routes over HTTP on both servers. The HTTP tests of an unloaded server need no tokenizer, so they also run without the model folders.
 - `max_context` is the model's limit, not the server's. A load still uses `default_context` unless its request names a context, and the status gives the server's context as `context.window_tokens`.
+
+## Amended on 2026-12-04: the folders on the SSD
+
+[ADR-088](ADR-088-model-folders-on-the-ssd.md) adds `state`, `bytes`, `repo` and `commit` to each folder of `macinfer models`. In the table, the column `state` replaces `repacked`. The JSON field `repacked` stays.

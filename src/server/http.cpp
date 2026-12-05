@@ -8,11 +8,13 @@
 #include "server/catalog.hpp"
 #include "server/chat_completions.hpp"
 #include "server/openai.hpp"
+#include "server/responses.hpp"
 
 namespace macinfer::server {
 namespace {
 
 constexpr std::string_view kChatCompletions = "/v1/chat/completions";
+constexpr std::string_view kResponses = "/v1/responses";
 
 void reply_error(httplib::Response& res, const ApiError& error) {
     res.status = error.status;
@@ -59,6 +61,27 @@ std::string apply(MessageStream& stream, const Update& update, bool& ended) {
 
 // The same for a Chat Completions answer.
 std::string apply(CompletionStream& stream, const Update& update, bool& ended) {
+    switch (update.kind) {
+    case Update::Kind::Started:
+        return stream.start(update.input_tokens, update.cached_tokens);
+    case Update::Kind::Reasoning:
+        return stream.reasoning(update.text);
+    case Update::Kind::Answer:
+        return stream.answer(update.text);
+    case Update::Kind::ToolCalls:
+        return stream.tool_calls(update.tool_calls);
+    case Update::Kind::Finished:
+        ended = true;
+        return stream.finish(update.stop_reason, update.output_tokens);
+    case Update::Kind::Failed:
+        ended = true;
+        return stream.error(update.error);
+    }
+    return {};
+}
+
+// The same for a Responses answer.
+std::string apply(ResponseStream& stream, const Update& update, bool& ended) {
     switch (update.kind) {
     case Update::Kind::Started:
         return stream.start(update.input_tokens, update.cached_tokens);
@@ -204,7 +227,7 @@ void HttpServer::routes() {
         using Handler = httplib::Server::HandlerResponse;
         // Each API's clients read the error in their own shape.
         const auto refuse = [&](const ApiError& error) {
-            if (req.path == kChatCompletions) {
+            if (req.path == kChatCompletions || req.path == kResponses) {
                 reply_openai_error(res, error);
             } else {
                 reply_error(res, error);
@@ -357,6 +380,78 @@ void HttpServer::routes() {
                     ended = true;
                 } else {
                     out = CompletionStream::keepalive();
+                }
+                if (!out.empty() && !sink.write(out.data(), out.size())) {
+                    job->cancel(Cancel::ClientLeft);
+                    return false;
+                }
+                if (ended) {
+                    sink.done();
+                }
+                return true;
+            },
+            [job](bool success) {
+                if (!success) {
+                    job->cancel(Cancel::ClientLeft);
+                }
+            });
+    });
+
+    // The Responses API reads its request into a ChatRequest, so the model maps it with the
+    // code of the Chat Completions route (responses.hpp, ADR-090).
+    server_->Post(std::string(kResponses), [this](const httplib::Request& req,
+                                                  httplib::Response& res) {
+        auto parsed = parse_responses_request(req.body);
+        if (!parsed) {
+            return reply_openai_error(res, parsed.error());
+        }
+        const ChatRequest& chat = parsed->chat;
+        auto request = chat_messages_request(chat);
+        if (!request) {
+            return reply_openai_error(res, request.error());
+        }
+        auto submitted =
+            submit(*request, {.max_tokens = chat.max_tokens, .tool_choice = chat.tool_choice});
+        if (!submitted) {
+            return reply_openai_error(res, submitted.error());
+        }
+        const std::shared_ptr<Job> job = std::move(*submitted);
+        auto stream = std::make_shared<ResponseStream>(
+            job->request.message_id, chat.model.empty() ? options_.model_name : chat.model,
+            unix_seconds(), *parsed);
+
+        if (!chat.stream) {
+            bool ended = false;
+            while (!ended) {
+                auto update = job->updates.pop(std::chrono::hours(1));
+                if (!update) {
+                    return reply_openai_error(res, api_error("the answer did not finish"));
+                }
+                if (update->kind == Update::Kind::Failed) {
+                    return reply_openai_error(res, update->error);
+                }
+                (void)apply(*stream, *update, ended);
+            }
+            res.set_content(stream->response().dump(
+                                -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace),
+                            "application/json");
+            return;
+        }
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [job, stream, keep_alive = options_.keep_alive](std::size_t, httplib::DataSink& sink) {
+                std::string out;
+                bool ended = false;
+                if (auto update = job->updates.pop(keep_alive)) {
+                    out = apply(*stream, *update, ended);
+                } else if (job->updates.closed()) {
+                    // The engine stopped without an end: the server shuts down.
+                    out = stream->error(api_error("the server stopped"));
+                    ended = true;
+                } else {
+                    out = stream->keepalive();
                 }
                 if (!out.empty() && !sink.write(out.data(), out.size())) {
                     job->cancel(Cancel::ClientLeft);

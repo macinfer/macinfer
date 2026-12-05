@@ -30,7 +30,9 @@
 // POST /v1/chat/completions (ADR-089) takes the OpenAI Chat Completions API through the same
 // steps: openai.hpp reads the request, chat_completions.hpp maps it to the prompt of the
 // Messages API, and the job streams as chat.completion.chunk events. Its errors have the
-// OpenAI shape. GET /v1/models lists the model with the fields of both APIs (status.hpp).
+// OpenAI shape. POST /v1/responses (ADR-090) takes the OpenAI Responses API the same way:
+// server/responses.hpp reads it into the same request and writes the response events.
+// GET /v1/models lists the model with the fields of both APIs (status.hpp).
 //
 // Checks: the server listens on 127.0.0.1. A web page can still send requests to it from a
 // browser on this Mac, so a request with an Origin header is refused, and so is a Host other

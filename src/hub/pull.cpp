@@ -588,6 +588,14 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                     "inkling2_loop.",
                     ref.repo, type);
     }
+    // The engine reads Qwen 4 folders (milestone 11), but no command runs Qwen 4 yet. Stop
+    // before tens of gigabytes of weights that nothing could use.
+    if (family == ModelFamily::Qwen4) {
+        return fail(ErrorCode::Unsupported,
+                    "{} is a Qwen 4 model (model_type \"qwen4_moe\"). MacInfer cannot run Qwen 4 "
+                    "yet.",
+                    ref.repo);
+    }
 
     // 2. The files that the engine reads.
     std::optional<std::string> index;

@@ -353,6 +353,17 @@ TEST_F(PullTest, StopsBeforeTheWeightsForAnotherModelFamily) {
     EXPECT_FALSE(fs::exists(folder()));
 }
 
+// The family is known, but nothing runs it yet (milestone 11).
+TEST_F(PullTest, StopsBeforeTheWeightsForQwen4) {
+    hub_.set_config("qwen4_moe");
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
+    EXPECT_NE(result.error().message.find("Qwen 4"), std::string::npos);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
+    EXPECT_FALSE(fs::exists(folder()));
+}
+
 TEST_F(PullTest, StopsWhenTheSsdIsTooSmall) {
     auto opts = options();
     opts.free_bytes = [](const fs::path&) { return std::uint64_t{1000}; };

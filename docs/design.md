@@ -150,6 +150,7 @@ Open roadmap items:
 - Evaluate OpenAI Chat Completions (`/v1/chat/completions`) support alongside Anthropic Messages (`/v1/messages`).
 - Explore speculative decoding (DSpark / MTP) on Macs with 48 GB or more RAM where expert reads are not SSD-bound ([ADR-063](adr/ADR-063-v4-dspark-acceptance.md)).
 - Add newer 4-bit and 8-bit MoE model families such as DeepSeek-V4.1-Flash and Inkling-2-Small ([ADR-037](adr/ADR-037-target-models.md)).
+- Milestone 11, in progress: Qwen 4, first Qwen4-35B-A3B in its official FP8 release. It has a CPU reference (Gated DeltaNet, Qwen Sparse Attention, the n-gram layer and the gated residual streams), checked against transformers 5.26.0, and its repack. The GPU runner, chat and `serve` come next. Until then, `macinfer pull` refuses Qwen 4.
 
 ## Measured facts
 

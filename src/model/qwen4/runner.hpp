@@ -35,6 +35,7 @@ struct RunnerOptions {
     bool prefetch = true;            // guessed expert reads (GpuRunnerOptions::prefetch)
     int top_k = 0;                   // keep the top_k most likely tokens; 0: all
     int prompt_pass_tokens = 0;      // the most tokens per prompt pass; 0: the default, 1: none
+    bool shrink_cache = true; // give cache blocks back to macOS when RAM is short (gpu_runner.hpp)
 };
 
 struct Runner {
@@ -42,6 +43,8 @@ struct Runner {
     std::function<void()> reset;        // starts a new sequence at position 0
     std::string description;            // one line for the user: the backend and its memory
     std::function<std::string()> stats; // the expert cache and read counters so far
+    // One line for each block of the expert cache that went back to macOS since the last call.
+    std::function<std::vector<std::string>()> cache_notes;
     std::int64_t max_context = 0;
 };
 

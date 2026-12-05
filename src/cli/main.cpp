@@ -174,8 +174,8 @@ void print_usage() {
                  "20, or temperature 0.7 and top-p 0.8 with\n--effort off, as its model card "
                  "says. It reads a prompt in passes of up to 2048\ntokens; --prefill-chunk 1 "
                  "reads it token by token.\n"
-                 "When RAM is short, the expert cache of DeepSeek-V4 and Inkling-2-Mini gives "
-                 "memory back to other apps;\n--fixed-cache keeps its size.\n"
+                 "When RAM is short, the expert cache of DeepSeek-V4, Inkling-2-Mini and Qwen 4 "
+                 "gives memory back to\nother apps; --fixed-cache keeps its size.\n"
                  "--cache-bonus B (DeepSeek-V4) prefers experts in the cache when the router's "
                  "scores are within B: faster, but the answers change and differ from run to "
                  "run. The default is 0.32; --cache-bonus 0 gives the exact model.\n"
@@ -752,6 +752,9 @@ std::optional<DeepseekSetup> deepseek_flags(const std::vector<std::string>& args
     setup.runner.cache_bonus = static_cast<float>(*cache_bonus);
     setup.runner.prefetch_guesses = static_cast<int>(*guesses);
     setup.runner.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
+    // Without --cache-gb the expert cache fills the GPU's working set. When RAM is short, it
+    // gives blocks back to macOS, unless --fixed-cache keeps its size.
+    setup.runner.shrink_cache = !has_flag(args, "--fixed-cache");
     setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
     setup.generate.sampling = {.temperature = static_cast<float>(*temperature),
                                .top_p = static_cast<float>(*top_p),
@@ -1389,7 +1392,7 @@ int cmd_generate_qwen4(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
     std::vector<std::string_view> with_value(kQwen4WithValue.begin(), kQwen4WithValue.end());
     with_value.push_back("--prompt-file");
-    static constexpr std::array<std::string_view, 1> kAlone = {"--show-reasoning"};
+    static constexpr std::array<std::string_view, 2> kAlone = {"--show-reasoning", "--fixed-cache"};
     const auto positional = positional_args(args, with_value, kAlone);
     if (!positional) {
         return 2;
@@ -1443,6 +1446,9 @@ int cmd_generate_qwen4(const std::vector<std::string>& args) {
     std::println(stderr, "decode:  {} new tokens, {:.1f} tokens/s, stopped at {}, seed {}",
                  stats.new_tokens, stats.decode_tokens_per_second(),
                  stop_text(turn->generation.stop), setup->seed);
+    for (const std::string& note : model->cache_notes()) {
+        std::println(stderr, "{}", note);
+    }
     std::println(stderr, "{}", model->stats());
     return 0;
 }
@@ -1451,7 +1457,7 @@ int cmd_generate_qwen4(const std::vector<std::string>& args) {
 // reads only its new tokens (generate/qwen4_conversation.hpp).
 int cmd_chat_qwen4(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 1> kAlone = {"--hide-reasoning"};
+    static constexpr std::array<std::string_view, 2> kAlone = {"--hide-reasoning", "--fixed-cache"};
     const auto positional = positional_args(args, kQwen4WithValue, kAlone);
     if (!positional) {
         return 2;
@@ -1535,6 +1541,10 @@ int cmd_chat_qwen4(const std::vector<std::string>& args) {
                      stats.new_tokens, stats.decode_tokens_per_second(),
                      stop_text(turn->generation.stop), conversation->context_tokens(),
                      model->max_context, color ? "\x1b[0m" : "");
+        // A block of the expert cache that went back to macOS during the turn.
+        for (const std::string& note : model->cache_notes()) {
+            std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "", note, color ? "\x1b[0m" : "");
+        }
     }
     return 0;
 }

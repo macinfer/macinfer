@@ -107,6 +107,7 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     gpu.cache_bytes = options.cache_bytes;
     gpu.max_context = options.max_context;
     gpu.prefetch = options.prefetch;
+    gpu.shrink_cache = options.shrink_cache;
     if (options.prompt_pass_tokens > 0) {
         gpu.prompt_pass_tokens = options.prompt_pass_tokens;
     }
@@ -148,6 +149,21 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
                                    "GB read from the SSD",
                                    static_cast<double>(owned->runner->cache_bytes()) / 1e9, s.hits,
                                    s.misses, static_cast<double>(s.reader.bytes) / 1e9);
+            },
+        .cache_notes =
+            [owned] {
+                std::vector<std::string> notes;
+                for (const experts::CacheShrink& shrink : owned->runner->take_cache_shrinks()) {
+                    notes.push_back(std::format(
+                        "the expert cache gave {:.2f} GB back to other apps and holds {:.2f} GB "
+                        "now{}: RAM was short, the GPU spent {:.0f}% of the time waiting for "
+                        "memory and macOS read {:.0f} MB back from its swap files",
+                        static_cast<double>(shrink.bytes) / 1e9,
+                        static_cast<double>(shrink.cache_bytes) / 1e9,
+                        shrink.prompt ? ", during a prompt" : "", 100.0 * shrink.launch_share,
+                        static_cast<double>(shrink.swapin_bytes) / 1e6));
+                }
+                return notes;
             },
         .max_context = r.max_context(),
     };

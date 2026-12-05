@@ -1142,6 +1142,10 @@ std::int64_t GpuRunner::position() const {
     return impl_->position;
 }
 
+std::int64_t GpuRunner::max_context() const {
+    return impl_->options.max_context;
+}
+
 const Qwen4Config& GpuRunner::config() const {
     return impl_->config;
 }

@@ -88,6 +88,8 @@ public:
     void reset();
 
     std::int64_t position() const;
+    // The longest context: the option, capped by the model's max_position_embeddings.
+    std::int64_t max_context() const;
     const Qwen4Config& config() const;
     // The bytes of the weights that stay in GPU memory, and of the expert cache.
     std::uint64_t fixed_bytes() const;

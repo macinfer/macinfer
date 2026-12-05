@@ -61,6 +61,7 @@ target_sources(macinfer_engine PRIVATE
   qwen4/weights.cpp
   qwen4/model.cpp
   qwen4/gpu_runner.cpp
+  qwen4/runner.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

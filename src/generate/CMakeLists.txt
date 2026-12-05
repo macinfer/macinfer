@@ -6,6 +6,7 @@ target_sources(macinfer_engine PRIVATE
   session.cpp
   conversation.cpp
   inkling2_conversation.cpp
+  qwen4_conversation.cpp
   prefix_state.cpp
   state_slots.cpp
 )

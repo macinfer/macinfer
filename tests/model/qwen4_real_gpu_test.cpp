@@ -1,6 +1,7 @@
 // The Qwen 4 GPU runner on the real Qwen4-35B-A3B repack: the next token of three short
 // prompts, as Qwen4RealModel checks them on the CPU, then 64 greedy tokens, with the decode
-// speed and the expert cache's hit rate in the test output.
+// speed and the expert cache's hit rate in the test output. A last test chats two turns
+// through the model step and the conversation of `macinfer chat`.
 //
 // It needs the repack in models/qwen4-35b-a3b-fp8/macinfer, and it runs in the release build
 // only. The expert cache is 10 GB, so that the test fits next to other programs on a 24 GB Mac.
@@ -13,9 +14,13 @@
 #include <iostream>
 #include <vector>
 
+#include "generate/generation_config.hpp"
+#include "generate/qwen4_conversation.hpp"
 #include "model/qwen4/gpu_runner.hpp"
+#include "model/qwen4/runner.hpp"
 #include "model/qwen4/weights.hpp"
 #include "test_support.hpp"
+#include "tokenizer/bpe.hpp"
 
 namespace macinfer::qwen4 {
 namespace {
@@ -132,6 +137,44 @@ TEST(Qwen4RealGpu, PredictsTheObviousNextTokenAndDecodes) {
                   << 1000.0 * parts.part_seconds[i] / static_cast<double>(parts.tokens);
     }
     std::cout << "\n";
+}
+
+// Two turns of a greedy chat with the effort off: the second turn reads only its new tokens,
+// so its answer shows that the model kept the first turn.
+TEST(Qwen4RealGpu, ChatsInTheReleaseFormat) {
+#ifndef NDEBUG
+    GTEST_SKIP() << "the whole model takes too long in a debug build; run the release build: "
+                    "ctest --preset release -R Qwen4RealGpu";
+#endif
+    const auto dir = test::model_dir("qwen4-35b-a3b-fp8");
+    if (!missing_for_run(dir).empty()) {
+        GTEST_SKIP() << "needs the model's small files and the repack in " << dir;
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_path(dir));
+    ASSERT_TRUE(tokenizer) << tokenizer.error().describe();
+    auto generation = generate::load_generation_config(dir / "generation_config.json");
+    ASSERT_TRUE(generation) << generation.error().describe();
+    auto model = open_runner(dir, {.max_context = 4096, .cache_bytes = std::uint64_t{10} << 30});
+    ASSERT_TRUE(model) << model.error().describe();
+    generate::Qwen4ConversationOptions options;
+    options.reasoning_effort = "off";
+    options.generate.max_new_tokens = 24;
+    options.generate.stop_tokens = generation->stop_tokens;
+    auto chat = generate::Qwen4Conversation::create(*tokenizer, model->step, model->reset, options);
+    ASSERT_TRUE(chat) << chat.error().describe();
+
+    auto first = chat->say("What is the capital of France? Answer with one word.", {});
+    ASSERT_TRUE(first) << first.error().describe();
+    std::cout << "first answer: " << first->answer << "\n";
+    EXPECT_EQ(first->generation.stop, generate::StopReason::StopToken);
+    EXPECT_NE(first->answer.find("Paris"), std::string::npos);
+    EXPECT_TRUE(first->reasoning.empty());
+
+    auto second = chat->say("And of Italy? One word again.", {});
+    ASSERT_TRUE(second) << second.error().describe();
+    std::cout << "second answer: " << second->answer << "\n";
+    EXPECT_NE(second->answer.find("Rome"), std::string::npos);
+    EXPECT_LT(second->fed.size(), first->fed.size()) << "the second turn reads only its tokens";
 }
 
 } // namespace

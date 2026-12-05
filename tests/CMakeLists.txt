@@ -51,6 +51,7 @@ add_executable(macinfer_tests
   generate/session_test.cpp
   generate/conversation_test.cpp
   generate/inkling2_conversation_test.cpp
+  generate/qwen4_conversation_test.cpp
   generate/greedy_gate_test.cpp
   generate/prefix_state_test.cpp
   generate/state_slots_test.cpp

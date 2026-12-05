@@ -9,7 +9,8 @@
 //                 [--steps]                       the forward pass of one token, step by step
 //   macinfer profile-report <profile.jsonl>         each term of a token against its limit
 //   macinfer generate <model_dir> <prompt> [options] text for one prompt (options: see usage)
-//   macinfer chat <model_dir> [options]             a conversation with DeepSeek-V4 or Inkling
+//   macinfer chat <model_dir> [options]             a conversation with DeepSeek-V4, Inkling
+//                                                   or Qwen 4
 //   macinfer serve [<model_dir>] [options]          the Anthropic Messages API for DeepSeek-V4
 //   macinfer models [--dir <models_dir>] [--json]   the model families and the model folders
 //   macinfer pull [<model>] [options]               a model from Hugging Face, checked and repacked
@@ -17,12 +18,12 @@
 //
 // generate runs the whole text path: the chat prompt, sampling, the streamed answer, the
 // statistics and the profile. The model folder's config.json picks the model: gpt-oss with
-// the harmony format, DeepSeek-V4 or Inkling-2-Mini with its own format. Each runner first
+// the harmony format, DeepSeek-V4, Inkling-2-Mini or Qwen 4 with its own format. Each runner first
 // lists what a run still needs, such as the repacked weights or the Metal kernels.
 //
 // chat keeps the model's state between turns, so each turn reads only its new tokens
 // (generate/conversation.hpp for DeepSeek-V4, generate/inkling2_conversation.hpp for
-// Inkling-2-Mini). It runs these two models only.
+// Inkling-2-Mini, generate/qwen4_conversation.hpp for Qwen 4). It runs these three models only.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -66,6 +67,7 @@
 #include "generate/conversation.hpp"
 #include "generate/generation_config.hpp"
 #include "generate/inkling2_conversation.hpp"
+#include "generate/qwen4_conversation.hpp"
 #include "generate/session.hpp"
 #include "generate/state_slots.hpp"
 #include "hub/catalog.hpp"
@@ -80,6 +82,7 @@
 #include "model/gpt_oss/weights.hpp"
 #include "model/inkling2/runner.hpp"
 #include "model/kv_cache.hpp"
+#include "model/qwen4/runner.hpp"
 #include "profile/bench.hpp"
 #include "profile/profile.hpp"
 #include "server/catalog.hpp"
@@ -89,6 +92,7 @@
 #include "tokenizer/chat_format.hpp"
 #include "tokenizer/deepseek_chat.hpp"
 #include "tokenizer/inkling2_chat.hpp"
+#include "tokenizer/qwen4_chat.hpp"
 
 // The environment of this process, for the macinfer-repack child of `macinfer pull`.
 extern char** environ;
@@ -165,6 +169,10 @@ void print_usage() {
                  "is thinking mode.\n"
                  "For Inkling-2-Mini, --effort is none, minimal, low, medium, high (the default), "
                  "xhigh, max or a number\nfrom 0 to 0.99. chat, generate and chat-prompt run it.\n"
+                 "For Qwen 4, --effort is xhigh, high (the default), low or off. chat, generate "
+                 "and chat-prompt run it.\nIt samples with temperature 1, top-p 0.95 and --top-k "
+                 "20, or temperature 0.7 and top-p 0.8 with\n--effort off, as its model card "
+                 "says. It reads the prompt one token at a time for now.\n"
                  "When RAM is short, the expert cache of DeepSeek-V4 and Inkling-2-Mini gives "
                  "memory back to other apps;\n--fixed-cache keeps its size.\n"
                  "--cache-bonus B (DeepSeek-V4) prefers experts in the cache when the router's "
@@ -309,6 +317,18 @@ std::optional<std::string> inkling2_effort(const std::vector<std::string>& args)
     std::println(stderr,
                  "error: --effort for Inkling-2-Mini is none, minimal, low, medium, high, xhigh, "
                  "max or a number from 0 to 0.99, got \"{}\"",
+                 value);
+    return std::nullopt;
+}
+
+// Qwen 4's --effort: xhigh, high, low or off (qwen4_chat.hpp). Without the flag, high, the
+// release's default. Nothing after a bad value.
+std::optional<std::string> qwen4_effort(const std::vector<std::string>& args) {
+    auto value = flag_value(args, "--effort").value_or("high");
+    if (value == "xhigh" || value == "high" || value == "low" || value == "off") {
+        return value;
+    }
+    std::println(stderr, "error: --effort for Qwen 4 is xhigh, high, low or off, got \"{}\"",
                  value);
     return std::nullopt;
 }
@@ -468,6 +488,28 @@ int cmd_chat_prompt(const std::vector<std::string>& args) {
         messages.push_back({tokenizer::ChatMessage::Role::System, *system, ""});
     }
     messages.push_back({tokenizer::ChatMessage::Role::User, args[1], ""});
+    if (model_family(args[0]) == Family::Qwen4) {
+        // Qwen 4 turns each segment into tokens on its own (qwen4_chat.hpp).
+        const auto effort = qwen4_effort(args);
+        if (!effort) {
+            return 2;
+        }
+        auto pieces = tokenizer::render_qwen4_pieces(messages, {.reasoning_effort = *effort});
+        if (!pieces) {
+            return report(pieces.error());
+        }
+        std::string text;
+        for (const tokenizer::Qwen4Piece& piece : *pieces) {
+            text += piece.text;
+        }
+        std::println("{}", text);
+        if (auto tokenizer = tokenizer::BpeTokenizer::load(qwen4::tokenizer_path(args[0]))) {
+            if (auto ids = tokenizer::encode_qwen4_prompt(*tokenizer, *pieces)) {
+                std::println(stderr, "{} tokens", ids->size());
+            }
+        }
+        return 0;
+    }
     Result<std::string> prompt = std::string();
     if (model_family(args[0]) == Family::Inkling2) {
         const auto effort = inkling2_effort(args);
@@ -941,16 +983,20 @@ constexpr std::string_view kChatHelp =
 // `chat`: a conversation of many turns with DeepSeek-V4 that keeps the model's state, so each
 // turn reads only its new tokens (generate/conversation.hpp).
 int cmd_chat_inkling2(const std::vector<std::string>& args);
+int cmd_chat_qwen4(const std::vector<std::string>& args);
 
 int cmd_chat(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
     if (model_family(dir) == Family::Inkling2) {
         return cmd_chat_inkling2(args);
     }
+    if (model_family(dir) == Family::Qwen4) {
+        return cmd_chat_qwen4(args);
+    }
     if (model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
-                     "error: chat runs DeepSeek-V4 and Inkling-2-Mini only; {} is neither. "
-                     "Use generate for gpt-oss.",
+                     "error: chat runs DeepSeek-V4, Inkling-2-Mini and Qwen 4 only; {} is none "
+                     "of them. Use generate for gpt-oss.",
                      dir.string());
         return 2;
     }
@@ -1272,6 +1318,218 @@ int cmd_chat_inkling2(const std::vector<std::string>& args) {
         for (const std::string& note : model->cache_notes()) {
             std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "", note, color ? "\x1b[0m" : "");
         }
+    }
+    return 0;
+}
+
+// ----- Qwen 4 (milestone 11) -----
+
+// The options of `generate` and `chat` for Qwen 4.
+struct Qwen4Setup {
+    qwen4::RunnerOptions runner;
+    generate::GenerateOptions generate;
+    std::string effort;
+    std::uint64_t seed = 0;
+};
+
+constexpr std::array<std::string_view, 9> kQwen4WithValue = {
+    "--system", "--effort", "--max-tokens", "--temperature", "--top-p",
+    "--top-k",  "--seed",   "--context",    "--cache-gb"};
+
+std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
+                                      const std::filesystem::path& dir, double default_context,
+                                      double default_max_tokens) {
+    const auto effort = qwen4_effort(args);
+    if (!effort) {
+        return std::nullopt;
+    }
+    // generation_config.json gives temperature 1, top-p 0.95 and top-k 20, the model card's
+    // settings for thinking. For the effort off, the card gives temperature 0.7 and top-p
+    // 0.8. Its presence penalty of 1.5 for that mode is not in the sampler.
+    const bool thinking = *effort != "off";
+    const auto max_tokens = number_flag(args, "--max-tokens", default_max_tokens, 1, true);
+    const auto temperature = number_flag(args, "--temperature", thinking ? 1.0 : 0.7, 0, true);
+    const auto top_p = number_flag(args, "--top-p", thinking ? 0.95 : 0.8);
+    const auto top_k = number_flag(args, "--top-k", 20, 0, true);
+    const auto context = number_flag(args, "--context", default_context, 1, true);
+    // Without --cache-gb the expert cache fills what is left of the GPU's working set.
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto seed = seed_flag(args);
+    if (!max_tokens || !temperature || !top_p || !top_k || !context || !cache_gb || !seed) {
+        return std::nullopt;
+    }
+    auto generation_config = generate::load_generation_config(dir / "generation_config.json");
+    if (!generation_config) {
+        report(generation_config.error());
+        return std::nullopt;
+    }
+    Qwen4Setup setup;
+    setup.effort = *effort;
+    setup.seed = *seed;
+    setup.runner.max_context = static_cast<std::int64_t>(*context);
+    setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    // Greedy decoding needs no cut.
+    setup.runner.top_k = *temperature > 0 ? static_cast<int>(*top_k) : 0;
+    setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
+    setup.generate.stop_tokens = generation_config->stop_tokens;
+    setup.generate.sampling = {.temperature = static_cast<float>(*temperature),
+                               .top_p = static_cast<float>(*top_p),
+                               .seed = *seed};
+    return setup;
+}
+
+// `generate` for Qwen 4: one prompt in, the answer out. It is a conversation of one turn
+// (generate/qwen4_conversation.hpp).
+int cmd_generate_qwen4(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    std::vector<std::string_view> with_value(kQwen4WithValue.begin(), kQwen4WithValue.end());
+    with_value.push_back("--prompt-file");
+    static constexpr std::array<std::string_view, 1> kAlone = {"--show-reasoning"};
+    const auto positional = positional_args(args, with_value, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    std::string prompt;
+    if (auto file = flag_value(args, "--prompt-file")) {
+        auto text = read_text_file(*file);
+        if (!text) {
+            return report(text.error());
+        }
+        prompt = std::move(*text);
+    } else if (positional->size() == 1) {
+        prompt = positional->front();
+    } else {
+        std::println(stderr, "error: give one prompt, as text or with --prompt-file <file>");
+        return 2;
+    }
+    const auto setup = qwen4_setup(args, dir, 8192, 2048);
+    if (!setup) {
+        return 2;
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(qwen4::tokenizer_path(dir));
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    auto model = qwen4::open_runner(dir, setup->runner);
+    if (!model) {
+        return report(model.error());
+    }
+    std::println(stderr, "{}", model->description);
+    auto conversation =
+        generate::Qwen4Conversation::create(*tokenizer, model->step, model->reset,
+                                            {.system = flag_value(args, "--system").value_or(""),
+                                             .reasoning_effort = setup->effort,
+                                             .generate = setup->generate});
+    if (!conversation) {
+        return report(conversation.error());
+    }
+    ReasoningPrinter printer{.show = has_flag(args, "--show-reasoning")};
+    auto turn = conversation->say(prompt, printer.output());
+    printer.end();
+    std::println("");
+    std::fflush(stdout); // the answer's last line before the statistics on stderr
+    if (!turn) {
+        return report(turn.error());
+    }
+    const auto& stats = turn->generation.stats;
+    std::println(
+        stderr, "prompt:  {} tokens in {:.3f} s ({:.1f} tokens/s), Qwen 4 chat format, effort {}",
+        turn->fed.size(), stats.prefill_seconds, stats.prefill_tokens_per_second(), setup->effort);
+    std::println(stderr, "decode:  {} new tokens, {:.1f} tokens/s, stopped at {}, seed {}",
+                 stats.new_tokens, stats.decode_tokens_per_second(),
+                 stop_text(turn->generation.stop), setup->seed);
+    std::println(stderr, "{}", model->stats());
+    return 0;
+}
+
+// `chat` for Qwen 4: a conversation of many turns that keeps the model's state, so each turn
+// reads only its new tokens (generate/qwen4_conversation.hpp).
+int cmd_chat_qwen4(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    static constexpr std::array<std::string_view, 1> kAlone = {"--hide-reasoning"};
+    const auto positional = positional_args(args, kQwen4WithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: chat reads its messages from the input, not from \"{}\"",
+                     positional->front());
+        return 2;
+    }
+    const auto setup = qwen4_setup(args, dir, 16384, 4096);
+    if (!setup) {
+        return 2;
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(qwen4::tokenizer_path(dir));
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    std::println(stderr, "Loading the model into memory...");
+    auto model = qwen4::open_runner(dir, setup->runner);
+    if (!model) {
+        return report(model.error());
+    }
+    std::println(stderr, "{}", model->description);
+    auto conversation =
+        generate::Qwen4Conversation::create(*tokenizer, model->step, model->reset,
+                                            {.system = flag_value(args, "--system").value_or(""),
+                                             .reasoning_effort = setup->effort,
+                                             .generate = setup->generate});
+    if (!conversation) {
+        return report(conversation.error());
+    }
+    const bool terminal = isatty(STDIN_FILENO) != 0;
+    const bool color = isatty(STDERR_FILENO) != 0;
+    std::println(stderr, "Qwen 4, effort {}. /help lists the commands.", setup->effort);
+    while (auto message = read_message(terminal)) {
+        if (message->empty()) {
+            continue;
+        }
+        if (terminal) {
+            add_history(message->c_str());
+        }
+        if (*message == "/exit" || *message == "/quit") {
+            break;
+        }
+        if (*message == "/help") {
+            std::println(stderr, "{}", kChatHelp);
+            continue;
+        }
+        if (*message == "/stats") {
+            std::println(stderr, "{}; {} of {} positions used", model->stats(),
+                         conversation->context_tokens(), model->max_context);
+            continue;
+        }
+        if (*message == "/reset") {
+            conversation->reset();
+            std::println(stderr, "new conversation");
+            continue;
+        }
+        ReasoningPrinter printer{.show = !has_flag(args, "--hide-reasoning"), .color = color};
+        auto turn = [&] {
+            const InterruptScope interrupt;
+            return conversation->say(*message, printer.output(),
+                                     [] { return g_interrupted.load(); });
+        }();
+        printer.end();
+        std::println("");
+        std::fflush(stdout);
+        if (!turn) {
+            report(turn.error());
+            std::println(stderr,
+                         "/reset starts a new conversation. A conversation longer than {} "
+                         "positions needs a larger --context.",
+                         model->max_context);
+            continue;
+        }
+        const auto& stats = turn->generation.stats;
+        std::println(stderr,
+                     "{}[{} tokens read in {:.1f} s, {} written at {:.1f} tokens/s, "
+                     "stopped at {}; {} of {} positions]{}",
+                     color ? "\x1b[2m" : "", turn->fed.size(), stats.prefill_seconds,
+                     stats.new_tokens, stats.decode_tokens_per_second(),
+                     stop_text(turn->generation.stop), conversation->context_tokens(),
+                     model->max_context, color ? "\x1b[0m" : "");
     }
     return 0;
 }
@@ -2005,6 +2263,7 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
 }
 
 int cmd_generate_inkling2(const std::vector<std::string>& args);
+int cmd_generate_qwen4(const std::vector<std::string>& args);
 
 int cmd_generate(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
@@ -2013,6 +2272,9 @@ int cmd_generate(const std::vector<std::string>& args) {
     }
     if (model_family(dir) == Family::Inkling2) {
         return cmd_generate_inkling2(args);
+    }
+    if (model_family(dir) == Family::Qwen4) {
+        return cmd_generate_qwen4(args);
     }
     // Options that take a value, and options that stand alone. Anything else that starts
     // with "--" is a typo, and a typo must not pass silently.

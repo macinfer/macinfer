@@ -179,17 +179,26 @@ TEST_F(DeepseekV4Gpu, EncodeAheadGivesTheSameBits) {
 
 // The cache policy decides which experts stay in RAM, never what the GPU computes. So one pool
 // for all layers (the default) and a quota per layer must give the same bits. With 6 slots
-// for the 4 layers, the two policies evict different experts.
+// for the 4 layers, the two policies evict different experts, and the miss counts show it.
+// Both runs have no prefetch. A wrong guess leaves its slot only if its read has not started
+// yet, so with prefetch the cache depends on the reader threads. On 2026-12-05 on the M5 Pro,
+// 20 runs with prefetch gave 49 to 61 misses for the pool and 63 for the quota. One earlier
+// run of the pool also gave 63, and the test failed. Without prefetch, each of 20 runs gave
+// 243 misses for the pool and 225 for the quota. PrefetchGivesTheSameBits tests prefetch.
 TEST_F(DeepseekV4Gpu, OnePoolGivesTheSameBits) {
     std::vector<float> quota_logits;
     std::vector<float> quota_streams;
     std::uint64_t quota_misses = 0;
     run_gpu(6 * 64 * 1024, quota_logits, quota_streams, &quota_misses,
-            [](GpuRunnerOptions& options) { options.cache_policy.shared_pool = false; });
+            [](GpuRunnerOptions& options) {
+                options.cache_policy.shared_pool = false;
+                options.prefetch = false;
+            });
     std::vector<float> pool_logits;
     std::vector<float> pool_streams;
     std::uint64_t pool_misses = 0;
-    run_gpu(6 * 64 * 1024, pool_logits, pool_streams, &pool_misses);
+    run_gpu(6 * 64 * 1024, pool_logits, pool_streams, &pool_misses,
+            [](GpuRunnerOptions& options) { options.prefetch = false; });
     EXPECT_GT(pool_misses, 0U);
     EXPECT_NE(pool_misses, quota_misses);
     EXPECT_EQ(pool_logits, quota_logits);

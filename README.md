@@ -1,94 +1,68 @@
-# MacInfer
+<h1 align="center"><img src="site/brand/macinfer-logo-white.svg" alt="MacInfer" width="420"></h1>
 
-MacInfer is an inference engine for mixture-of-experts language models on Apple silicon. A mixture-of-experts model splits each feed-forward layer into specialist subnetworks (experts) and activates only a few per token. MacInfer keeps hot experts in unified RAM (memory shared by the CPU and GPU) and streams cold experts from the SSD. It runs official 4-bit and 8-bit weights with no re-quantization (no conversion to a different number format).
+MacInfer runs large open language models on your Mac. It needs no cloud service and no account, and your prompts stay on your computer.
 
-Visit the [project page](https://macinfer.github.io/macinfer/) for an overview and Mac sizing calculator, or read [docs/design.md](docs/design.md) for the full architecture.
+MacInfer is made for mixture-of-experts models. Such a model splits its knowledge into many small parts, called experts. For each token (a word or a part of a word), it uses only a few experts. MacInfer keeps the experts that the model uses most in RAM. If the model needs another expert, MacInfer reads it from the SSD. So your Mac can run a model that is much larger than its memory.
 
-## Quick start
+## Why MacInfer
 
-1. Install `macinfer` and `macinfer-repack` with Homebrew on an Apple silicon Mac (M2 or later, macOS 27.2 or later):
+You pay nothing per token, and your prompts never leave your computer.
 
-```bash
-brew install macinfer/tap/macinfer
-```
+- Large models on ordinary Macs. A MacBook Pro with 24 GB of RAM runs DeepSeek-V4-Flash, a 156 GB model, at 7.7 tokens per second.
+- The official weights, unchanged. MacInfer runs the files that the model makers publish, without conversion to a smaller number format.
+- Your data stays on your Mac. You need no account, the local server accepts connections only from your Mac, and MacInfer sends no telemetry. Only the model download uses the network.
+- A Mac that stays usable. If other apps need memory, MacInfer gives RAM back to macOS.
+- Your own tools. Coding agents such as Claude Code, Codex, OpenCode, Pi, and Zed can use the model through the local server.
 
-2. Get `Inkling-2-Mini` (about 20 GB) with `macinfer pull`. It downloads the model, compares each file with its checksum, and repacks it into `~/.macinfer/models/inkling-2-mini`:
+## Models
 
-```bash
-macinfer pull inkling-2-mini
-```
+MacInfer runs three model families today:
 
-3. Start an interactive chat:
+- Inkling-2-Mini from Thinking Machines, about 20 GB. Start with this model: it is small and quick, and it works for chat and with coding agents.
+- DeepSeek-V4-Flash from DeepSeek, 284 billion parameters in 156 GB. It is larger than the RAM of most Macs, and it needs about 330 GB of free SSD space for the download and the repack.
+- gpt-oss-20b from OpenAI, about 14 GB. It fits in RAM and answers single prompts fast.
 
-```bash
-macinfer chat ~/.macinfer/models/inkling-2-mini
-```
+More families are on the way. Each one has a [tracking issue](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel). The [user guide](docs/usage.md) lists the sizes, the weight formats, and example speeds.
 
-If you want `gpt-oss-20b` (about 14 GB) instead, run `macinfer pull gpt-oss-20b`. Then run one prompt with `generate`:
+## Get started
 
-```bash
-macinfer generate ~/.macinfer/models/gpt-oss-20b "Explain hash tables in three sentences."
-```
+You need a Mac with Apple silicon, M2 or later, and macOS 27.2 or later.
 
-If you want `DeepSeek-V4-Flash-0731` (about 167 GB, plus 156 GB for its repack), run `macinfer pull deepseek-v4-flash-0731`. Then run `macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731`.
+1. Install MacInfer with Homebrew:
 
-## Supported models
+   ```bash
+   brew install macinfer/tap/macinfer
+   ```
 
-The table lists release-build speeds on an Apple M5 Pro (24 GB RAM, macOS 27.2.1, Xcode 27.3). Each model runs text generation only. In the table, decode is token generation, prefill is prompt processing, and cache bonus is an optional router score bonus for experts in RAM.
+2. Download Inkling-2-Mini. The command checks each file and prepares the model for MacInfer:
 
-| Model | Params (total / active) | Formats | Repack | Commands | M5 Pro (24 GB) speed |
-| --- | --- | --- | --- | --- | --- |
-| `openai/gpt-oss-20b` | 20B / 3.6B | MXFP4, BF16 | 13.8 GB | `generate`, `info`, `plan` | 65 to 67 tok/s decode (in RAM), 2,179 to 2,804 tok/s prefill |
-| `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4, MXFP8, BF16 | 18.9 GB | `generate`, `chat`, `serve` | 24.8 to 25.0 tok/s decode (6 GB cache), 21.0 tok/s at 31.2K context, up to 262K context |
-| `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
+   ```bash
+   macinfer pull inkling-2-mini
+   ```
 
-`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731` run on the GPU with dynamic memory return when other apps need RAM. Pass `--help` to `macinfer` to list all commands and flags.
+3. Start a chat:
 
-## Download models with `macinfer pull`
+   ```bash
+   macinfer chat ~/.macinfer/models/inkling-2-mini
+   ```
 
-`macinfer pull` downloads a model from Hugging Face, checks every file, and repacks it. Each line below is one complete setup:
+To try another model, change the name, for example `macinfer pull deepseek-v4-flash-0731`. To list the model names, run `macinfer pull` without a name.
 
-```bash
-macinfer pull inkling-2-mini
-macinfer pull gpt-oss-20b
-macinfer pull deepseek-v4-flash-0731
-```
+## Use MacInfer from other apps
 
-Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run.
+`macinfer serve` starts a local server that speaks the Anthropic Messages API and the OpenAI Chat Completions API. Apps on your Mac can then use the local model in place of a cloud model.
 
-The pull works in this order:
-
-1. It puts the folder in `--dir`, else in `$MACINFER_MODELS_DIR`, else in `~/.macinfer/models`.
-2. It skips weight files that MacInfer does not read. For `gpt-oss-20b`, it downloads 13.8 GB of the 41.3 GB repo.
-3. It makes sure that the SSD has space for the download and the repack.
-4. It compares the SHA-256 or git checksum of each file with the list of Hugging Face.
-5. It runs `macinfer-repack`, then prints the command that starts the model.
-
-If a download stops, run the same command again. Files that finished stay, and `.part` files continue where they stopped. A second pull of a complete folder reads nothing. Add `--verify` to read every file again. Add `--no-repack` to download only.
-
-For a gated or private repo, accept its terms on its Hugging Face page and set `HF_TOKEN` to an access token. To use a mirror of Hugging Face, set `HF_ENDPOINT`, for example `HF_ENDPOINT=https://hf-mirror.com`.
-
-## Benchmark your Mac
-
-`macinfer bench` does the same work on every Mac: it reads a fixed prompt of 1,024 gpt-oss tokens, then writes 256 tokens with greedy sampling. It prints the prompt and decode speeds and one summary line. Close other apps and use the power adapter before you run it:
+The server can ask apps for an API key. The key is a password that you choose. MacInfer does not create it, and no account or service gives it to you. To make a random key in a file that only your user can read, and to start the server with it:
 
 ```bash
-macinfer bench ~/.macinfer/models/inkling-2-mini
-```
-
-Post the summary line in the [benchmark results discussion](https://github.com/macinfer/macinfer/discussions/14), or use the "Benchmark result" issue form. That adds your Mac to the results. `--json` prints the same facts as one JSON object ([ADR-086](docs/adr/ADR-086-macinfer-bench.md)).
-
-## Local API server
-
-`macinfer serve` exposes the Anthropic Messages API (`POST /v1/messages`) on `127.0.0.1:8740` for `Inkling-2-Mini` and `DeepSeek-V4-Flash-0731`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.
-
-Start the server with a repacked model folder:
-
-```bash
+openssl rand -hex 32 > ~/.macinfer-key
+chmod 600 ~/.macinfer-key
 macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key
 ```
 
-If you omit `--api-key-file`, the server accepts requests without an API key. Point `curl` or any Anthropic SDK to `http://127.0.0.1:8740`:
+Give the same key to your app. If you start the server without `--api-key-file`, it accepts any key. The server listens only on `127.0.0.1`, so other computers cannot connect to it.
+
+While the server runs, send it a request from a second Terminal window. The model id is the name of the model folder, and the key goes in the `x-api-key` header:
 
 ```bash
 curl http://127.0.0.1:8740/v1/messages \
@@ -97,51 +71,39 @@ curl http://127.0.0.1:8740/v1/messages \
   -d '{
     "model": "inkling-2-mini",
     "max_tokens": 256,
-    "messages": [{"role": "user", "content": "Write a C++23 function that reverses a span."}]
+    "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'
 ```
 
-Coding agents (apps that edit code and run tools with a language model) can use the server, for example Claude Code, Pi, OpenCode, Kilo Code, Zed and the DeepSeek Harness app. Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each one.
-
-Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (status, events, cancel, load, and unload). Read [ADR-062](docs/adr/ADR-062-macinfer-serve.md) for the control API specification.
-
-## Memory and expert cache
-
-The expert cache holds hot experts in unified RAM. When a token selects an expert outside RAM, MacInfer reads that expert from the SSD. If you omit `--cache-gb`, MacInfer starts from the working set that Metal recommends. It subtracts fixed weights, state buffers, and a safety margin (1 GiB for `gpt-oss`, 2 GiB for `DeepSeek-V4` and `Inkling-2-Mini`).
-
-macOS shares unified RAM across all apps. During `DeepSeek-V4` and `Inkling-2-Mini` runs, MacInfer watches system swap and GPU memory waits. If macOS swaps and memory waits exceed 30%, MacInfer returns cache blocks (1.1 to 1.4 GB each) to macOS down to a two-block floor. Pass `--fixed-cache` to disable dynamic shrinking.
-
-For `DeepSeek-V4`, `chat`, `generate`, and `serve` apply `--cache-bonus 0.32` during decode to favor experts already in RAM. That raises decode speed by up to 50% with different tokens than the exact router. Pass `--cache-bonus 0` for exact output ([ADR-057](docs/adr/ADR-057-v4-cache-aware-routing.md)).
-
-## Requirements
-
-MacInfer supports Apple silicon Macs from the M2 family onward ([ADR-081](docs/adr/ADR-081-supported-macs-m2-and-later.md)). CMake downloads `metal-cpp`, `nlohmann/json`, `PCRE2`, `cpp-httplib`, and `GoogleTest` automatically at configure time. The Metal 4 kernels use FP4 and FP8 TensorOps (Apple GPU matrix units) and require macOS 27 and Xcode 27.
-
-- Mac: Apple silicon, M2 or later.
-- macOS: 27 or later for Metal 4 GPU kernels (26.4 or later builds the C++ host code and CPU runner). The prebuilt Homebrew binary needs 27.2 or later, because we build the release with the macOS 27.2 SDK.
-- Xcode: full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
-- Build tools: Apple clang 21 or later, CMake 3.28 or later, Ninja (`brew install ninja`), and `uv`.
-
-## Build, install, and test
-
-Use `debug` for development and tests, `release` for daily runs and benchmarks, and `profile` for Instruments. If CMake finds no Metal compiler, it skips `src/kernels/` and builds the C++ targets only. Run the debug build and test suite from the repository root:
+Apps that speak the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and send the key as a Bearer token:
 
 ```bash
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
+curl http://127.0.0.1:8740/v1/chat/completions \
+  -H "content-type: application/json" \
+  -H "authorization: Bearer $(head -n 1 ~/.macinfer-key)" \
+  -d '{
+    "model": "inkling-2-mini",
+    "max_completion_tokens": 256,
+    "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
+  }'
 ```
 
-Tests that need optional real-model reference files in `tests/data/` or downloaded checkpoints in `models/` skip automatically. Read [tests/README.md](tests/README.md) to download the optional reference files from the GitHub Release.
+Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each coding agent, and the [user guide](docs/usage.md#local-api-server) for the details of the API.
 
-To install `macinfer`, `macinfer-repack`, `engine.metallib`, and the license notices into a prefix such as `/usr/local`:
+## Contribute
 
-```bash
-cmake --install build/release --prefix /usr/local
-```
+MacInfer is open source, and help is welcome. Here are good places to start:
 
-At runtime, MacInfer searches for `engine.metallib` in `$MACINFER_METALLIB`, next to the executable, in `../share/macinfer/engine.metallib`, and in the build folder.
+- Port a new model family. Each [tracking issue](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel) splits the port into stages that one person can finish.
+- Run `macinfer bench` on your Mac and post the result in the [benchmark discussion](https://github.com/macinfer/macinfer/discussions/14).
+- Try MacInfer with your coding agent, and report what works and what does not.
 
-## Documentation and license
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. If you use AI tools, also read the [AI usage policy](AI_POLICY.md).
 
-Read [docs/design.md](docs/design.md) for the architecture, [docs/adr/](docs/adr/) for design decisions and benchmarks, and [bench/README.md](bench/README.md) for benchmark commands. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request, and read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community rules. Report security issues privately as described in [SECURITY.md](SECURITY.md). MacInfer uses the [Apache License 2.0](LICENSE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists upstream ported code, test data, and build dependencies.
+## Learn more
+
+- The [project page](https://macinfer.github.io/macinfer/) has an overview and a calculator that sizes a model for your Mac.
+- The [user guide](docs/usage.md) explains all commands, the server, the memory use, and the build from source.
+- The [design document](docs/design.md) and the [decision records](docs/adr/) explain how the engine works.
+- [SECURITY.md](SECURITY.md) tells you how to report a security problem, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) lists the community rules.
+- MacInfer uses the [Apache License 2.0](LICENSE). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the upstream code, the test data, and the build dependencies.

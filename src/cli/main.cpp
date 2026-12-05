@@ -15,6 +15,7 @@
 //                                                   Inkling or Qwen 4
 //   macinfer models [--dir <models_dir>] [--json]   the model families and the model folders
 //   macinfer pull [<model>] [options]               a model from Hugging Face, checked and repacked
+//   macinfer rm <model> [options]                   a model folder, deleted after a question
 //   macinfer bench <model_dir> [--json]             the same fixed run on every Mac (ADR-086)
 //
 // generate runs the whole text path: the chat prompt, sampling, the streamed answer, the
@@ -43,6 +44,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -72,6 +74,7 @@
 #include "generate/session.hpp"
 #include "generate/state_slots.hpp"
 #include "hub/catalog.hpp"
+#include "hub/model_store.hpp"
 #include "hub/pull.hpp"
 #include "metal/device.hpp"
 #include "metal/foundation.hpp"
@@ -150,9 +153,10 @@ void print_usage() {
                  "  macinfer models [--dir <models_dir>] [--json]\n"
                  "  macinfer pull [<model>] [--dir <models_dir>] [--no-repack] [--verify] "
                  "[--jobs <N>]\n"
+                 "  macinfer rm <model> [--dir <models_dir>] [--yes]\n"
                  "  macinfer bench <model_dir> [--json] [--cache-gb <GB>] [--cache-bonus <B>]\n"
                  "serve listens on 127.0.0.1 (port 8740 by default) and answers POST /v1/messages "
-                 "of the Anthropic API.\n"
+                 "of the Anthropic API\nand POST /v1/chat/completions of the OpenAI API.\n"
                  "Its control API under /macinfer/v1/ gives the status (GET status, GET events) "
                  "and what it runs\n(GET capabilities), cancels a request (POST cancel), and "
                  "loads or unloads the model (POST or\nDELETE model). GET /v1/models lists the "
@@ -232,6 +236,38 @@ std::optional<std::string> flag_value(const std::vector<std::string>& args, std:
 
 bool has_flag(const std::vector<std::string>& args, std::string_view flag) {
     return std::ranges::find(args, flag) != args.end();
+}
+
+// A path as a shell word: in single quotes when it holds a character that a shell reads.
+std::string shell_word(const std::string& text) {
+    const bool plain = std::ranges::all_of(text, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '/' || c == '.' ||
+               c == '_' || c == '-' || c == '~' || c == '+';
+    });
+    if (plain && !text.empty()) {
+        return text;
+    }
+    std::string quoted = "'";
+    for (const char c : text) {
+        quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    }
+    return quoted + "'";
+}
+
+// The command that a model folder needs next (hub::FolderState), with the folder as a shell
+// word, or nothing for a ready folder. `macinfer models` and `macinfer info` print the same
+// advice for the same folder.
+std::string next_step(const std::filesystem::path& folder, hub::FolderState state) {
+    switch (state) {
+    case hub::FolderState::Ready:
+        return {};
+    case hub::FolderState::DownloadStopped:
+        return "run the same macinfer pull again, and it continues the part files";
+    case hub::FolderState::NotRepacked:
+    case hub::FolderState::RepackDue:
+        return "run macinfer-repack " + shell_word(folder.string());
+    }
+    return {};
 }
 
 // A number after a flag, or the default. A value that is not a finite number, or that is below
@@ -436,13 +472,18 @@ int cmd_info(const std::vector<std::string>& args) {
         }
     }
 
-    const auto index_path = dir / "macinfer" / "experts.json";
-    if (auto index = experts::read_expert_index(index_path)) {
+    // The same state and the same advice as `macinfer models` (hub/model_store.hpp). So a repack
+    // that is older than new weights, or a stopped download, does not show as ready.
+    const hub::FolderState state = hub::read_folder_disk(dir).state;
+    auto index = experts::read_expert_index(dir / "macinfer" / "experts.json");
+    if (index && state != hub::FolderState::NotRepacked) {
         std::println("repacked:  {} ({:.2f} GB of expert records, slot size {} bytes)",
                      (dir / "macinfer").string(), gb(index->total_bytes()), index->slot_size());
     } else {
-        std::println("repacked:  no; run macinfer-repack {}", dir.string());
+        std::println("repacked:  no");
     }
+    const std::string step = next_step(dir, state);
+    std::println("state:     {}{}", hub::folder_state_text(state), step.empty() ? "" : "; " + step);
     return 0;
 }
 
@@ -1696,14 +1737,107 @@ int cmd_models(const std::vector<std::string>& args) {
         return 0;
     }
     std::println("model folders in {}", std::filesystem::absolute(dir).string());
-    rows = {{"id", "family", "serve", "repacked", "max context"}};
+    rows = {{"id", "family", "serve", "state", "size", "max context", "source"}};
+    std::uint64_t total = 0;
     for (const server::ModelFolder& folder : folders) {
+        const hub::FolderDisk& disk = folder.disk;
+        // The repo and the short commit that `macinfer pull` recorded.
+        std::string source = "-";
+        if (disk.repo) {
+            source = *disk.repo + (disk.commit ? "@" + disk.commit->substr(0, 7) : "");
+        }
         rows.push_back({folder.id, std::string(family_id(folder.family).value_or("unknown")),
                         server::served_family(folder.family) != nullptr ? "yes" : "no",
-                        folder.repacked ? "yes" : "no",
-                        folder.max_context ? std::to_string(*folder.max_context) : "unknown"});
+                        std::string(hub::folder_state_text(disk.state)), hub::size_text(disk.bytes),
+                        folder.max_context ? std::to_string(*folder.max_context) : "unknown",
+                        source});
+        constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+        total = disk.bytes > kMax - total ? kMax : total + disk.bytes;
     }
     print_rows(rows);
+    std::println("");
+    std::println("{} in {} {}. macinfer rm <id> deletes a folder.", hub::size_text(total),
+                 folders.size(), folders.size() == 1 ? "folder" : "folders");
+    // One line for each folder that needs a step, with the command for that folder.
+    for (const server::ModelFolder& folder : folders) {
+        if (const std::string step = next_step(folder.path, folder.disk.state); !step.empty()) {
+            std::println("{}: {}", folder.id, step);
+        }
+    }
+    return 0;
+}
+
+// Deletes a model folder of the models folder: the checkpoint, the repack, the part files and
+// the record of pull (hub/model_store.hpp, ADR-088). The model is the id that `macinfer models`
+// shows, a short name of pull or a Hugging Face repo id. rm asks before it deletes, unless
+// --yes. When stdin is not a terminal, nobody can answer, so rm then needs --yes.
+int cmd_rm(const std::vector<std::string>& args) {
+    static constexpr std::array<std::string_view, 1> kWithValue = {"--dir"};
+    static constexpr std::array<std::string_view, 1> kAlone = {"--yes"};
+    // positional_args() starts after a model folder, and the model of rm is a name.
+    std::vector<std::string> checked = {std::string()};
+    checked.insert(checked.end(), args.begin(), args.end());
+    const auto positional = positional_args(checked, kWithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (positional->size() != 1) {
+        std::println(stderr, "usage: macinfer rm <model> [--dir <models_dir>] [--yes]");
+        return 2;
+    }
+    const std::string& text = positional->front();
+    // "models/gpt-oss-20b" is also a valid repo id. When it is a path here, the user means that
+    // folder, not the folder "gpt-oss-20b" of the models folder, so rm refuses it.
+    if (std::error_code error;
+        text.contains('/') && std::filesystem::exists(std::filesystem::path(text), error)) {
+        std::println(stderr,
+                     "error: \"{}\" is a path. rm takes the id that macinfer models shows. "
+                     "For another models folder, pass --dir <models_dir>",
+                     text);
+        return 2;
+    }
+    auto name = hub::model_folder_name(text);
+    if (!name) {
+        std::println(stderr, "error: {}", name.error().message);
+        return 2;
+    }
+    const std::filesystem::path dir = models_dir(args);
+    if (dir.empty()) {
+        std::println(stderr, "error: no models folder: pass --dir <models_dir>");
+        return 2;
+    }
+    auto target = hub::find_removal_target(dir, *name);
+    if (!target) {
+        return report(target.error());
+    }
+    const std::string path = target->path.string();
+    const std::string what =
+        target->is_link
+            ? std::format("the link {} (the files in {} stay)", path, target->link_target.string())
+            : std::format("{} ({})", path, hub::size_text(target->bytes));
+    if (!has_flag(args, "--yes")) {
+        if (::isatty(STDIN_FILENO) == 0) {
+            std::println(stderr,
+                         "error: rm asks before it deletes, but its input is not a terminal. "
+                         "Pass --yes to delete {}",
+                         path);
+            return 2;
+        }
+        std::print("delete {}? [y/N] ", what);
+        std::fflush(stdout);
+        std::string answer;
+        std::getline(std::cin, answer);
+        std::ranges::transform(answer, answer.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (answer != "y" && answer != "yes") {
+            std::println("nothing deleted");
+            return 1;
+        }
+    }
+    if (auto removed = hub::remove_model_folder(*target); !removed) {
+        return report(removed.error());
+    }
+    std::println("deleted {}", what);
     return 0;
 }
 
@@ -1765,22 +1899,6 @@ private:
     std::chrono::steady_clock::time_point start_{};
     std::chrono::steady_clock::time_point last_print_{};
 };
-
-// A path as a shell word: in single quotes when it holds a character that a shell reads.
-std::string shell_word(const std::string& text) {
-    const bool plain = std::ranges::all_of(text, [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '/' || c == '.' ||
-               c == '_' || c == '-' || c == '~' || c == '+';
-    });
-    if (plain && !text.empty()) {
-        return text;
-    }
-    std::string quoted = "'";
-    for (const char c : text) {
-        quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
-    }
-    return quoted + "'";
-}
 
 // The macinfer-repack program: $MACINFER_REPACK, or the one next to this program (the install
 // and Homebrew layout), or the one of the build folder, or else a name for the PATH.
@@ -2093,8 +2211,9 @@ int cmd_serve(const std::vector<std::string>& given) {
     }
     const auto served = server::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
-                     "Serving on http://127.0.0.1:{}: POST /v1/messages, and the control API "
-                     "under /macinfer/v1/; {}. {} Ctrl-C stops.",
+                     "Serving on http://127.0.0.1:{}: POST /v1/messages, POST "
+                     "/v1/chat/completions, and the control API under /macinfer/v1/; {}. {} "
+                     "Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key",
                      first ? "The model loads now."
                            : "No model: POST /macinfer/v1/model loads one.");
@@ -2277,8 +2396,9 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
     const server::inkling2::ModelRequest first{.path = dir};
     const auto served = server::inkling2::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
-                     "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, and the "
-                     "control API under /macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
+                     "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, POST "
+                     "/v1/chat/completions, and the control API under /macinfer/v1/; {}. The "
+                     "model loads now. Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key");
     });
     if (!served) {
@@ -2925,6 +3045,9 @@ int main(int argc, char** argv) {
     }
     if (command == "pull") {
         return cmd_pull(args);
+    }
+    if (command == "rm") {
+        return cmd_rm(args);
     }
     if (command == "bench" && !args.empty()) {
         return cmd_bench(args);

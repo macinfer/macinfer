@@ -41,13 +41,16 @@ add_executable(macinfer_tests
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp
+  server/chat_completions_test.cpp
   server/control_test.cpp
   server/server_test.cpp
   server/inkling2_server_test.cpp
   server/inkling2_control_test.cpp
+  server/inkling2_chat_completions_test.cpp
   server/qwen4_server_test.cpp
   server/qwen4_control_test.cpp
   hub/hub_test.cpp
+  hub/model_store_test.cpp
   hub/pull_test.cpp
   sampler/sampler_test.cpp
   generate/generate_test.cpp
@@ -133,9 +136,10 @@ if(TARGET macinfer-repack)
   add_dependencies(macinfer_tests macinfer-repack)
 endif()
 
-# The tests of `macinfer models` and `macinfer bench` start the macinfer program.
+# The tests of `macinfer models`, `bench`, `rm` and `info` start the macinfer program.
 if(TARGET macinfer)
-  target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp cli/bench_command_test.cpp)
+  target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp cli/bench_command_test.cpp
+                                        cli/rm_command_test.cpp cli/info_command_test.cpp)
   target_compile_definitions(macinfer_tests PRIVATE MACINFER_CLI_PATH="$<TARGET_FILE:macinfer>")
   add_dependencies(macinfer_tests macinfer)
 endif()

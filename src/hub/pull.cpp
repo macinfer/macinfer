@@ -16,9 +16,9 @@
 #include <unistd.h>
 
 #include "core/file_io.hpp"
-#include "experts/repack.hpp"
 #include "hub/digest.hpp"
 #include "hub/http.hpp"
+#include "hub/model_store.hpp"
 
 namespace macinfer::hub {
 namespace {
@@ -38,24 +38,6 @@ std::uint64_t add_bytes(std::uint64_t a, std::uint64_t b) {
     return b > std::numeric_limits<std::uint64_t>::max() - a
                ? std::numeric_limits<std::uint64_t>::max()
                : a + b;
-}
-
-// A file that macinfer-repack reads: a .safetensors file, the index or config.json.
-bool is_repack_input(std::string_view path) {
-    return path.ends_with(".safetensors") || path == "model.safetensors.index.json" ||
-           path == "config.json";
-}
-
-// A size for a line of text, in KB, MB or GB, so a small file does not show as "0.0 GB".
-std::string size_text(std::uint64_t bytes) {
-    const auto value = static_cast<double>(bytes);
-    if (bytes < 1'000'000) {
-        return std::format("{:.1f} KB", value / 1e3);
-    }
-    if (bytes < 1'000'000'000) {
-        return std::format("{:.1f} MB", value / 1e6);
-    }
-    return std::format("{:.1f} GB", gb(bytes));
 }
 
 // "1 file", "2 files".
@@ -508,23 +490,19 @@ std::uint64_t repack_estimate(std::span<const RepoFile> files) {
 }
 
 bool repack_is_current(const std::filesystem::path& folder, std::span<const RepoFile> files) {
-    const fs::path repack = folder / "macinfer";
-    if (!experts::is_repacked(repack)) {
-        return false;
-    }
     // macinfer-repack writes experts.json last. A repack that stopped early leaves the old
     // experts.json, which is older than the new weights.
-    std::error_code error;
-    const auto repacked_at = fs::last_write_time(repack / "experts.json", error);
-    if (error) {
+    const auto repacked_at = repack_time(folder);
+    if (!repacked_at) {
         return false;
     }
     for (const RepoFile& file : files) {
         if (!is_repack_input(file.path)) {
             continue;
         }
+        std::error_code error;
         const auto written = fs::last_write_time(folder / file.path, error);
-        if (error || written > repacked_at) {
+        if (error || written > *repacked_at) {
             return false;
         }
     }

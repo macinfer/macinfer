@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "core/error.hpp"
+#include "hub/model_store.hpp"
 #include "model/family.hpp"
 
 namespace macinfer::server {
@@ -62,6 +63,8 @@ struct ModelFolder {
     ModelFamily family = ModelFamily::Unknown;
     bool repacked = false;                   // experts::is_repacked() of <path>/macinfer
     std::optional<std::int64_t> max_context; // model_max_context() of the folder
+    // The size, the state and the source of the folder on the SSD (hub/model_store.hpp).
+    hub::FolderDisk disk;
 };
 
 // The model folders right inside `dir`, sorted by name. A model folder is a folder, or a link
@@ -71,8 +74,9 @@ struct ModelFolder {
 Result<std::vector<ModelFolder>> find_model_folders(const std::filesystem::path& dir);
 
 // {"id", "name", "path", "family" (a family id or null), "serve", "repacked", "max_context"
-// (or null)}, and for a folder that serve runs also "default_thinking", "efforts",
-// "default_effort" and "default_context".
+// (or null), "state" (hub::folder_state_id()), "bytes", "repo" and "commit" (the source that
+// `macinfer pull` recorded, or null)}, and for a folder that serve runs also
+// "default_thinking", "efforts", "default_effort" and "default_context".
 nlohmann::ordered_json model_folder_json(const ModelFolder& folder);
 // The output of `macinfer models --json`: server_version, supported_families and models.
 nlohmann::ordered_json models_report_json(std::span<const ModelFolder> folders);

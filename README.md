@@ -50,7 +50,7 @@ To try another model, change the name, for example `macinfer pull deepseek-v4-fl
 
 ## Use MacInfer from other apps
 
-`macinfer serve` starts a local server that speaks the Anthropic Messages API and the OpenAI Chat Completions API. Apps on your Mac can then use the local model in place of a cloud model.
+`macinfer serve` starts a local server that speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs. Apps on your Mac can then use the local model in place of a cloud model.
 
 The server can ask apps for an API key. The key is a password that you choose. MacInfer does not create it, and no account or service gives it to you. To make a random key in a file that only your user can read, and to start the server with it:
 

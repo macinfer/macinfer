@@ -11,6 +11,10 @@ Before you start a large change, open an issue to align on the design. Every cha
 3. Measure performance before and after your change. Include release-build numbers for both, plus the Mac chip, RAM, macOS version, and Xcode version.
 4. Keep the repository clean. Never commit downloaded model weights, personal file paths, or raw multi-megabyte benchmark logs.
 
+## AI tools
+
+Read the [AI usage policy](AI_POLICY.md) before you contribute. It applies to external contributors. In short, add an `Assisted-by:` trailer to each commit with AI-generated content, and write your issues, pull request descriptions, and comments yourself. Do not let an AI agent post for you.
+
 ## Development setup
 
 Install CMake 3.28 or later, Ninja (`brew install ninja`), and `uv` for the Python scripts. You need full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`) to compile `src/kernels/` into `engine.metallib`. Without full Xcode, CMake skips the Metal kernels and builds the C++ host code and CPU tests.

@@ -141,6 +141,23 @@ TEST(Qwen4Config, RejectsOtherVariants) {
     EXPECT_TRUE(rejects([](auto& j) {
         j["quantization_config"] = {{"quant_method", "fp8"}, {"weight_block_size", {64, 64}}};
     }));
+    // Keys of the wrong JSON type give an error, not an exception.
+    EXPECT_TRUE(rejects([](auto& j) { j["quantization_config"] = "fp8"; }));
+    EXPECT_TRUE(rejects([](auto& j) { j["model_type"] = nullptr; }));
+    EXPECT_TRUE(rejects([](auto& j) { j["text_config"]["attention_bias"] = "no"; }));
+    EXPECT_TRUE(rejects([](auto& j) { j["text_config"]["norm_topk_prob"] = 1; }));
+    EXPECT_TRUE(rejects([](auto& j) { j["text_config"]["rope_parameters"]["rope_type"] = 3; }));
+    // A null optional key counts as missing.
+    auto nulls = small_json();
+    nulls["quantization_config"] = nullptr;
+    nulls["text_config"]["mtp_num_hidden_layers"] = nullptr;
+    nulls["text_config"]["output_gate_type"] = nullptr;
+    nulls["text_config"]["attention_bias"] = nullptr;
+    auto with_nulls = parse(nulls);
+    ASSERT_TRUE(with_nulls) << with_nulls.error().describe();
+    EXPECT_FALSE(with_nulls->fp8);
+    EXPECT_EQ(with_nulls->mtp_layers, 0);
+
     // The FP8 release: the same file with its quantization_config.
     auto fp8 = small_json();
     fp8["quantization_config"] = {{"quant_method", "fp8"},

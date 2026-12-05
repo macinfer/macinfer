@@ -1,8 +1,9 @@
-// The Qwen 4 configuration (model/qwen4/config.hpp).
+// The Qwen 4 configuration (model/qwen4/config.hpp; design doc: Models and weight formats).
 #include "model/qwen4/config.hpp"
 
 #include <nlohmann/json.hpp>
 #include <string>
+#include <type_traits>
 
 #include "core/file_io.hpp"
 
@@ -28,6 +29,31 @@ Result<float> require_float(const nlohmann::json& root, const char* key) {
     return it->get<float>();
 }
 
+// The value of an optional key: the fallback when the key is missing or null, an error when
+// it has another JSON type. nlohmann's value() throws in that case, and the parsers must
+// return an error instead: `macinfer models` reads every folder's config.json.
+template <class T>
+Result<T> optional_value(const nlohmann::json& object, const char* key, T fallback) {
+    const auto it = object.find(key);
+    if (it == object.end() || it->is_null()) {
+        return fallback;
+    }
+    bool typed = false;
+    if constexpr (std::is_same_v<T, bool>) {
+        typed = it->is_boolean();
+    } else if constexpr (std::is_same_v<T, int>) {
+        typed = it->is_number_integer();
+    } else if constexpr (std::is_same_v<T, float>) {
+        typed = it->is_number();
+    } else {
+        typed = it->is_string();
+    }
+    if (!typed) {
+        return fail(ErrorCode::Format, "config.json: {} has the wrong type", key);
+    }
+    return it->get<T>();
+}
+
 // An int, or the first entry of a list of ints. The release gives eos_token_id as an int,
 // and transformers allows a list, of which the n-gram hash uses the first.
 Result<int> first_int(const nlohmann::json& root, const char* key) {
@@ -41,37 +67,62 @@ Result<int> first_int(const nlohmann::json& root, const char* key) {
 // The port copies one variant of the transformers code. These keys switch parts of the
 // model on or off. A file that asks for another setting needs other code.
 Result<void> check_switches(const nlohmann::json& text) {
-    if (text.value("attention_bias", false)) {
-        return fail(ErrorCode::Unsupported, "config.json: attention_bias must be false");
+    const struct {
+        const char* key;
+        bool allowed;
+    } flags[] = {{"attention_bias", false}, {"tie_word_embeddings", false}};
+    for (const auto& flag : flags) {
+        auto value = optional_value(text, flag.key, flag.allowed);
+        if (!value) {
+            return forward_error(value);
+        }
+        if (*value != flag.allowed) {
+            return fail(ErrorCode::Unsupported, "config.json: {} must be {}", flag.key,
+                        flag.allowed);
+        }
     }
-    if (text.value("tie_word_embeddings", false)) {
-        return fail(ErrorCode::Unsupported, "config.json: tie_word_embeddings must be false");
-    }
-    if (text.value("hidden_act", "silu") != "silu") {
-        return fail(ErrorCode::Unsupported, "config.json: hidden_act must be silu");
+    auto act = optional_value<std::string>(text, "hidden_act", "silu");
+    if (!act) {
+        return forward_error(act);
     }
     // The DeltaNet output norm gates with this activation. transformers falls back to
     // hidden_act when it is null.
-    const auto gate = text.find("output_gate_type");
-    if (gate != text.end() && !gate->is_null() && *gate != "sigmoid") {
-        return fail(ErrorCode::Unsupported, "config.json: output_gate_type must be sigmoid");
+    auto gate = optional_value<std::string>(text, "output_gate_type", "sigmoid");
+    if (!gate) {
+        return forward_error(gate);
     }
-    if (text.value("indexer_kv_heads", 1) != 1) {
+    if (*act != "silu" || *gate != "sigmoid") {
+        return fail(ErrorCode::Unsupported,
+                    "config.json: hidden_act must be silu and output_gate_type sigmoid");
+    }
+    auto index_kv = optional_value(text, "indexer_kv_heads", 1);
+    if (!index_kv) {
+        return forward_error(index_kv);
+    }
+    if (*index_kv != 1) {
         return fail(ErrorCode::Unsupported, "config.json: indexer_kv_heads must be 1");
     }
     return {};
 }
 
-// The FP8 release: experts and the n-gram table in FP8 E4M3 with float32 scales.
+// The FP8 release: experts and the n-gram table in FP8 E4M3 with scales.
 Result<bool> check_quantization(const nlohmann::json& root) {
     const auto it = root.find("quantization_config");
-    if (it == root.end()) {
+    if (it == root.end() || it->is_null()) {
         return false;
     }
-    const auto block = it->value("weight_block_size", nlohmann::json::array());
-    if (!it->is_object() || it->value("quant_method", "") != "fp8" ||
-        block != nlohmann::json{kFp8Block, kFp8Block} ||
-        it->value("activation_scheme", "dynamic") != "dynamic") {
+    if (!it->is_object()) {
+        return fail(ErrorCode::Format, "config.json: quantization_config is not an object");
+    }
+    auto method = optional_value<std::string>(*it, "quant_method", "");
+    auto scheme = optional_value<std::string>(*it, "activation_scheme", "dynamic");
+    if (!method || !scheme) {
+        return fail(ErrorCode::Format, "config.json: quantization_config has a key of the wrong "
+                                       "type");
+    }
+    const auto block = it->find("weight_block_size");
+    const bool block_ok = block != it->end() && *block == nlohmann::json{kFp8Block, kFp8Block};
+    if (*method != "fp8" || !block_ok || *scheme != "dynamic") {
         return fail(ErrorCode::Unsupported,
                     "config.json: quantization_config must be fp8 in {}x{} blocks", kFp8Block,
                     kFp8Block);
@@ -87,7 +138,11 @@ Result<void> parse_rope(const nlohmann::json& text, Qwen4Config& config) {
     if (it == text.end() || !it->is_object()) {
         return fail(ErrorCode::Format, "config.json: rope_parameters is missing");
     }
-    if (it->value("rope_type", "default") != "default") {
+    auto type = optional_value<std::string>(*it, "rope_type", "default");
+    if (!type) {
+        return forward_error(type);
+    }
+    if (*type != "default") {
         return fail(ErrorCode::Unsupported, "config.json: rope_type must be default");
     }
     auto theta = require_float(*it, "rope_theta");
@@ -95,8 +150,11 @@ Result<void> parse_rope(const nlohmann::json& text, Qwen4Config& config) {
         return forward_error(theta);
     }
     config.rope_theta = *theta;
-    const float factor = it->value("partial_rotary_factor", 1.0f);
-    config.rotary_dim = static_cast<int>(static_cast<float>(config.head_dim) * factor);
+    auto factor = optional_value(*it, "partial_rotary_factor", 1.0f);
+    if (!factor) {
+        return forward_error(factor);
+    }
+    config.rotary_dim = static_cast<int>(static_cast<float>(config.head_dim) * *factor);
     const auto sections = it->find("mrope_section");
     if (sections != it->end()) {
         if (!sections->is_array()) {
@@ -165,9 +223,10 @@ Result<Qwen4Config> Qwen4Config::parse(std::string_view json) {
     if (root.is_discarded() || !root.is_object()) {
         return fail(ErrorCode::Format, "config.json is not a JSON object");
     }
-    if (root.value("model_type", "") != "qwen4_moe") {
+    auto model_type = optional_value<std::string>(root, "model_type", "(none)");
+    if (!model_type || *model_type != "qwen4_moe") {
         return fail(ErrorCode::Unsupported, "model_type {} is not qwen4_moe",
-                    root.value("model_type", "(none)"));
+                    model_type ? *model_type : std::string("(not a string)"));
     }
     const auto text_it = root.find("text_config");
     if (text_it == root.end() || !text_it->is_object()) {
@@ -223,13 +282,19 @@ Result<Qwen4Config> Qwen4Config::parse(std::string_view json) {
         return forward_error(eos);
     }
     config.eos_token_id = *eos;
-    config.norm_topk_prob = text.value("norm_topk_prob", true);
+    auto norm_topk = optional_value(text, "norm_topk_prob", true);
+    auto mtp = optional_value(text, "mtp_num_hidden_layers", 0);
+    if (!norm_topk || !mtp) {
+        return fail(ErrorCode::Format,
+                    "config.json: norm_topk_prob or mtp_num_hidden_layers has the wrong type");
+    }
+    config.norm_topk_prob = *norm_topk;
+    config.mtp_layers = *mtp;
     // transformers uses hidden_size when ple_embed_dim is null.
     const auto ple_dim = text.find("ple_embed_dim");
     config.ple_embed_dim = ple_dim != text.end() && ple_dim->is_number_integer()
                                ? ple_dim->get<int>()
                                : config.hidden_size;
-    config.mtp_layers = text.value("mtp_num_hidden_layers", 0);
     for (const nlohmann::json* object : {&text, &root}) {
         for (const char* key : {"dtype", "torch_dtype"}) {
             const auto it = object->find(key);

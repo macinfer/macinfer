@@ -15,6 +15,8 @@
 #include "server/catalog.hpp"
 #include "server/inkling2/request.hpp"
 #include "server/model_folders.hpp"
+#include "server/qwen4/format.hpp"
+#include "server/shared/request.hpp"
 #include "server/status.hpp"
 #include "test_support.hpp"
 
@@ -34,13 +36,15 @@ std::string thinking_request(std::string_view effort) {
 constexpr std::string_view kSilentRequest =
     R"({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "Hello"}]})";
 
-TEST(Catalog, ServesDeepseekV4AndInkling2) {
+TEST(Catalog, ServesDeepseekV4Inkling2AndQwen4) {
     const auto families = served_families();
-    ASSERT_EQ(families.size(), 2u);
+    ASSERT_EQ(families.size(), 3u);
     EXPECT_EQ(families[0].id, "deepseek-v4");
     EXPECT_EQ(families[1].id, "inkling-2-mini");
+    EXPECT_EQ(families[2].id, "qwen4");
     EXPECT_FALSE(families[0].default_thinking);
     EXPECT_TRUE(families[1].default_thinking);
+    EXPECT_TRUE(families[2].default_thinking);
     for (const ServedFamily& family : families) {
         EXPECT_EQ(family_id(family.family), family.id);
         EXPECT_EQ(served_family(family.family), &family);
@@ -84,6 +88,22 @@ TEST(Catalog, EffortsAreWhatEachServerAccepts) {
     auto inkling_silent = inkling2::parse_messages_request(kSilentRequest);
     ASSERT_TRUE(inkling_silent);
     EXPECT_EQ(inkling_silent->chat.reasoning_effort != "none", inkling.default_thinking);
+
+    // Qwen 4 runs on the shared server: its format takes each listed effort, and maps them to
+    // its own (server/qwen4/format.hpp).
+    const ServedFamily& qwen = *served_family(ModelFamily::Qwen4);
+    const auto qwen_format = qwen4::qwen4_format();
+    for (const std::string_view effort : qwen.efforts) {
+        auto request = shared::parse_messages_request(thinking_request(effort), *qwen_format);
+        ASSERT_TRUE(request) << effort << ": " << request.error().message;
+        EXPECT_TRUE(qwen_format->check(*request)) << effort;
+    }
+    auto qwen_plain = shared::parse_messages_request(thinking_request(""), *qwen_format);
+    ASSERT_TRUE(qwen_plain);
+    EXPECT_EQ(*qwen4::qwen4_effort(*qwen_plain), qwen.default_effort);
+    auto qwen_silent = shared::parse_messages_request(kSilentRequest, *qwen_format);
+    ASSERT_TRUE(qwen_silent);
+    EXPECT_EQ(*qwen4::qwen4_effort(*qwen_silent) != "off", qwen.default_thinking);
 }
 
 TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
@@ -91,7 +111,7 @@ TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
     EXPECT_TRUE(json["server_version"].is_string());
     EXPECT_EQ(json["control_api_version"], kControlApiVersion);
     EXPECT_EQ(json["active_family"], "inkling-2-mini");
-    ASSERT_EQ(json["supported_families"].size(), 2u);
+    ASSERT_EQ(json["supported_families"].size(), 3u);
     const auto& deepseek = json["supported_families"][0];
     EXPECT_EQ(deepseek["id"], "deepseek-v4");
     EXPECT_EQ(deepseek["serve"], true);
@@ -104,6 +124,12 @@ TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
     EXPECT_EQ(inkling["efforts"], nlohmann::ordered_json({"low", "medium", "high", "max"}));
     EXPECT_EQ(inkling["default_effort"], "high");
     EXPECT_EQ(inkling["default_context"], 65536);
+    const auto& qwen = json["supported_families"][2];
+    EXPECT_EQ(qwen["id"], "qwen4");
+    EXPECT_EQ(qwen["default_thinking"], true);
+    EXPECT_EQ(qwen["efforts"], nlohmann::ordered_json({"low", "high", "max"}));
+    EXPECT_EQ(qwen["default_effort"], "high");
+    EXPECT_EQ(qwen["default_context"], 65536);
 }
 
 TEST(Catalog, FindsModelFoldersWithTheirFamilyAndRepack) {

@@ -17,8 +17,12 @@ using Json = nlohmann::ordered_json;
 constexpr std::array<std::string_view, 3> kDeepseekEfforts = {"low", "high", "max"};
 // The names of Inkling's effort map that its server's API takes (server/inkling2/request.cpp).
 constexpr std::array<std::string_view, 4> kInkling2Efforts = {"low", "medium", "high", "max"};
+// The names that the Qwen 4 format of the shared server takes (server/qwen4/format.hpp): low,
+// high and max become low, high and xhigh. It also takes "medium" and reads it as "high", so
+// the list leaves "medium" out, as DeepSeek-V4's does.
+constexpr std::array<std::string_view, 3> kQwen4Efforts = {"low", "high", "max"};
 
-constexpr std::array<ServedFamily, 2> kServedFamilies = {{
+constexpr std::array<ServedFamily, 3> kServedFamilies = {{
     {.family = ModelFamily::DeepseekV4,
      .id = "deepseek-v4",
      .default_thinking = false,
@@ -32,6 +36,13 @@ constexpr std::array<ServedFamily, 2> kServedFamilies = {{
      .default_effort = "high",
      // 65,536 positions take 2 GiB of bfloat16 caches (ADR-080) and leave 9.46 GB of expert
      // cache on a 24 GB Mac. Longer contexts take --context.
+     .default_context = 65536},
+    {.family = ModelFamily::Qwen4,
+     .id = "qwen4",
+     .default_thinking = true,
+     .efforts = kQwen4Efforts,
+     .default_effort = "high",
+     // Only 10 of its 40 layers keep keys and values: 65,536 positions take about 1.3 GB.
      .default_context = 65536},
 }};
 

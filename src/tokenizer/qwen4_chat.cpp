@@ -307,6 +307,15 @@ Result<std::vector<Qwen4Piece>> render_qwen4_pieces(std::span<const ChatMessage>
     return std::move(rendered->pieces);
 }
 
+std::optional<std::string> qwen4_tool_spec(std::string_view tool) {
+    const std::string text(tool);
+    auto normalized = normalize_tools(std::span(&text, 1));
+    if (!normalized) {
+        return std::nullopt;
+    }
+    return python_json(normalized->front());
+}
+
 Result<std::string> render_qwen4(std::span<const ChatMessage> messages,
                                  const Qwen4ChatOptions& options) {
     auto pieces = render_qwen4_pieces(messages, options);

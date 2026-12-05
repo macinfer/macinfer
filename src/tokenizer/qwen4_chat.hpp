@@ -33,6 +33,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,6 +98,10 @@ Result<Qwen4Rendered> render_qwen4_turns(std::span<const ChatMessage> messages,
 // The same prompt as one string.
 Result<std::string> render_qwen4(std::span<const ChatMessage> messages,
                                  const Qwen4ChatOptions& options);
+
+// One tool as the tools' block writes it: {"type": "function", "function": {...}} as Python's
+// JSON, from any form that Qwen4ChatOptions::tools takes. Nothing when it is not a JSON object.
+std::optional<std::string> qwen4_tool_spec(std::string_view tool);
 
 // The tokens of the segments, each segment on its own, and a segment's ids as they are.
 Result<std::vector<std::int32_t>> encode_qwen4_prompt(const BpeTokenizer& tokenizer,

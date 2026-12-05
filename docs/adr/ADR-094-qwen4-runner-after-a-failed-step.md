@@ -1,4 +1,4 @@
-# ADR-093: The Qwen 4 runner starts clean after a failed GPU step
+# ADR-094: The Qwen 4 runner starts clean after a failed GPU step
 
 Date: 2026-12-05
 Status: Accepted

@@ -1,4 +1,4 @@
-# ADR-090: Qwen 4 runs from its FP8 release
+# ADR-091: Qwen 4 runs from its FP8 release
 
 Date: 2026-12-05
 Status: Accepted
@@ -12,7 +12,7 @@ The model differs from the other families. Of its 40 layers, 30 are Gated DeltaN
 ## Decision
 
 1. MacInfer runs Qwen 4 only from its FP8 release. The repack copies the FP8 weights and their scales as they ship. MacInfer does not quantize the BF16 release.
-2. Qwen 4 has its own files for its model, kernels, chat format and conversation. It uses the shared engine code without changes. ADR-092 records the shared code that Qwen 4 added.
+2. Qwen 4 has its own files for its model, kernels, chat format and conversation. It uses the shared engine code without changes. ADR-093 records the shared code that Qwen 4 added.
 3. A CPU reference, ported from transformers 5.26.0, gives the values that the GPU code must match, as in milestones 8 and 10.
 4. `macinfer-repack` writes the n-gram table into its own file, `ngram.safetensors`. The engine keeps `fixed.safetensors` in RAM, so that file stays small.
 5. `macinfer pull` knows the release as `qwen4-35b-a3b-fp8`, at commit `4d35041fcd01`. If a Qwen 4 repo has no FP8 weights, pull stops before the first weight file.

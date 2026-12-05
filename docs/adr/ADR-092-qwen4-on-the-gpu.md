@@ -1,11 +1,11 @@
-# ADR-091: Qwen 4 decodes, chats and reads prompts on the GPU
+# ADR-092: Qwen 4 decodes, chats and reads prompts on the GPU
 
 Date: 2026-12-05
 Status: Accepted
 
 ## Context
 
-The CPU reference of ADR-090 gives correct logits, but it is slow. A decode token reads about 5.6 GB of weights. On 2026-12-05 the owner asked for chat first, then decode speed, then prompt passes. A prompt pass computes each layer for many tokens at once.
+The CPU reference of ADR-091 gives correct logits, but it is slow. A decode token reads about 5.6 GB of weights. On 2026-12-05 the owner asked for chat first, then decode speed, then prompt passes. A prompt pass computes each layer for many tokens at once.
 
 ## Decision
 

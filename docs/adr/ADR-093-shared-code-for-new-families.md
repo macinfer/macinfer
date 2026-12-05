@@ -1,11 +1,11 @@
-# ADR-092: New model families use shared CPU code, Qwen 4 first
+# ADR-093: New model families use shared CPU code, Qwen 4 first
 
 Date: 2026-12-05
 Status: Accepted
 
 ## Context
 
-The rule of ADR-090 keeps the GPU code of each family apart. But DeepSeek-V4 and Inkling-2-Mini also keep their own copies of CPU code: the memory watch step of ADR-056 and the whole server of ADR-077. A third copy for Qwen 4 gives each fault three places to fix. The shared server of this ADR was copied before ADR-089, and it missed the fixes of ADR-089 until they were ported. On 2026-12-05 the owner chose shared code, with Qwen 4 first.
+The rule of ADR-091 keeps the GPU code of each family apart. But DeepSeek-V4 and Inkling-2-Mini also keep their own copies of CPU code: the memory watch step of ADR-056 and the whole server of ADR-077. A third copy for Qwen 4 gives each fault three places to fix. The shared server of this ADR was copied before ADR-089, and it missed the fixes of ADR-089 until they were ported. On 2026-12-05 the owner chose shared code, with Qwen 4 first.
 
 ## Decision
 

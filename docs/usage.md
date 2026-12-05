@@ -106,7 +106,7 @@ Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (s
 
 Tools that speak only the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and the key as a Bearer token. The answer gives the reasoning of the model in `reasoning_content`, as the DeepSeek API does. Set the effort with `reasoning_effort`, from `none` to `max`. The route has no images, no JSON output mode, no `logprobs` and no `n` above 1. For these, it answers 400. Read [ADR-089](adr/ADR-089-serve-openai-chat-completions.md) for the details.
 
-Newer OpenAI tools, Codex among them, use the Responses API (`POST /v1/responses`) at the same base URL. The server keeps no responses, so the client must send the whole conversation in `input` each time, as Codex does with `store: false`. A request with `previous_response_id` gets 400. The answer has a `reasoning` item with the reasoning of the model, then a `message` item and one `function_call` item for each call. Set the effort with `reasoning.effort`. Read [ADR-090](adr/ADR-090-serve-openai-responses.md) for the details.
+Newer OpenAI tools, Codex among them, use the Responses API (`POST /v1/responses`) at the same base URL. The server keeps no responses, so the client must send the whole conversation in `input` each time, as Codex does with `store: false`. A request with `previous_response_id` gets 400. The answer has a `reasoning` item with the reasoning of the model, then a `message` item and one `function_call` item for each call. Set the effort with `reasoning.effort`. Read [ADR-090](adr/ADR-090-serve-openai-responses.md) for the details. The Qwen 4 server does not answer the Responses API yet.
 
 ```python
 from openai import OpenAI

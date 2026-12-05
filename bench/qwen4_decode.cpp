@@ -1,8 +1,8 @@
 // bench_qwen4_decode: the decode speed of Qwen4-35B-A3B on the GPU with streamed experts
 // (milestone 11).
 //
-//   bench_qwen4_decode <model_dir> [--prompt N] [--tokens N] [--cache-gb GB] [--prefetch]
-//                      [--no-encode-ahead] [--parts] [--repeat N]
+//   bench_qwen4_decode <model_dir> [--prompt N] [--tokens N] [--cache-gb GB] [--no-prefetch]
+//                      [--guesses N] [--no-encode-ahead] [--gpu-may-sleep] [--parts] [--repeat N]
 //
 // The model folder needs config.json and the repack in <model_dir>/macinfer. The prompt is
 // the first --prompt tokens (default 64, at most 2,400) of
@@ -13,8 +13,10 @@
 // for the GPU and for expert reads, and the expert cache's misses. --cache-gb sets the expert
 // cache (default 10; 0 takes the runner's default, which fills the GPU's working set).
 //
-// --prefetch turns the guessed reads on, and --no-encode-ahead turns encode ahead off, for
-// comparisons. --parts times the
+// --no-prefetch turns the guessed reads off, --guesses N reads N guesses per layer instead of
+// the runner's default, --no-encode-ahead turns encode ahead off, and --gpu-may-sleep sends no
+// empty kernels during expert waits, for comparisons. With prefetch, the output also counts
+// the guessed reads per token and how many the next layer used. --parts times the
 // parts of each layer with GPU timestamps, which needs one command buffer at a time.
 // --repeat N runs the whole measure N times in one process, so that a comparison sees the
 // same Mac. At the end, the program prints the generated ids' checksum: two builds that
@@ -71,7 +73,9 @@ std::int32_t argmax(std::span<const float> logits) {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::println(stderr, "usage: bench_qwen4_decode <model_dir> [--prompt N] [--tokens N] "
-                             "[--cache-gb GB] [--prefetch] [--no-encode-ahead] [--parts] "
+                             "[--cache-gb GB] [--no-prefetch] [--guesses N] [--no-encode-ahead] "
+                             "[--gpu-may-sleep] "
+                             "[--parts] "
                              "[--repeat N]");
         return 2;
     }
@@ -99,10 +103,16 @@ int main(int argc, char** argv) {
             cache_gb = bench::parse_double(value("--cache-gb"), "--cache-gb");
         } else if (arg == "--repeat") {
             repeat = static_cast<int>(bench::parse_int(value("--repeat"), "--repeat"));
-        } else if (arg == "--prefetch") {
+        } else if (arg == "--no-prefetch") {
+            options.prefetch = false;
+        } else if (arg == "--guesses") {
             options.prefetch = true;
+            options.prefetch_guesses =
+                static_cast<int>(bench::parse_int(value("--guesses"), "--guesses"));
         } else if (arg == "--no-encode-ahead") {
             options.encode_ahead = false;
+        } else if (arg == "--gpu-may-sleep") {
+            options.keep_gpu_awake = false;
         } else if (arg == "--parts") {
             options.profile_parts = true;
         } else {
@@ -137,6 +147,7 @@ int main(int argc, char** argv) {
             token = argmax(*logits);
         }
         r.reset_profile();
+        const experts::StoreStats store_before = r.store_stats();
         const auto start = std::chrono::steady_clock::now();
         std::vector<std::int32_t> generated;
         for (int i = 0; i < tokens; ++i) {
@@ -154,10 +165,22 @@ int main(int argc, char** argv) {
         const double ms = 1000.0 / static_cast<double>(p.tokens);
         std::println("run {}: {:.2f} tokens/s after a {}-token prompt; per token: GPU busy {:.1f} "
                      "ms, idle {:.1f} ms; CPU waits for the GPU {:.1f} ms, for experts {:.1f} "
-                     "ms; {:.1f} expert misses",
+                     "ms; {:.1f} expert misses, {:.1f} empty kernels",
                      run + 1, tokens / seconds, prompt_ids.size(), p.gpu_busy_seconds * ms,
                      p.gpu_idle_seconds * ms, p.gpu_wait_seconds * ms, p.expert_wait_seconds * ms,
-                     static_cast<double>(p.expert_misses) / static_cast<double>(p.tokens));
+                     static_cast<double>(p.expert_misses) / static_cast<double>(p.tokens),
+                     static_cast<double>(p.awake_pings) / static_cast<double>(p.tokens));
+        if (options.prefetch) {
+            const experts::StoreStats now = r.store_stats();
+            const double n = static_cast<double>(p.tokens);
+            std::println(
+                "  per token: {:.1f} guessed reads, {:.1f} used, {:.1f} evicted unused, "
+                "{:.1f} dropped before reading",
+                static_cast<double>(now.prefetches - store_before.prefetches) / n,
+                static_cast<double>(now.prefetch_hits - store_before.prefetch_hits) / n,
+                static_cast<double>(now.prefetch_waste - store_before.prefetch_waste) / n,
+                static_cast<double>(now.prefetch_cancelled - store_before.prefetch_cancelled) / n);
+        }
         if (options.profile_parts) {
             std::print("  GPU ms per token:");
             for (std::size_t i = 0; i < p.part_seconds.size(); ++i) {

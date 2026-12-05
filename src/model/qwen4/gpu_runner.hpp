@@ -38,13 +38,20 @@ struct GpuRunnerOptions {
     // engine.metallib. Empty: find_metallib().
     std::filesystem::path metallib;
     // Prefetch: each layer also runs the next layer's router on its own expert input, and the
-    // CPU starts the reads of those guessed experts a layer early. Off by default: on the M5
-    // Pro it cut the misses by a third but slowed decode down, because the guessed reads wait
-    // ahead of the real misses.
-    bool prefetch = false;
+    // CPU starts the reads of the likeliest guessed experts a layer early.
+    bool prefetch = true;
+    // The guesses per layer that prefetch reads, the likeliest first. 0: all experts_per_token.
+    // The first guesses are right most often: on the M5 Pro 85% of the first, 68% of the
+    // fourth, 34% of the eighth. Four saved as much waiting as eight, with 60% fewer reads.
+    int prefetch_guesses = 4;
     // Encode ahead: the CPU encodes the next command buffer while the GPU runs one, and
     // releases it once the experts are in their slots.
     bool encode_ahead = true;
+    // Keep the GPU awake: while the CPU waits for expert reads, it sends an empty kernel on a
+    // second queue each time a read ends, as the DeepSeek-V4 runner does (ADR-051). An idle
+    // GPU lowers its clocks, and then needs about 0.3 ms to start the next command buffer.
+    // Only with encode_ahead, where the next command buffer waits at its gate.
+    bool keep_gpu_awake = true;
     // GPU timestamps between the parts of each layer, for DecodeProfile::part_seconds. They
     // need one command buffer at a time, so they turn encode_ahead off.
     bool profile_parts = false;
@@ -65,6 +72,7 @@ struct DecodeProfile {
     double expert_wait_seconds = 0; // the CPU waited for expert reads
     double encode_seconds = 0;      // the CPU encoded and submitted
     double prefetch_seconds = 0;    // the CPU started the reads of guessed experts
+    std::uint64_t awake_pings = 0;  // empty kernels that kept the GPU awake
     std::uint64_t expert_misses = 0;
     std::uint64_t expert_hits = 0;
     // GPU seconds of each DecodePart, with GpuRunnerOptions::profile_parts.

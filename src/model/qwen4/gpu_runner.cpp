@@ -113,6 +113,7 @@ struct GpuRunner::Impl {
     std::optional<metal::Device> device;
     std::optional<metal::PipelineCache> pipelines;
     std::optional<metal::CommandQueue> queue;
+    std::optional<metal::CommandQueue> awake_queue; // the empty kernels of keep_gpu_awake
     std::optional<metal::ResidencySet> residency;
     std::array<std::optional<metal::ParamArena>, 2> arenas;
     metal::ParamArena* params = nullptr;        // the arena of the command buffer being encoded
@@ -153,6 +154,7 @@ struct GpuRunner::Impl {
     MTL::Buffer* ngram = nullptr;
     MTL::Buffer* logits = nullptr;
     MTL::Buffer* inv_freq = nullptr;
+    MTL::Buffer* zeros = nullptr; // the arguments of the empty kernel
     std::array<MTL::Buffer*, kScratch> scratch{};
     std::array<MTL::Buffer*, 2> product_tables{};
 
@@ -277,6 +279,13 @@ struct GpuRunner::Impl {
             return forward_error(made_queue);
         }
         queue.emplace(std::move(*made_queue));
+        if (options.keep_gpu_awake && options.encode_ahead && !options.profile_parts) {
+            auto made_awake = metal::CommandQueue::create(*device, "qwen4 keep awake");
+            if (!made_awake) {
+                return forward_error(made_awake);
+            }
+            awake_queue.emplace(std::move(*made_awake));
+        }
         auto made_residency = metal::ResidencySet::create(*device, "qwen4");
         if (!made_residency) {
             return forward_error(made_residency);
@@ -347,6 +356,9 @@ struct GpuRunner::Impl {
         residency->commit();
         queue->add_residency_set(*residency);
         queue->add_residency_set(store->pool().residency());
+        if (awake_queue) {
+            awake_queue->add_residency_set(*residency);
+        }
         reset();
         return {};
     }
@@ -473,7 +485,8 @@ struct GpuRunner::Impl {
         if (!(status = make(experts_picked, MACINFER_QWEN4_MAX_TOP_K * 4, "qwen4 picks")) ||
             !(status = make(expert_weights, MACINFER_QWEN4_MAX_TOP_K * f, "qwen4 weights")) ||
             !(status = make(ngram, sz(c.ple_embed_dim) * f, "qwen4 ngram")) ||
-            !(status = make(logits, sz(c.vocab_size) * f, "qwen4 logits"))) {
+            !(status = make(logits, sz(c.vocab_size) * f, "qwen4 logits")) ||
+            !(status = make(zeros, 64, "qwen4 zeros"))) {
             return status;
         }
         const Rope rope(c.rotary_dim, c.rope_theta);
@@ -898,25 +911,56 @@ struct GpuRunner::Impl {
         encode_layer(e, l);
     }
 
+    // The `qwen4_add` kernel with a count of 0 writes nothing. Its count comes from a buffer of
+    // zeros, not from the parameter arena: the next token resets the arena, maybe before the
+    // GPU ran the kernel. A ping that cannot start costs only speed, so a failure is ignored.
+    void ping_gpu() {
+        auto list = awake_queue->begin("qwen4 keep awake");
+        if (!list) {
+            return;
+        }
+        const Address z = zeros->gpuAddress();
+        metal::dispatch(list->compute(), table.get(), pipeline("qwen4_add"), {z, z, z, z}, 1, 32);
+        awake_queue->submit(*list);
+        ++profile.awake_pings;
+    }
+
     // The experts of layer l from the router's picks, acquired for the command buffer with
     // timeline value use_until. It keeps the guesses for layer l + 1 for prefetch_guesses().
-    Result<std::vector<int>> acquire_layer(int l, std::uint64_t use_until) {
+    // With keep_awake, the next command buffer waits at its gate, and each wait for a read
+    // starts with an empty kernel on the second queue.
+    Result<std::vector<int>> acquire_layer(int l, std::uint64_t use_until, bool keep_awake) {
         const auto* chosen = static_cast<const std::uint32_t*>(experts_picked->contents());
         picked.assign(chosen, chosen + config.experts_per_token);
         guesses.clear();
         if (options.prefetch && l + 1 < config.num_layers) {
+            // The router writes its picks by falling weight, so the first guesses are the
+            // likeliest.
             const auto* g = static_cast<const std::uint32_t*>(guessed->contents());
-            guesses.assign(g, g + config.experts_per_token);
+            const int count = options.prefetch_guesses > 0
+                                  ? std::min(options.prefetch_guesses, config.experts_per_token)
+                                  : config.experts_per_token;
+            guesses.assign(g, g + count);
         }
         experts::AcquireInfo info;
-        auto acquired = store->acquire(l, picked, use_until, queue->completed_value(), &info);
-        if (!acquired) {
-            return forward_error(acquired);
+        auto acquisition =
+            store->begin_acquire(l, picked, use_until, queue->completed_value(), &info);
+        if (!acquisition) {
+            return forward_error(acquisition);
         }
-        profile.expert_wait_seconds += info.wait_seconds;
+        while (!acquisition->done()) {
+            if (keep_awake) {
+                ping_gpu();
+            }
+            double waited = 0;
+            if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
+                return forward_error(ready);
+            }
+            profile.expert_wait_seconds += waited;
+        }
         profile.expert_hits += static_cast<std::uint64_t>(info.hits);
         profile.expert_misses += static_cast<std::uint64_t>(info.misses);
-        return acquired;
+        return std::move(acquisition->slots);
     }
 
     using Clock = std::chrono::steady_clock;
@@ -1002,7 +1046,7 @@ struct GpuRunner::Impl {
             if (l == config.num_layers) {
                 break;
             }
-            auto slots = acquire_layer(l, queue->last_submitted_value() + 1);
+            auto slots = acquire_layer(l, queue->last_submitted_value() + 1, false);
             if (!slots) {
                 return std::unexpected(slots.error());
             }
@@ -1033,7 +1077,7 @@ struct GpuRunner::Impl {
                 gate_event->setSignaledValue(gate_value); // let the gated work drain
                 return waited;
             }
-            auto slots = acquire_layer(l, *next);
+            auto slots = acquire_layer(l, *next, awake_queue.has_value());
             if (!slots) {
                 gate_event->setSignaledValue(gate_value);
                 return std::unexpected(slots.error());
@@ -1064,6 +1108,9 @@ struct GpuRunner::Impl {
             return std::unexpected(done.error());
         }
         store->end_token();
+        if (awake_queue) {
+            (void)awake_queue->drain_timings(); // nothing reads the pings' times
+        }
         ++position;
         ++profile.tokens;
         profile.wall_seconds += seconds_since(token_start);

@@ -31,7 +31,7 @@ namespace macinfer::qwen4 {
 struct RunnerOptions {
     std::int64_t max_context = 8192; // capped by the model's max_position_embeddings
     std::uint64_t cache_bytes = 0;   // the expert cache; 0: the GPU runner's default
-    bool prefetch = false;           // guessed expert reads (GpuRunnerOptions::prefetch)
+    bool prefetch = true;            // guessed expert reads (GpuRunnerOptions::prefetch)
     int top_k = 0;                   // keep the top_k most likely tokens; 0: all
 };
 

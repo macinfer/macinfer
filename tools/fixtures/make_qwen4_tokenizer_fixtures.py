@@ -12,7 +12,8 @@ the release's tokenizer class with trust_remote_code.
     uv run --group fixtures-qwen4 tools/fixtures/make_qwen4_tokenizer_fixtures.py
 
 It reads models/qwen4-35b-a3b-fp8 and writes tests/fixtures/qwen4/chat.json: plain texts with
-their tokens, and conversations with their rendered text and tokens.
+their tokens, conversations with their rendered text and tokens, and model outputs with what
+the release's parse_assistant_response_ids reads from them.
 """
 
 import importlib.util
@@ -63,12 +64,12 @@ class Tokenizer:
         return self.model.decode(ids)
 
 
-def load_encoder(tokenizer):
+def load_encoding():
     spec = importlib.util.spec_from_file_location("encoding_qwen4", MODEL / "encoding_qwen4.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # its dataclasses look themselves up there
     spec.loader.exec_module(module)
-    return module.Qwen4ChatEncoder(tokenizer)
+    return module
 
 
 TEXTS = [
@@ -150,11 +151,69 @@ CHATS = [
      "tools": [READ_FILE], "options": {"reasoning_effort": "low"}},
 ]
 
+# Model outputs, as the text after the generation prompt. The parser reads the prefill too:
+# "<think>" for every effort but off, "<think></think>" for off. Control tags in the text
+# become control tokens. "error" marks an output that the reference refuses.
+RESPONSES = [
+    {"name": "reasoning and answer", "prefill": "<think>",
+     "text": "The user adds 2 and 2.</think>2 + 2 = 4.<|im_end|>"},
+    {"name": "effort off", "prefill": "<think></think>", "text": "Hello! How can I help?<|im_end|>"},
+    {"name": "no end token", "prefill": "<think>", "text": "Short.</think>Cut off here"},
+    {"name": "non-ASCII text", "prefill": "<think>",
+     "text": "Città, 日本語, 🙂👍🏽.</think>Torino è bella 🙂<|im_end|>"},
+    {"name": "a control token inside the reasoning", "prefill": "<think>",
+     "text": "Maybe a <tool_call> later.</think>No call needed.<|im_end|>"},
+    {"name": "one call", "prefill": "<think>",
+     "text": "Need the weather.</think>I will check.<tool_call>\n<function=get_weather>\n"
+             "<parameter=city>\nTorino\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
+             "</function>\n</tool_call><|im_end|>"},
+    {"name": "two calls, text between and after", "prefill": "<think>",
+     "text": "Two files.</think><tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n"
+             "</parameter>\n</function>\n</tool_call>\nbetween\n<tool_call>\n"
+             "<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n"
+             "</tool_call>after<|im_end|>"},
+    {"name": "values of many kinds", "prefill": "<think></think>",
+     "text": "<tool_call>\n<function=write>\n<parameter=content>\nline 1\nline 2\n</parameter>\n"
+             "<parameter=options>\n{\"mode\": \"a\", \"lines\": [1, 2.5, null]}\n</parameter>\n"
+             "<parameter=quoted>\n\"42\"\n</parameter>\n<parameter=zeros>\n007\n</parameter>\n"
+             "<parameter=flag>\ntrue\n</parameter>\n<parameter=empty>\n\n</parameter>\n"
+             "<parameter=content>\nagain\n</parameter>\n</function>\n</tool_call><|im_end|>"},
+    {"name": "Windows line ends", "prefill": "<think></think>",
+     "text": "<tool_call>\r\n<function=f>\r\n<parameter=x>\r\n1\r\n</parameter>\r\n"
+             "</function>\r\n</tool_call><|im_end|>"},
+    {"name": "a name and a key with > inside", "prefill": "<think></think>",
+     "text": "<tool_call>\n<function=a>b>\n<parameter=k>v>\nx\n</parameter>\n</function>\n"
+             "</tool_call><|im_end|>"},
+    {"name": "a call with no parameters", "prefill": "<think></think>",
+     "text": "<tool_call>\n<function=now>\n</function>\n</tool_call><|im_end|>"},
+    {"name": "a malformed call", "prefill": "<think></think>",
+     "text": "<tool_call>\nnot a function\n</tool_call><|im_end|>", "error": True},
+]
+
+
+def parse_response(tokenizer, module, response):
+    ids = tokenizer.tokenize_segment(response["text"], allow_special=True)
+    prefill = tokenizer.tokenize_segment(response["prefill"], allow_special=True)
+    out = {"name": response["name"], "prefill": response["prefill"], "text": response["text"],
+           "ids": ids}
+    try:
+        parsed = module.parse_assistant_response_ids(prefill + ids, tokenizer)
+    except ValueError:
+        assert response.get("error"), response["name"]
+        out["error"] = True
+        return out
+    assert not response.get("error"), response["name"]
+    out["reasoning_content"] = parsed["reasoning_content"]
+    out["content"] = parsed["content"]
+    out["tool_calls"] = parsed["tool_calls"]
+    return out
+
 
 def main():
     tokenizer = Tokenizer()
-    encoder = load_encoder(tokenizer)
-    out = {"texts": [], "chats": [], "controls": {}}
+    module = load_encoding()
+    encoder = module.Qwen4ChatEncoder(tokenizer)
+    out = {"texts": [], "chats": [], "controls": {}, "responses": []}
     for text in TEXTS:
         ids = tokenizer.tokenize_segment(text, allow_special=False)
         assert tokenizer.decode(ids) == text
@@ -174,8 +233,11 @@ def main():
             "rendered": "".join(s.text for s in segments),
             "ids": encoder.to_tokens(segments),
         })
+    for response in RESPONSES:
+        out["responses"].append(parse_response(tokenizer, module, response))
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n")
-    print("wrote", OUT, len(out["texts"]), "texts,", len(out["chats"]), "chats")
+    print("wrote", OUT, len(out["texts"]), "texts,", len(out["chats"]), "chats,",
+          len(out["responses"]), "responses")
 
 
 if __name__ == "__main__":

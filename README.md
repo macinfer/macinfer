@@ -4,6 +4,10 @@ MacInfer runs large open language models on your Mac. It needs no cloud service 
 
 MacInfer is made for mixture-of-experts models. Such a model splits its knowledge into many small parts, called experts. For each token (a word or a part of a word), it uses only a few experts. MacInfer keeps the experts that the model uses most in RAM. If the model needs another expert, MacInfer reads it from the SSD. So your Mac can run a model that is much larger than its memory.
 
+https://github.com/user-attachments/assets/bb7dbb70-cd47-4b22-a742-ffbb1593cef9
+
+The clip shows Qwen4-35B-A3B in `macinfer chat` on a Mac with an M5 Pro and 24 GB of RAM, in real time. The first prompt asks how a mixture-of-experts model works, with NumPy code. The second prompt asks for the same code in PyTorch. The first answer runs at 10.2 tokens per second, because the expert cache starts empty and other apps use RAM. The second answer runs at 17 tokens per second.
+
 ## Why MacInfer
 
 You pay nothing per token, and your prompts never leave your computer.

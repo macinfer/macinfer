@@ -22,6 +22,10 @@
 // template's form (Qwen4Parser::closing_tokens). A turn that ends with <|endoftext|>, the
 // other stop token of generation_config.json, gets <|im_end|> in its place.
 //
+// With max_context, a turn writes no more tokens than the positions that are left. A turn
+// that has no room left fails before the model reads anything, so the conversation stays
+// usable after /reset or with a shorter message.
+//
 // `macinfer generate` runs a conversation of one turn. Inkling-2-Mini and DeepSeek-V4 have
 // conversations of their own: Qwen 4 keeps a copy of its own, so that the models stay apart.
 #pragma once
@@ -47,11 +51,16 @@ struct Qwen4ConversationOptions {
     std::string system;                    // the system prompt; empty for none
     std::string reasoning_effort = "high"; // xhigh, high, low or off (qwen4_chat.hpp)
     GenerateOptions generate;              // its stop tokens must hold <|im_end|>
+    // The positions of the model's caches, or 0 for no limit. A turn then writes at most the
+    // positions that are left, so a long answer stops at the token limit. Without the cut,
+    // the runner fails when its caches are full, and the turn is lost.
+    std::int64_t max_context = 0;
 };
 
 struct Qwen4Turn {
     std::vector<std::int32_t> fed; // the tokens that the model read before it wrote
     GenerateResult generation;
+    int max_new_tokens = 0; // the limit of this turn: generate.max_new_tokens or the room left
     std::string reasoning;
     std::string answer;
     std::vector<tokenizer::ToolCall> tool_calls;

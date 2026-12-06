@@ -34,6 +34,9 @@ Result<Qwen4Conversation> Qwen4Conversation::create(const tokenizer::BpeTokenize
     if (options.generate.max_new_tokens < 1) {
         return fail(ErrorCode::InvalidArgument, "a turn needs at least one new token");
     }
+    if (options.max_context < 0) {
+        return fail(ErrorCode::InvalidArgument, "max_context is 0 for no limit, or positive");
+    }
     // The template writes "\n" after <|im_end|> as a segment of its own.
     auto newline = tokenizer.encode("\n", true);
     if (!newline) {
@@ -115,9 +118,28 @@ Result<Qwen4Turn> Qwen4Conversation::say(std::string_view text, const SessionOut
         return !(stop && stop());
     };
 
+    // A turn of n new tokens adds them to the context, and a turn that stops early also adds
+    // its closing tokens (</think> and <|im_end|> at most) and the "\n" after them. The cut
+    // keeps room for those, so the context never holds more positions than the caches.
+    GenerateOptions generate_options = options_.generate;
+    if (options_.max_context > 0) {
+        const auto used = static_cast<std::int64_t>(fed_ + result.fed.size());
+        const auto closing = static_cast<std::int64_t>(2 + newline_.size());
+        const std::int64_t left = options_.max_context - used - closing;
+        if (left < 1) {
+            return fail(ErrorCode::InvalidArgument,
+                        "the context of {} positions is full: the conversation and the new "
+                        "message need {}",
+                        options_.max_context, used);
+        }
+        generate_options.max_new_tokens =
+            static_cast<int>(std::min<std::int64_t>(generate_options.max_new_tokens, left));
+    }
+    result.max_new_tokens = generate_options.max_new_tokens;
+
     // Until the turn ends cleanly, the model's position and the context can disagree.
     broken_ = true;
-    auto generated = generate(model_, result.fed, options_.generate, on_token);
+    auto generated = generate(model_, result.fed, generate_options, on_token);
     if (!generated) {
         return forward_error(generated);
     }

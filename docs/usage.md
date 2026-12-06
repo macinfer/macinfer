@@ -59,7 +59,7 @@ macinfer rm gpt-oss-20b
 macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
 ```
 
-The context is the number of positions for the whole conversation, 16,384 by default. A thinking model writes its reasoning before its answer, and the reasoning counts as new tokens. For Qwen 4, an answer can use every position that is left in the context. If you set `--max-tokens`, each answer stops at that limit. If an answer stops at a limit, chat tells you what to do next: type "continue", start a new conversation with `/reset`, or start chat with a larger `--context`. A larger context uses more RAM.
+The context is the number of positions for the whole conversation, 16,384 by default. A thinking model writes its reasoning before its answer, and the reasoning counts as new tokens. For Qwen 4 and Inkling-2-Mini, an answer can use every position that is left in the context. For DeepSeek-V4, an answer stops at 4,096 new tokens by default. If you set `--max-tokens`, each answer stops at that limit. If an answer stops at a limit, chat tells you what to do next: type "continue", start a new conversation with `/reset`, or start chat with a larger `--context`. A larger context uses more RAM.
 
 ## Benchmark your Mac
 

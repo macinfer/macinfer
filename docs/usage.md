@@ -51,6 +51,16 @@ macinfer rm gpt-oss-20b
 
 `macinfer rm` asks before it deletes. In a script, add `--yes`. It deletes only folders inside the models folder, and only folders that hold a model ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)). Release 0.2.0 does not have `macinfer rm` or these columns of `macinfer models`. Builds from the `main` branch have them.
 
+## Chat in the terminal
+
+`macinfer chat` starts a conversation with a model folder. Each answer shows its speed and the positions that the conversation uses:
+
+```bash
+macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
+```
+
+The context is the number of positions for the whole conversation, 16,384 by default. A thinking model writes its reasoning before its answer, and the reasoning counts as new tokens. For Qwen 4, an answer can use every position that is left in the context. If you set `--max-tokens`, each answer stops at that limit. If an answer stops at a limit, chat tells you what to do next: type "continue", start a new conversation with `/reset`, or start chat with a larger `--context`. A larger context uses more RAM.
+
 ## Benchmark your Mac
 
 `macinfer bench` does the same work on every Mac: it reads a fixed prompt of 1,024 gpt-oss tokens, then writes 256 tokens with greedy sampling. It prints the prompt and decode speeds and one summary line. Close other apps and use the power adapter before you run it:

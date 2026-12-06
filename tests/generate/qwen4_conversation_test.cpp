@@ -175,6 +175,44 @@ TEST_F(Qwen4ConversationTest, ATurnCutAtTheLimitFeedsItsClosingTokensNext) {
     EXPECT_EQ(chat.context(), rendered(messages));
 }
 
+// With max_context, a turn writes only the positions that are left after room for the tokens
+// that close it: </think>, <|im_end|> and "\n". The context then fits in the caches.
+TEST_F(Qwen4ConversationTest, ATurnStopsWhereTheContextEnds) {
+    const auto prompt = rendered({{.role = Role::User, .content = "q1"}}, true);
+    options_.max_context = static_cast<std::int64_t>(prompt.size()) + 5 + 3;
+    auto model = scripted({"a long line of thinking"});
+    auto chat = open(model);
+    auto turn = chat.say("q1", {});
+    ASSERT_TRUE(turn) << turn.error().describe();
+    EXPECT_EQ(turn->generation.stop, StopReason::MaxTokens);
+    EXPECT_EQ(turn->max_new_tokens, 5);
+    EXPECT_EQ(turn->reasoning, "a lon");
+    EXPECT_EQ(all_read(model).size(), prompt.size() + 4);
+    EXPECT_EQ(chat.context_tokens(), static_cast<std::size_t>(options_.max_context));
+}
+
+// A message that does not fit fails before the model reads it. The conversation stays as it
+// was, so a shorter message goes on from there without a reset.
+TEST_F(Qwen4ConversationTest, AMessageWithNoRoomLeftFailsAndChangesNothing) {
+    options_.max_context = 128;
+    auto model = scripted({reply("y", "o"), reply("z", "p")});
+    auto chat = open(model);
+    ASSERT_TRUE(chat.say("q1", {}));
+    const auto context = chat.context();
+    const auto calls = model.calls().size();
+
+    auto full = chat.say(std::string(200, 'x'), {});
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(chat.context(), context);
+    EXPECT_EQ(model.calls().size(), calls) << "the model read nothing";
+
+    auto turn = chat.say("q2", {});
+    ASSERT_TRUE(turn) << turn.error().describe();
+    EXPECT_EQ(turn->answer, "z");
+    EXPECT_EQ(resets_, 0);
+}
+
 // <|endoftext|> is a stop token too. The model never reads it: <|im_end|> takes its place.
 TEST_F(Qwen4ConversationTest, EndOfTextBecomesTheEndOfTheTurn) {
     auto model = scripted({"Hm</think>Hi<|endoftext|>", reply("Ok", "Hm")});
@@ -265,6 +303,9 @@ TEST_F(Qwen4ConversationTest, CreateChecksItsOptions) {
     EXPECT_FALSE(Qwen4Conversation::create(tokenizer_, step_of(model), {}, bad));
     bad = options_;
     bad.generate.max_new_tokens = 0;
+    EXPECT_FALSE(Qwen4Conversation::create(tokenizer_, step_of(model), {}, bad));
+    bad = options_;
+    bad.max_context = -1;
     EXPECT_FALSE(Qwen4Conversation::create(tokenizer_, step_of(model), {}, bad));
 }
 

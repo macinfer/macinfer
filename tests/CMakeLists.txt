@@ -43,9 +43,9 @@ add_executable(macinfer_tests
   server/catalog_test.cpp
   server/chat_completions_test.cpp
   server/control_test.cpp
-  server/server_test.cpp
+  server/deepseek_v4_server_test.cpp
+  server/deepseek_v4_request_test.cpp
   server/inkling2_server_test.cpp
-  server/inkling2_control_test.cpp
   server/inkling2_chat_completions_test.cpp
   server/qwen4_server_test.cpp
   server/qwen4_control_test.cpp

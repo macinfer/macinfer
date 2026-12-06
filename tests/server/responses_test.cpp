@@ -1,6 +1,6 @@
 // Tests for the OpenAI Responses API of `macinfer serve` (server/responses.hpp, ADR-090): the
 // request reader, the event writer, the mapping to DeepSeek-V4's format through the Chat
-// Completions code, and the HTTP server with a scripted fake model. The HTTP tests need
+// Completions code, and the shared HTTP server with a scripted fake model. The HTTP tests need
 // DeepSeek-V4's tokenizer. Every stream must pass response_checker.hpp.
 #include <gtest/gtest.h>
 
@@ -10,16 +10,16 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 
-#include "server/chat_completions.hpp"
-#include "server/control.hpp"
-#include "server/fake_model.hpp"
-#include "server/http.hpp"
+#include "server/deepseek_v4/format.hpp"
+#include "server/family_fixture.hpp"
 #include "server/openai.hpp"
 #include "server/response_checker.hpp"
 #include "server/responses.hpp"
+#include "server/shared/control.hpp"
+#include "server/shared/http.hpp"
 #include "tokenizer/deepseek_chat.hpp"
 
-namespace macinfer::server {
+namespace macinfer::server::shared {
 namespace {
 
 using Role = ChatTurn::Role;
@@ -336,12 +336,18 @@ TEST(Responses, MapsToTheSamePromptAsChatCompletions) {
         {"role": "tool", "tool_call_id": "call_0123456789abcdef01234567_0", "content": "a.txt"},
         {"role": "user", "content": "And now?"}]})");
     ASSERT_TRUE(chat) << chat.error().message;
-    const auto from_responses = chat_messages_request(responses->chat);
-    const auto from_chat = chat_messages_request(*chat);
+    const auto format = deepseek_v4::deepseek_format();
+    const auto from_responses = format->chat_request(responses->chat);
+    const auto from_chat = format->chat_request(*chat);
     ASSERT_TRUE(from_responses && from_chat);
-    EXPECT_EQ(from_responses->answer_keys, from_chat->answer_keys);
-    auto a = tokenizer::render_deepseek_v4(from_responses->messages, from_responses->chat);
-    auto b = tokenizer::render_deepseek_v4(from_chat->messages, from_chat->chat);
+    const auto first = deepseek_v4::deepseek_conversation(*from_responses);
+    const auto second = deepseek_v4::deepseek_conversation(*from_chat);
+    EXPECT_EQ(first.answer_keys, second.answer_keys);
+    const auto first_options = deepseek_v4::deepseek_options(*from_responses);
+    const auto second_options = deepseek_v4::deepseek_options(*from_chat);
+    ASSERT_TRUE(first_options && second_options);
+    auto a = tokenizer::render_deepseek_v4(first.messages, *first_options);
+    auto b = tokenizer::render_deepseek_v4(second.messages, *second_options);
     ASSERT_TRUE(a && b);
     EXPECT_EQ(*a, *b);
 }
@@ -351,7 +357,7 @@ constexpr std::string_view kToolAnswer =
     "<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n"
     "</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>";
 
-class ResponsesServer : public ServerFixture {
+class ResponsesServer : public DeepseekV4Fixture {
 protected:
     inline static const httplib::Headers bearer = {{"Authorization", "Bearer secret"}};
 
@@ -361,8 +367,9 @@ protected:
         StatusBoard board;
         ModelHost host(
             [&](const ModelRequest&) -> Result<LoadedModel> {
-                return LoadedModel{.model = fake.engine(4096),
+                return LoadedModel{.model = fake.engine(4096, /*state_copies=*/false),
                                    .tokenizer = {std::shared_ptr<void>(), tokenizer_},
+                                   .format = format_ptr(),
                                    .name = "deepseek-v4-flash"};
             },
             board);
@@ -370,6 +377,7 @@ protected:
         ServerOptions options;
         options.port = 0;
         options.api_key = "secret";
+        options.model_name = "deepseek-v4-flash";
         options.keep_alive = std::chrono::milliseconds(50);
         HttpServer http(host, board, options);
         ASSERT_TRUE(http.bind());
@@ -481,4 +489,4 @@ TEST_F(ResponsesServer, ServesTheResponsesApiOverHttp) {
 }
 
 } // namespace
-} // namespace macinfer::server
+} // namespace macinfer::server::shared

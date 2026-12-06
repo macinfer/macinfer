@@ -16,13 +16,13 @@
 //   to the engine. An unload waits until no handler holds one, and then frees the session:
 //   no handler can hold a tokenizer that is gone.
 //
-// The model comes from a Loader that the caller gives (cli/main.cpp opens Qwen 4), with its
-// chat format (format.hpp). So this file knows nothing about a model's files, and the tests
-// load a fake model.
+// The model comes from a Loader that the caller gives (cli/main.cpp opens the model of the
+// family that the server runs), with its chat format (format.hpp). So this file knows nothing about
+// a model's files, and the tests load a fake model.
 //
-// A copy of server/inkling2/control.hpp with the format in the loaded model. One server process
-// serves one model family. No family of this server has cache-aware routing, so a load takes no
-// cache bonus.
+// One server process serves one model family. A load of DeepSeek-V4 takes a cache bonus for
+// its cache-aware routing (ADR-057). The other families have none, and their loads take no
+// bonus.
 #pragma once
 
 #include <condition_variable>
@@ -53,6 +53,7 @@ namespace macinfer::server::shared {
 struct ModelRequest {
     std::filesystem::path path;
     std::optional<double> cache_gb;
+    std::optional<double> cache_bonus; // only for a family with cache-aware routing
     std::optional<std::int64_t> context;
 };
 
@@ -64,15 +65,18 @@ struct LoadedModel {
     std::shared_ptr<const ChatFormat> format;
     std::filesystem::path path;
     std::string name;
+    float cache_bonus = 0.0f; // the routing that the decode steps use, for the status
 };
 
 using Loader = std::function<Result<LoadedModel>(const ModelRequest& request)>;
 
-// The body of POST /macinfer/v1/model: {"path", "cache_gb", "context"}, each field optional.
-// An empty body loads the last model again. Unknown fields are an error, so that a typo does
-// not pass in silence. "cache_bonus" is allowed for an app that sends it to every server, but
-// only with the value 0, the exact router.
-std::expected<ModelRequest, ApiError> parse_model_request(std::string_view body);
+// The body of POST /macinfer/v1/model: {"path", "cache_gb", "cache_bonus", "context"}, each
+// field optional. An empty body loads the last model again. Unknown fields are an error, so
+// that a typo does not pass in silence. Without `cache_aware_routing` (the family has none),
+// "cache_bonus" is still allowed for an app that sends it to every server, but only with the
+// value 0, the exact router.
+std::expected<ModelRequest, ApiError> parse_model_request(std::string_view body,
+                                                          bool cache_aware_routing);
 
 class ModelHost {
     struct Session;

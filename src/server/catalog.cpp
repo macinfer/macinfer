@@ -15,7 +15,7 @@ using Json = nlohmann::ordered_json;
 
 // DeepSeek-V4's format has three efforts (deepseek_chat.cpp, kEffortPrompts).
 constexpr std::array<std::string_view, 3> kDeepseekEfforts = {"low", "high", "max"};
-// The names of Inkling's effort map that its server's API takes (server/inkling2/request.cpp).
+// The names of Inkling's effort map that the Messages API takes (server/inkling2/format.cpp).
 constexpr std::array<std::string_view, 4> kInkling2Efforts = {"low", "medium", "high", "max"};
 // The names that the Qwen 4 format of the shared server takes (server/qwen4/format.hpp): low,
 // high and max become low, high and xhigh. It also takes "medium" and reads it as "high", so

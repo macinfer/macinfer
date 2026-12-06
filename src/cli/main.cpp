@@ -90,9 +90,9 @@
 #include "profile/bench.hpp"
 #include "profile/profile.hpp"
 #include "server/catalog.hpp"
-#include "server/inkling2/serve.hpp"
+#include "server/deepseek_v4/format.hpp"
+#include "server/inkling2/format.hpp"
 #include "server/qwen4/format.hpp"
-#include "server/serve.hpp"
 #include "server/shared/serve.hpp"
 #include "tokenizer/bpe.hpp"
 #include "tokenizer/chat_format.hpp"
@@ -2102,9 +2102,9 @@ int cmd_pull(const std::vector<std::string>& args) {
     return 0;
 }
 
-// The Anthropic Messages API for DeepSeek-V4 on 127.0.0.1, for DeepSeek Harness and the
-// aistudio app (server/serve.hpp). The client sends the conversation, the mode and the
-// effort, so serve has no --system, --effort or --max-tokens.
+// `macinfer serve` for DeepSeek-V4 on 127.0.0.1: the shared server (server/shared/serve.hpp)
+// with DeepSeek's format (server/deepseek_v4/format.hpp). The client sends the conversation, the
+// mode and the effort, so serve has no --system, --effort or --max-tokens.
 //
 // The model folder is optional. Without it the server starts unloaded, and an app loads a
 // model with POST /macinfer/v1/model. The model options on the command line are the defaults
@@ -2160,8 +2160,11 @@ int cmd_serve(const std::vector<std::string>& given) {
         }
         return 2;
     }
-    server::ServeOptions options;
+    server::shared::ServeOptions options;
     options.http.port = static_cast<int>(*port);
+    options.http.family = "deepseek-v4";
+    options.http.model_name = "deepseek-v4-flash";
+    options.http.cache_aware_routing = true;
     options.http.sampling = flags->generate.sampling;
     options.exit_with_stdin = has_flag(args, "--exit-with-stdin");
     if (auto key_file = flag_value(args, "--api-key-file")) {
@@ -2174,7 +2177,7 @@ int cmd_serve(const std::vector<std::string>& given) {
     }
 
     // What every load shares: the engine's options, and the folder of all slot folders.
-    server::EngineOptions engine;
+    server::shared::EngineOptions engine;
     engine.max_checkpoints = static_cast<std::size_t>(*checkpoints);
     engine.max_park_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
     engine.max_slot_bytes = static_cast<std::uint64_t>(*slot_gb * 1e9);
@@ -2185,11 +2188,12 @@ int cmd_serve(const std::vector<std::string>& given) {
     } else if (const char* home = std::getenv("HOME"); home != nullptr) {
         slot_root = std::filesystem::path(home) / "Library" / "Caches" / "macinfer" / "slots";
     }
+    const auto format = server::deepseek_v4::deepseek_format();
 
-    // Runs on the model host's load thread (server/control.hpp).
+    // Runs on the model host's load thread (server/shared/control.hpp).
     const auto open_model =
-        [runner_flags = flags->runner, engine,
-         slot_root](const server::ModelRequest& request) -> Result<server::LoadedModel> {
+        [runner_flags = flags->runner, engine, slot_root, format](
+            const server::shared::ModelRequest& request) -> Result<server::shared::LoadedModel> {
         const std::filesystem::path model_dir = request.path;
         if (model_family(model_dir) != Family::DeepseekV4) {
             return fail(ErrorCode::Unsupported,
@@ -2216,7 +2220,7 @@ int cmd_serve(const std::vector<std::string>& given) {
             return forward_error(model);
         }
         std::println(stderr, "{}; {}", model->description, routing_text(runner.cache_bonus));
-        server::LoadedModel loaded;
+        server::shared::LoadedModel loaded;
         loaded.model = {.decode = model->step,
                         .state = model->state,
                         .reset = model->reset,
@@ -2231,6 +2235,7 @@ int cmd_serve(const std::vector<std::string>& given) {
             loaded.engine.slot_folder = slot_root / slot_key(model_dir);
         }
         loaded.tokenizer = std::make_shared<const tokenizer::BpeTokenizer>(std::move(*tokenizer));
+        loaded.format = format;
         std::error_code error;
         loaded.path = std::filesystem::absolute(model_dir, error).lexically_normal();
         loaded.name = loaded.path.filename().empty() ? loaded.path.parent_path().filename()
@@ -2238,7 +2243,7 @@ int cmd_serve(const std::vector<std::string>& given) {
         loaded.cache_bonus = runner.cache_bonus;
         return loaded;
     };
-    server::Loader loader = [open_model](const server::ModelRequest& request) {
+    server::shared::Loader loader = [open_model](const server::shared::ModelRequest& request) {
         auto loaded = open_model(request);
         if (!loaded) {
             std::println(stderr, "error: the model did not load: {}", loaded.error().describe());
@@ -2246,11 +2251,11 @@ int cmd_serve(const std::vector<std::string>& given) {
         return loaded;
     };
 
-    std::optional<server::ModelRequest> first;
+    std::optional<server::shared::ModelRequest> first;
     if (!dir.empty()) {
-        first = server::ModelRequest{.path = dir};
+        first = server::shared::ModelRequest{.path = dir};
     }
-    const auto served = server::serve(std::move(loader), first, options, [&](int bound) {
+    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
                      "Serving on http://127.0.0.1:{}: POST /v1/messages, POST "
                      "/v1/chat/completions, POST /v1/responses, and the control API under "
@@ -2291,9 +2296,9 @@ std::string inkling2_slot_key(const std::filesystem::path& dir) {
     return std::format("inkling-2-mini-{:016x}", hash);
 }
 
-// The Anthropic Messages API for Inkling-2-Mini on 127.0.0.1 (server/inkling2/serve.hpp): the
-// same API and control API as the server of DeepSeek-V4. One server runs one model family, so
-// the model folder comes first, and POST /macinfer/v1/model loads only Inkling-2-Mini folders.
+// `macinfer serve` for Inkling-2-Mini on 127.0.0.1: the shared server (server/shared/serve.hpp)
+// with Inkling's format (server/inkling2/format.hpp). One server runs one model family, so the
+// model folder comes first, and POST /macinfer/v1/model loads only Inkling-2-Mini folders.
 //
 // A copy of the rolling state takes about 172 MB with the bfloat16 caches (ADR-080), against
 // 18 MB for DeepSeek-V4 (ADR-061, ADR-082). So the server keeps 3 checkpoints and parks a
@@ -2350,8 +2355,10 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
     runner_flags.rolling_copies = static_cast<std::size_t>(*checkpoints) + 1;
     runner_flags.host_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
 
-    server::inkling2::ServeOptions options;
+    server::shared::ServeOptions options;
     options.http.port = static_cast<int>(*port);
+    options.http.family = "inkling-2-mini";
+    options.http.model_name = "inkling-2-mini";
     options.http.sampling = {.temperature = static_cast<float>(*temperature),
                              .top_p = static_cast<float>(*top_p),
                              .seed = *seed};
@@ -2366,7 +2373,7 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
     }
 
     // What every load shares: the engine's options, and the folder of all slot folders.
-    server::inkling2::EngineOptions engine;
+    server::shared::EngineOptions engine;
     engine.max_checkpoints = static_cast<std::size_t>(*checkpoints);
     engine.max_park_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
     engine.max_slot_bytes = static_cast<std::uint64_t>(*slot_gb * 1e9);
@@ -2378,10 +2385,12 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
         slot_root = std::filesystem::path(home) / "Library" / "Caches" / "macinfer" / "slots";
     }
 
-    // Runs on the model host's load thread (server/inkling2/control.hpp).
-    const auto open_model = [runner_flags, engine,
-                             slot_root](const server::inkling2::ModelRequest& request)
-        -> Result<server::inkling2::LoadedModel> {
+    const auto format = server::inkling2::inkling2_format();
+
+    // Runs on the model host's load thread (server/shared/control.hpp).
+    const auto open_model =
+        [runner_flags, engine, slot_root, format](
+            const server::shared::ModelRequest& request) -> Result<server::shared::LoadedModel> {
         const std::filesystem::path model_dir = request.path;
         if (model_family(model_dir) != Family::Inkling2) {
             return fail(ErrorCode::Unsupported,
@@ -2406,7 +2415,7 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
             return forward_error(model);
         }
         std::println(stderr, "{}", model->description);
-        server::inkling2::LoadedModel loaded;
+        server::shared::LoadedModel loaded;
         loaded.model = {.decode = model->step,
                         .state = model->state,
                         .reset = model->reset,
@@ -2421,13 +2430,14 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
             loaded.engine.slot_folder = slot_root / inkling2_slot_key(model_dir);
         }
         loaded.tokenizer = std::make_shared<const tokenizer::BpeTokenizer>(std::move(*tokenizer));
+        loaded.format = format;
         std::error_code error;
         loaded.path = std::filesystem::absolute(model_dir, error).lexically_normal();
         loaded.name = loaded.path.filename().empty() ? loaded.path.parent_path().filename()
                                                      : loaded.path.filename();
         return loaded;
     };
-    server::inkling2::Loader loader = [open_model](const server::inkling2::ModelRequest& request) {
+    server::shared::Loader loader = [open_model](const server::shared::ModelRequest& request) {
         auto loaded = open_model(request);
         if (!loaded) {
             std::println(stderr, "error: the model did not load: {}", loaded.error().describe());
@@ -2435,8 +2445,8 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
         return loaded;
     };
 
-    const server::inkling2::ModelRequest first{.path = dir};
-    const auto served = server::inkling2::serve(std::move(loader), first, options, [&](int bound) {
+    const server::shared::ModelRequest first{.path = dir};
+    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
                      "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, POST "
                      "/v1/chat/completions, POST /v1/responses, and the control API under "
@@ -2633,8 +2643,8 @@ int cmd_serve_qwen4(const std::vector<std::string>& args) {
     const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
         std::println(stderr,
                      "Serving Qwen 4 on http://127.0.0.1:{}: POST /v1/messages, POST "
-                     "/v1/chat/completions, and the control API under /macinfer/v1/; {}. The "
-                     "model loads now. Ctrl-C stops.",
+                     "/v1/chat/completions, POST /v1/responses, and the control API under "
+                     "/macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
                      bound, options.http.api_key.empty() ? "no API key" : "an API key");
     });
     if (!served) {

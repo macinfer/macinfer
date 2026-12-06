@@ -14,8 +14,8 @@
 // keeps each answer's text and calls without the reasoning, and a hash of the prompt that the
 // model answered. A format's prompt_tokens() makes the tokens from the first message to the
 // last, so it knows the hash of the tokens before each answer, and find_after() finds the
-// answer that the model wrote right there. A copy of server/inkling2/answers.hpp without the
-// prompt, which each format renders.
+// answer that the model wrote right there. Each format renders its own prompt
+// (format.hpp).
 #pragma once
 
 #include <cstdint>

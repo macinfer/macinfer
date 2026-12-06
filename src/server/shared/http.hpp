@@ -31,15 +31,16 @@
 // POST /v1/chat/completions (ADR-089) takes the OpenAI Chat Completions API through the same
 // steps: server/openai.hpp reads the request, the format's chat_request() maps it to the
 // request of the Messages API, and the job streams as chat.completion.chunk events. Its errors
-// have the OpenAI shape. GET /v1/models lists the model with the fields of both APIs
-// (status.hpp).
+// have the OpenAI shape. POST /v1/responses (ADR-090) takes the OpenAI Responses API the same
+// way: server/responses.hpp reads it into the same ChatRequest and writes the response events.
+// GET /v1/models lists the model with the fields of both APIs (status.hpp).
 //
 // Checks: the server listens on 127.0.0.1. A web page can still send requests to it from a
 // browser on this Mac, so a request with an Origin header is refused, and so is a Host other
 // than 127.0.0.1 or localhost (a DNS name that a page points at 127.0.0.1).
 //
-// A copy of server/inkling2/http.hpp that asks the format. The routes and the API are those of
-// the other servers, so a client talks to all of them.
+// It asks the loaded model's format for each family's part, so the routes and the API are the
+// same for every family.
 #pragma once
 
 #include <chrono>
@@ -71,6 +72,9 @@ struct ServerOptions {
     // The family id of this server (catalog.hpp), for the status and GET
     // /macinfer/v1/capabilities.
     std::string family;
+    // The family has cache-aware routing (DeepSeek-V4, ADR-057), so POST /macinfer/v1/model
+    // takes a cache_bonus.
+    bool cache_aware_routing = false;
     sampler::SamplerConfig sampling; // the defaults when a request names none
     std::size_t threads = 32;
     std::chrono::milliseconds keep_alive = kKeepAlive;

@@ -406,8 +406,9 @@ void Engine::serve(Job& job) {
         TokenHash prompt_hash;
         const std::size_t repeated = std::min(parser->prompt_tokens_in_body(), prompt.size());
         prompt_hash.add(prompt.first(prompt.size() - repeated));
-        answers_.remember(request.message_id, canonical_answer(turn), std::move(body),
-                          visible_answer(turn), prompt_hash.value());
+        const std::string tag = parser->answer_tag();
+        answers_.remember(request.message_id, canonical_answer(turn) + tag, std::move(body),
+                          visible_answer(turn) + tag, prompt_hash.value());
     }
     end(job, finished);
     // A kept answer also gets a checkpoint at its end, where the client's next message

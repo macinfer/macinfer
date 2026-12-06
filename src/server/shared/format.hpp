@@ -2,13 +2,13 @@
 // output parser (design doc: Architecture; `macinfer serve`).
 //
 // The server in this folder runs any model family through these two interfaces. It knows the
-// Anthropic Messages API (request.hpp), the OpenAI Chat Completions API (server/openai.hpp,
-// ADR-089), the engine thread with its prompt reuse (engine.hpp), the loaded model and the
-// control API (control.hpp), and the HTTP side (http.hpp). A family knows how its prompt
-// looks, how a Chat Completions request maps to it, and how to read what its model writes. Qwen 4
-// is the first family that uses this server (server/qwen4/format.hpp). DeepSeek-V4 (server/) and
-// Inkling-2-Mini (server/inkling2/) keep their own copies until each moves here in its own change,
-// with its own measurements (owner, 2026-12-04).
+// Anthropic Messages API (request.hpp), the OpenAI Chat Completions and Responses APIs
+// (server/openai.hpp, server/responses.hpp, ADR-089, ADR-090), the engine thread with its
+// prompt reuse (engine.hpp), the loaded model and the control API (control.hpp), and the HTTP
+// side (http.hpp). A family knows how its prompt looks, how a Chat Completions request maps to
+// it, and how to read what its model writes. Every family uses this server (ADR-093):
+// DeepSeek-V4 (server/deepseek_v4/format.hpp), Inkling-2-Mini (server/inkling2/format.hpp) and
+// Qwen 4 (server/qwen4/format.hpp).
 #pragma once
 
 #include <cstddef>
@@ -80,6 +80,12 @@ public:
     // generation prompt already opens the answer has some. The prompt that the model answered,
     // for AnswerMemory::find_after(), is the prompt without them.
     virtual std::size_t prompt_tokens_in_body() const = 0;
+    // A tag that the engine adds to the keys of the kept answer (AnswerMemory::remember), for
+    // a format whose answers fit only requests of the same mode. DeepSeek-V4 keeps a thinking
+    // answer apart from a chat answer, because the template writes the two kinds of turn in
+    // other ways. The format's prompt_tokens() looks an answer up with the same tag. Empty for
+    // a format whose answers fit any request.
+    virtual std::string answer_tag() const { return {}; }
 };
 
 class ChatFormat {
@@ -89,6 +95,12 @@ public:
     // and parameters). A tool result that refers to a tool shows this text. Nothing when the
     // function does not fit the format.
     virtual std::optional<std::string> tool_spec(std::string_view function) const = 0;
+    // A tool that the client marks for later (defer_loading), once a tool result refers to
+    // it: true when it joins the tools' message, false when its spec shows only where the
+    // reference stands (ADR-084). Inkling-2-Mini calls only the tools of that message, so it
+    // needs the first. DeepSeek-V4 keeps the start of its prompt as it was, so the server does
+    // not read the whole prompt again.
+    virtual bool referenced_tools_join() const { return true; }
     // The error for the client when the request asks for an effort or a thinking mode that
     // the model does not have.
     virtual std::expected<void, ApiError> check(const MessagesRequest& request) const = 0;

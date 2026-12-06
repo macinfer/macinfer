@@ -1,7 +1,8 @@
-// Tests for the OpenAI Chat Completions API of `macinfer serve` (server/openai.hpp,
-// server/chat_completions.hpp, ADR-089): the request reader, the chunk writer, the mapping to
-// DeepSeek-V4's format, and the engine and HTTP server with a scripted fake model. The engine
-// and HTTP tests need DeepSeek-V4's tokenizer. Every stream must pass chunk_checker.hpp.
+// Tests for the OpenAI Chat Completions API of `macinfer serve` (server/openai.hpp, ADR-089):
+// the request reader, the chunk writer, the mapping of the DeepSeek-V4 format
+// (server/deepseek_v4/format.hpp), and the shared engine and HTTP server with a scripted fake
+// model. The engine and HTTP tests need DeepSeek-V4's tokenizer. Every stream must pass
+// chunk_checker.hpp.
 #include <gtest/gtest.h>
 
 #include <httplib.h>
@@ -10,22 +11,44 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 
-#include "server/answers.hpp"
-#include "server/chat_completions.hpp"
 #include "server/chunk_checker.hpp"
-#include "server/control.hpp"
-#include "server/engine.hpp"
-#include "server/fake_model.hpp"
-#include "server/http.hpp"
+#include "server/deepseek_v4/format.hpp"
+#include "server/family_fixture.hpp"
 #include "server/openai.hpp"
+#include "server/shared/answers.hpp"
+#include "server/shared/control.hpp"
+#include "server/shared/engine.hpp"
+#include "server/shared/http.hpp"
+#include "server/shared/request.hpp"
 #include "tokenizer/deepseek_chat.hpp"
 
-namespace macinfer::server {
+namespace macinfer::server::shared {
 namespace {
 
 using tokenizer::ChatMessage;
 using tokenizer::ContentBlock;
 using Role = ChatMessage::Role;
+
+const ChatFormat& deepseek() {
+    static const auto format = deepseek_v4::deepseek_format();
+    return *format;
+}
+
+// A request as the DeepSeek-V4 format writes it: its thinking mode and effort, and its
+// messages with one system prompt.
+struct DeepseekView {
+    tokenizer::DeepseekChatOptions chat;
+    std::vector<ChatMessage> messages;
+    std::vector<std::string> answer_keys;
+};
+DeepseekView deepseek_view(const MessagesRequest& request) {
+    auto options = deepseek_v4::deepseek_options(request);
+    EXPECT_TRUE(options) << options.error().message;
+    auto conversation = deepseek_v4::deepseek_conversation(request);
+    return {.chat = options.value_or(tokenizer::DeepseekChatOptions{}),
+            .messages = std::move(conversation.messages),
+            .answer_keys = std::move(conversation.answer_keys)};
+}
 
 constexpr std::string_view kTools =
     R"("tools": [{"type": "function", "function": {"name": "bash", "description": "Run.",
@@ -228,19 +251,20 @@ TEST(ChatCompletions, MapsToTheSamePromptAsTheMessagesApi) {
         {"role": "tool", "tool_call_id": "call_0123456789abcdef01234567_0", "content": "a.txt"},
         {"role": "user", "content": "And now?"}]})");
     ASSERT_TRUE(chat) << chat.error().message;
-    const auto request = chat_messages_request(*chat);
+    const auto request = deepseek().chat_request(*chat);
     ASSERT_TRUE(request) << request.error().message;
-    EXPECT_TRUE(request->chat.thinking);
-    EXPECT_EQ(request->chat.reasoning_effort, "high");
-    EXPECT_FALSE(request->chat.drop_thinking);
     EXPECT_TRUE(request->find_answers_by_text);
-    ASSERT_EQ(request->messages.size(), 4U);
-    EXPECT_EQ(request->messages[0].content, "Be brief.\n\nUse tools.");
-    ASSERT_EQ(request->messages[3].blocks.size(), 2U) << "the result and the question";
-    EXPECT_EQ(request->messages[3].blocks[0].kind, ContentBlock::Kind::ToolResult);
-    EXPECT_EQ(request->messages[3].blocks[1].text, "And now?");
-    EXPECT_EQ(request->answer_keys[2], "msg_0123456789abcdef01234567");
-    EXPECT_EQ(request->messages[2].tool_calls[0].arguments, R"({"command": "ls"})");
+    const DeepseekView view = deepseek_view(*request);
+    EXPECT_TRUE(view.chat.thinking);
+    EXPECT_EQ(view.chat.reasoning_effort, "high");
+    EXPECT_FALSE(view.chat.drop_thinking);
+    ASSERT_EQ(view.messages.size(), 4U);
+    EXPECT_EQ(view.messages[0].content, "Be brief.\n\nUse tools.");
+    ASSERT_EQ(view.messages[3].blocks.size(), 2U) << "the result and the question";
+    EXPECT_EQ(view.messages[3].blocks[0].kind, ContentBlock::Kind::ToolResult);
+    EXPECT_EQ(view.messages[3].blocks[1].text, "And now?");
+    EXPECT_EQ(view.answer_keys[2], "msg_0123456789abcdef01234567");
+    EXPECT_EQ(view.messages[2].tool_calls[0].arguments, R"({"command": "ls"})");
 
     const auto messages = parse_messages_request(R"({"max_tokens": 9,
       "thinking": {"type": "enabled"}, "output_config": {"effort": "high"},
@@ -256,10 +280,12 @@ TEST(ChatCompletions, MapsToTheSamePromptAsTheMessagesApi) {
            "input": {"command": "ls"}}]},
         {"role": "user", "content": [{"type": "tool_result",
           "tool_use_id": "toolu_0123456789abcdef01234567_0", "content": "a.txt"},
-          {"type": "text", "text": "And now?"}]}]})");
+          {"type": "text", "text": "And now?"}]}]})",
+                                                 deepseek());
     ASSERT_TRUE(messages) << messages.error().message;
-    auto from_chat = tokenizer::render_deepseek_v4(request->messages, request->chat);
-    auto from_messages = tokenizer::render_deepseek_v4(messages->messages, messages->chat);
+    const DeepseekView other = deepseek_view(*messages);
+    auto from_chat = tokenizer::render_deepseek_v4(view.messages, view.chat);
+    auto from_messages = tokenizer::render_deepseek_v4(other.messages, other.chat);
     ASSERT_TRUE(from_chat && from_messages);
     // The call ids differ, and the format writes no id.
     EXPECT_EQ(*from_chat, *from_messages);
@@ -270,14 +296,16 @@ TEST(ChatCompletions, MapsTheEffortsOfDeepseekV4) {
         auto chat = parse_chat_request("{" + fields +
                                        R"(, "messages": [{"role": "user", "content": "Hi"}]})");
         EXPECT_TRUE(chat) << fields;
-        return chat_messages_request(*chat);
+        return deepseek().chat_request(*chat);
     };
     const auto check = [&](const std::string& fields, bool thinking, std::string_view effort) {
         const auto request = mapped(fields);
         ASSERT_TRUE(request) << fields;
-        EXPECT_EQ(request->chat.thinking, thinking) << fields;
+        const auto options = deepseek_v4::deepseek_options(*request);
+        ASSERT_TRUE(options) << fields;
+        EXPECT_EQ(options->thinking, thinking) << fields;
         if (thinking) {
-            EXPECT_EQ(request->chat.reasoning_effort, effort) << fields;
+            EXPECT_EQ(options->reasoning_effort, effort) << fields;
         }
     };
     check(R"("model": "x")", false, "");
@@ -295,12 +323,12 @@ TEST(ChatCompletions, MapsTheEffortsOfDeepseekV4) {
     auto ends_with_answer = parse_chat_request(
         R"({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]})");
     ASSERT_TRUE(ends_with_answer);
-    EXPECT_FALSE(chat_messages_request(*ends_with_answer));
+    EXPECT_FALSE(deepseek().chat_request(*ends_with_answer));
     auto two_answers = parse_chat_request(
         R"({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "A"},
             {"role": "assistant", "content": "B"}, {"role": "user", "content": "?"}]})");
     ASSERT_TRUE(two_answers);
-    EXPECT_FALSE(chat_messages_request(*two_answers));
+    EXPECT_FALSE(deepseek().chat_request(*two_answers));
 }
 
 // find_after() gives an answer by its text only after the prompt that the model answered.
@@ -313,26 +341,25 @@ TEST(AnswerMemory, FindsAnAnswerByItsTextOnlyAfterTheSamePrompt) {
     in_pieces.add(std::vector<std::int32_t>{1});
     in_pieces.add(std::vector<std::int32_t>{2, 3});
     EXPECT_EQ(prompt.value(), in_pieces.value());
-    answers.remember("msg_a", canonical_answer(turn), {true, {7, 8}}, visible_answer(turn),
-                     prompt.value());
+    answers.remember("msg_a", canonical_answer(turn), {7, 8}, visible_answer(turn), prompt.value());
     ChatMessage copy = turn;
     copy.thinking.clear();
     EXPECT_FALSE(answers.find("", canonical_answer(copy))) << "the reasoning differs";
     const auto found = answers.find_after(visible_answer(copy), prompt.value());
     ASSERT_TRUE(found);
-    EXPECT_EQ(found->body, (std::vector<std::int32_t>{7, 8}));
+    EXPECT_EQ(*found, (std::vector<std::int32_t>{7, 8}));
     TokenHash other;
     other.add(std::vector<std::int32_t>{1, 2, 4});
     EXPECT_FALSE(answers.find_after(visible_answer(copy), other.value()));
 }
 
-class ChatServer : public ServerFixture {};
+class ChatServer : public DeepseekV4Fixture {};
 
 constexpr std::string_view kToolAnswer =
     "Let me check.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n"
     "<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n"
     "</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>";
-// The end of a call after the opening that forced_call_tokens() gives.
+// The end of a call after the opening that deepseek_call_opening() gives.
 constexpr std::string_view kCallRest =
     "<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n"
     "</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>";
@@ -362,16 +389,16 @@ Seen collect(const std::vector<Update>& updates) {
 TEST_F(ChatServer, ATurnWithoutTheReasoningReusesTheModelsOwnTokens) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
     const std::string start =
         std::string(R"({"reasoning_effort": "high", )") + std::string(kTools) + R"("messages": [
         {"role": "system", "content": "Be brief."},
         {"role": "user", "content": "List the files."})";
     auto chat = parse_chat_request(start + "]}");
     ASSERT_TRUE(chat);
-    auto request = chat_messages_request(*chat);
+    auto request = format().chat_request(*chat);
     ASSERT_TRUE(request);
-    auto prompt = prompt_tokens(*request, *tokenizer_, answers);
+    auto prompt = format().prompt_tokens(*request, *tokenizer_, answers);
     ASSERT_TRUE(prompt) << prompt.error().describe();
     const auto answer = encode("I should run ls.</think>" + std::string(kToolAnswer));
     fake.script(answer);
@@ -380,7 +407,7 @@ TEST_F(ChatServer, ATurnWithoutTheReasoningReusesTheModelsOwnTokens) {
                     .prompt = prompt->tokens,
                     .base = prompt->base,
                     .max_new_tokens = 100,
-                    .thinking = true};
+                    .parser = parser(*request)};
     ASSERT_TRUE(engine.submit(job));
     // A client sends its next request as soon as it reads the end. So the answer is in the
     // memory when the end goes out, not some time later.
@@ -405,9 +432,9 @@ TEST_F(ChatServer, ATurnWithoutTheReasoningReusesTheModelsOwnTokens) {
            "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]},
         {"role": "tool", "tool_call_id": "call_0123456789abcdef01234567_0", "content": "a.txt"}]})");
     ASSERT_TRUE(again);
-    auto next_request = chat_messages_request(*again);
+    auto next_request = format().chat_request(*again);
     ASSERT_TRUE(next_request);
-    auto second = prompt_tokens(*next_request, *tokenizer_, answers);
+    auto second = format().prompt_tokens(*next_request, *tokenizer_, answers);
     ASSERT_TRUE(second);
     EXPECT_EQ(second->spliced, 1U);
     EXPECT_EQ(second->base, prompt->base);
@@ -420,14 +447,16 @@ TEST_F(ChatServer, ATurnWithoutTheReasoningReusesTheModelsOwnTokens) {
     // The Messages API keeps its rule: a copy without the thinking block is not the answer.
     MessagesRequest strict = *next_request;
     strict.find_answers_by_text = false;
-    auto unspliced = prompt_tokens(strict, *tokenizer_, answers);
+    auto unspliced = format().prompt_tokens(strict, *tokenizer_, answers);
     ASSERT_TRUE(unspliced);
     EXPECT_EQ(unspliced->spliced, 0U);
 
     fake.script(encode("Done.<｜end▁of▁sentence｜>"));
     auto next = std::make_shared<Job>();
-    next->request = {
-        .message_id = "msg_1", .prompt = second->tokens, .max_new_tokens = 10, .thinking = true};
+    next->request = {.message_id = "msg_1",
+                     .prompt = second->tokens,
+                     .max_new_tokens = 10,
+                     .parser = parser(*next_request)};
     ASSERT_TRUE(engine.submit(next));
     const auto later = drain(*next);
     ASSERT_FALSE(later.empty());
@@ -442,8 +471,8 @@ TEST_F(ChatServer, ATurnWithoutTheReasoningReusesTheModelsOwnTokens) {
 TEST_F(ChatServer, ANamedFunctionOpensTheCallAfterTheReasoning) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
-    auto forced = forced_call_tokens(*tokenizer_, "bash");
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
+    auto forced = deepseek_v4::deepseek_call_opening(*tokenizer_, "bash");
     ASSERT_TRUE(forced) << forced.error().describe();
     for (const bool thinking : {true, false}) {
         // The model "wants" to answer in text where the opening goes.
@@ -454,13 +483,15 @@ TEST_F(ChatServer, ANamedFunctionOpensTheCallAfterTheReasoning) {
         const auto rest = encode(kCallRest);
         script.insert(script.end(), rest.begin(), rest.end());
         fake.script(script);
+        MessagesRequest named;
+        named.thinking = thinking;
+        named.tool_choice = {.mode = ToolChoice::Mode::Function, .name = "bash"};
         auto job = std::make_shared<Job>();
         job->request = {.message_id = "msg_0123456789abcdef01234567",
                         .prompt = encode(thinking ? "<｜User｜>ls<｜Assistant｜><think>"
                                                   : "<｜User｜>ls<｜Assistant｜></think>"),
                         .max_new_tokens = 100,
-                        .thinking = thinking,
-                        .forced_call = *forced};
+                        .parser = parser(named)};
         ASSERT_TRUE(engine.submit(job));
         const auto updates = drain(*job);
         const auto seen = collect(updates);
@@ -478,12 +509,13 @@ TEST_F(ChatServer, ANamedFunctionOpensTheCallAfterTheReasoning) {
 TEST_F(ChatServer, ToolChoiceNoneEndsTheAnswerWhereACallStarts) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
     fake.script(encode(kToolAnswer));
     auto job = std::make_shared<Job>();
     job->request = {.message_id = "msg_x",
                     .prompt = encode("<｜User｜>ls<｜Assistant｜></think>"),
                     .max_new_tokens = 100,
+                    .parser = parser(),
                     .tool_calls = false};
     ASSERT_TRUE(engine.submit(job));
     const auto updates = drain(*job);
@@ -502,6 +534,7 @@ TEST_F(ChatServer, ServesTheChatCompletionsApiOverHttp) {
         [&](const ModelRequest&) -> Result<LoadedModel> {
             return LoadedModel{.model = fake.engine(2048),
                                .tokenizer = {std::shared_ptr<void>(), tokenizer_},
+                               .format = format_ptr(),
                                .name = "deepseek-v4-flash"};
         },
         board);
@@ -509,6 +542,7 @@ TEST_F(ChatServer, ServesTheChatCompletionsApiOverHttp) {
     ServerOptions options;
     options.port = 0;
     options.api_key = "secret";
+    options.model_name = "deepseek-v4-flash";
     options.keep_alive = std::chrono::milliseconds(50);
     HttpServer http(host, board, options);
     ASSERT_TRUE(http.bind());
@@ -606,4 +640,4 @@ TEST_F(ChatServer, ServesTheChatCompletionsApiOverHttp) {
 }
 
 } // namespace
-} // namespace macinfer::server
+} // namespace macinfer::server::shared

@@ -13,18 +13,48 @@
 #include <string>
 #include <thread>
 
-#include "server/inkling2/answers.hpp"
-#include "server/inkling2/control.hpp"
-#include "server/inkling2/engine.hpp"
-#include "server/inkling2/http.hpp"
-#include "server/inkling2/request.hpp"
-#include "server/inkling2_fake_model.hpp"
+#include "server/family_fixture.hpp"
+#include "server/inkling2/format.hpp"
+#include "server/shared/answers.hpp"
+#include "server/shared/control.hpp"
+#include "server/shared/engine.hpp"
+#include "server/shared/http.hpp"
+#include "server/shared/request.hpp"
 #include "server/stream_checker.hpp"
 #include "test_support.hpp"
 #include "tokenizer/inkling2_chat.hpp"
 
-namespace macinfer::server::inkling2 {
+namespace macinfer::server::shared {
 namespace {
+
+// A request as the Inkling-2-Mini format reads it: the shared parser, then Inkling's effort
+// and tools.
+struct Mapped {
+    std::string model;
+    bool stream = false;
+    int max_tokens = 0;
+    std::vector<tokenizer::ChatMessage> messages;
+    std::vector<std::string> answer_keys;
+    tokenizer::Inkling2ChatOptions chat;
+};
+
+std::expected<Mapped, ApiError> parse(std::string_view body) {
+    const auto format = inkling2::inkling2_format();
+    auto request = parse_messages_request(body, *format);
+    if (!request) {
+        return std::unexpected(request.error());
+    }
+    auto effort = inkling2::inkling2_effort(*request);
+    if (!effort) {
+        return std::unexpected(effort.error());
+    }
+    return Mapped{.model = request->model,
+                  .stream = request->stream,
+                  .max_tokens = request->max_tokens,
+                  .messages = request->messages,
+                  .answer_keys = request->answer_keys,
+                  .chat = {.reasoning_effort = *effort, .tools = request->tools}};
+}
 
 using tokenizer::ChatMessage;
 using tokenizer::ContentBlock;
@@ -33,7 +63,7 @@ using Role = ChatMessage::Role;
 // A request of a tool round, as DeepSeek Harness sends it: the system text, a tool, the user's
 // message, the server's answer with its reasoning and a call, and the call's result.
 TEST(Inkling2Request, MapsADshToolRound) {
-    const auto request = parse_messages_request(R"({"model": "inkling-2-mini",
+    const auto request = parse(R"({"model": "inkling-2-mini",
       "max_tokens": 4096, "stream": true, "temperature": 0.6,
       "thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"},
       "system": [{"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
@@ -80,7 +110,7 @@ TEST(Inkling2Request, MapsADshToolRound) {
 // first user turn, and keeps it there in every later request. The message keeps its place, as
 // the template writes it, so the next request renders the same text up to that point.
 TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
-    const auto request = parse_messages_request(R"({"max_tokens": 10,
+    const auto request = parse(R"({"max_tokens": 10,
       "system": [{"type": "text", "text": "One."}],
       "messages": [
         {"role": "user", "content": "a"},
@@ -102,7 +132,7 @@ TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
     const std::size_t turns_at = prompt->find(turns);
     ASSERT_NE(turns_at, std::string::npos) << *prompt;
 
-    const auto next = parse_messages_request(R"({"max_tokens": 10,
+    const auto next = parse(R"({"max_tokens": 10,
       "system": [{"type": "text", "text": "One."}],
       "messages": [
         {"role": "user", "content": "a"},
@@ -119,7 +149,7 @@ TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
 
     // User turns with a system message between them stay two turns. An empty system message
     // is skipped.
-    const auto between = parse_messages_request(R"({"max_tokens": 10, "messages": [
+    const auto between = parse(R"({"max_tokens": 10, "messages": [
       {"role": "user", "content": "a"}, {"role": "system", "content": "Two."},
       {"role": "system", "content": ""}, {"role": "user", "content": "b"}]})");
     ASSERT_TRUE(between) << between.error().message;
@@ -131,7 +161,7 @@ TEST(Inkling2Request, KeepsSystemRoleMessagesInPlace) {
 // referenced tool with defer_loading. Its spec comes where the reference stands, in a
 // <functions> block, and the tool joins the tools' message.
 TEST(Inkling2Request, WritesReferencedToolsWhereTheReferenceStands) {
-    const auto request = parse_messages_request(R"({"max_tokens": 10,
+    const auto request = parse(R"({"max_tokens": 10,
       "tools": [
         {"name": "bash", "description": "Run a command.", "input_schema": {"type": "object"}},
         {"name": "ToolSearch", "description": "Find tools.", "input_schema": {"type": "object"}},
@@ -168,7 +198,7 @@ TEST(Inkling2Request, WritesReferencedToolsWhereTheReferenceStands) {
     ASSERT_TRUE(prompt) << prompt.error().describe();
 
     // The next turn keeps the same referenced tool, so its prompt starts with this turn's prompt.
-    const auto next = parse_messages_request(R"({"max_tokens": 10,
+    const auto next = parse(R"({"max_tokens": 10,
       "tools": [
         {"name": "bash", "description": "Run a command.", "input_schema": {"type": "object"}},
         {"name": "ToolSearch", "description": "Find tools.", "input_schema": {"type": "object"}},
@@ -199,9 +229,10 @@ TEST(Inkling2Request, WritesReferencedToolsWhereTheReferenceStands) {
 // conversation to the next. The block stays out, so two conversations share their start.
 TEST(Inkling2Request, LeavesTheBillingBlockOutOfTheSystemMessage) {
     const auto system_of = [](std::string_view header) {
-        auto request = parse_messages_request(std::string(R"({"max_tokens": 10, "system": [
-          {"type": "text", "text": ")") + std::string(header) +
-                                              R"("},
+        auto request = parse(std::string(R"({"max_tokens": 10, "system": [
+          {"type": "text", "text": ")") +
+                             std::string(header) +
+                             R"("},
           {"type": "text", "text": "One."}],
           "messages": [{"role": "user", "content": "a"}]})");
         return request ? request->messages[0].content : "error " + request.error().message;
@@ -215,7 +246,7 @@ TEST(Inkling2Request, LeavesTheBillingBlockOutOfTheSystemMessage) {
     EXPECT_EQ(system_of("Zero."), "Zero.\n\nOne.") << "other blocks stay";
 
     // A billing-only system prompt leaves no empty system message.
-    const auto only_billing = parse_messages_request(R"({"max_tokens": 10,
+    const auto only_billing = parse(R"({"max_tokens": 10,
       "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.329.56c;"}],
       "messages": [{"role": "user", "content": "a"}]})");
     ASSERT_TRUE(only_billing) << only_billing.error().message;
@@ -224,14 +255,14 @@ TEST(Inkling2Request, LeavesTheBillingBlockOutOfTheSystemMessage) {
 
     // If real instructions follow the billing line in the same block or string, only the first
     // line leaves.
-    const auto multiline = parse_messages_request(R"({"max_tokens": 10,
+    const auto multiline = parse(R"({"max_tokens": 10,
       "system": [{"type": "text", "text": "x-anthropic-billing-header: v1\n\nKeep this."}],
       "messages": [{"role": "user", "content": "a"}]})");
     ASSERT_TRUE(multiline) << multiline.error().message;
     ASSERT_EQ(multiline->messages.size(), 2U);
     EXPECT_EQ(multiline->messages[0].content, "Keep this.");
 
-    const auto plain_string = parse_messages_request(R"({"max_tokens": 10,
+    const auto plain_string = parse(R"({"max_tokens": 10,
       "system": "x-anthropic-billing-header: v1\n\nKeep this too.",
       "messages": [{"role": "user", "content": "a"}]})");
     ASSERT_TRUE(plain_string) << plain_string.error().message;
@@ -240,9 +271,9 @@ TEST(Inkling2Request, LeavesTheBillingBlockOutOfTheSystemMessage) {
 }
 
 // Null or wrong-typed optional JSON fields never throw nlohmann::json::type_error out of
-// parse_messages_request(): valid requests keep working, and bad fields return 400.
+// the parser: valid requests keep working, and bad fields return 400.
 TEST(Inkling2Request, HandlesNullAndWrongTypedOptionalFields) {
-    const auto request = parse_messages_request(R"({
+    const auto request = parse(R"({
       "max_tokens": 10,
       "stream": null,
       "thinking": {"type": null},
@@ -267,7 +298,7 @@ TEST(Inkling2Request, HandlesNullAndWrongTypedOptionalFields) {
              R"({"max_tokens": 5, "stop_sequences": 123,
                "messages": [{"role": "user", "content": "a"}]})",
          }) {
-        const auto refused = parse_messages_request(body);
+        const auto refused = parse(body);
         ASSERT_FALSE(refused) << body;
         EXPECT_EQ(refused.error().status, 400);
     }
@@ -277,9 +308,8 @@ TEST(Inkling2Request, HandlesNullAndWrongTypedOptionalFields) {
 // text, and the requests that the server cannot answer get 400.
 TEST(Inkling2Request, EffortsBlocksAndRefusals) {
     const auto effort = [](std::string_view fields) {
-        auto request =
-            parse_messages_request(std::string(R"({"max_tokens": 5, )") + std::string(fields) +
-                                   R"("messages": [{"role": "user", "content": "Hi"}]})");
+        auto request = parse(std::string(R"({"max_tokens": 5, )") + std::string(fields) +
+                             R"("messages": [{"role": "user", "content": "Hi"}]})");
         return request ? request->chat.reasoning_effort : "error " + request.error().message;
     };
     EXPECT_EQ(effort(""), "high");
@@ -287,9 +317,10 @@ TEST(Inkling2Request, EffortsBlocksAndRefusals) {
     EXPECT_EQ(effort(R"("output_config": {"effort": "max"}, )"), "max");
     EXPECT_EQ(effort(R"("thinking": {"type": "disabled"}, "output_config": {"effort": "low"}, )"),
               "none");
-    EXPECT_TRUE(effort(R"("output_config": {"effort": "xhigh"}, )").starts_with("error"));
+    EXPECT_EQ(effort(R"("output_config": {"effort": "xhigh"}, )"), "xhigh") << "Inkling's own name";
+    EXPECT_TRUE(effort(R"("output_config": {"effort": "huge"}, )").starts_with("error"));
 
-    const auto image = parse_messages_request(R"({"max_tokens": 5, "messages": [{"role": "user",
+    const auto image = parse(R"({"max_tokens": 5, "messages": [{"role": "user",
       "content": [{"type": "image", "source": {}}, {"type": "text", "text": "What is it?"}]}]})");
     ASSERT_TRUE(image);
     ASSERT_EQ(image->messages.size(), 1U);
@@ -314,7 +345,7 @@ TEST(Inkling2Request, EffortsBlocksAndRefusals) {
                {"role": "assistant", "content": "One"}, {"role": "system", "content": "Note"},
                {"role": "assistant", "content": "Two"}, {"role": "user", "content": "End"}]})",
          }) {
-        const auto refused = parse_messages_request(body);
+        const auto refused = parse(body);
         ASSERT_FALSE(refused) << body;
         EXPECT_EQ(refused.error().status, 400);
     }
@@ -324,16 +355,21 @@ TEST(Inkling2Request, EffortsBlocksAndRefusals) {
 // bonus other than 0 is an error.
 TEST(Inkling2Request, ModelRequests) {
     auto request = parse_model_request(R"({"path": "/m", "cache_gb": 6, "cache_bonus": 0,
-      "context": 32768})");
+      "context": 32768})",
+                                       false);
     ASSERT_TRUE(request);
     EXPECT_EQ(request->path, "/m");
     EXPECT_EQ(request->cache_gb, 6.0);
     EXPECT_EQ(request->context, 32768);
-    EXPECT_FALSE(parse_model_request(R"({"cache_bonus": 0.32})"));
-    EXPECT_FALSE(parse_model_request(R"({"bonus": 1})")) << "an unknown field";
+    EXPECT_FALSE(parse_model_request(R"({"cache_bonus": 0.32})", false));
+    EXPECT_FALSE(parse_model_request(R"({"bonus": 1})", false)) << "an unknown field";
 }
 
-class Inkling2Server : public Inkling2ServerFixture {};
+std::expected<MessagesRequest, ApiError> parse_request(std::string_view body) {
+    return parse_messages_request(body, *inkling2::inkling2_format());
+}
+
+class Inkling2Server : public Inkling2Fixture {};
 
 // The model's turn as it writes it. Its JSON has spaces, which the template does not write.
 constexpr std::string_view kToolAnswer =
@@ -349,15 +385,15 @@ constexpr std::string_view kToolAnswer =
 TEST_F(Inkling2Server, ATurnReusesTheModelsOwnTokens) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
 
     const std::string tools =
         R"("tools": [{"name": "bash", "description": "Run.", "input_schema": {"type": "object"}}],)";
     auto request =
-        parse_messages_request(R"({"max_tokens": 100, "system": "Be brief.", )" + tools +
-                               R"("messages": [{"role": "user", "content": "List the files."}]})");
+        parse_request(R"({"max_tokens": 100, "system": "Be brief.", )" + tools +
+                      R"("messages": [{"role": "user", "content": "List the files."}]})");
     ASSERT_TRUE(request);
-    auto prompt = prompt_tokens(*request, *tokenizer_, answers);
+    auto prompt = format().prompt_tokens(*request, *tokenizer_, answers);
     ASSERT_TRUE(prompt) << prompt.error().describe();
     // The tools, the system prompt and the effort end where the user's message starts.
     ASSERT_GT(prompt->base, 1U);
@@ -367,7 +403,8 @@ TEST_F(Inkling2Server, ATurnReusesTheModelsOwnTokens) {
     auto job = std::make_shared<Job>();
     job->request = {.message_id = "msg_0123456789abcdef01234567",
                     .prompt = prompt->tokens,
-                    .max_new_tokens = 100};
+                    .max_new_tokens = 100,
+                    .parser = parser(*request)};
     ASSERT_TRUE(engine.submit(job));
     const auto updates = drain(*job);
     ASSERT_GE(updates.size(), 5U);
@@ -398,8 +435,8 @@ TEST_F(Inkling2Server, ATurnReusesTheModelsOwnTokens) {
     EXPECT_EQ(fake.reads[0], prompt->tokens);
 
     // The client sends the answer back, as dsh does, with the tool result.
-    auto again = parse_messages_request(R"({"max_tokens": 100, "system": "Be brief.", )" + tools +
-                                        R"("messages": [
+    auto again = parse_request(R"({"max_tokens": 100, "system": "Be brief.", )" + tools +
+                               R"("messages": [
         {"role": "user", "content": "List the files."},
         {"role": "assistant", "content": [
           {"type": "thinking", "thinking": "I should run ls.",
@@ -410,7 +447,7 @@ TEST_F(Inkling2Server, ATurnReusesTheModelsOwnTokens) {
         {"role": "user", "content": [{"type": "tool_result",
           "tool_use_id": "toolu_0123456789abcdef01234567_0", "content": "a.txt"}]}]})");
     ASSERT_TRUE(again);
-    auto second = prompt_tokens(*again, *tokenizer_, answers);
+    auto second = format().prompt_tokens(*again, *tokenizer_, answers);
     ASSERT_TRUE(second);
     EXPECT_EQ(second->spliced, 1U);
     // The spliced prompt holds the first prompt and the model's own tokens.
@@ -423,7 +460,10 @@ TEST_F(Inkling2Server, ATurnReusesTheModelsOwnTokens) {
     fake.script(encode("<|message_model|><|content_text|>Done.<|end_message|>"
                        "<|content_model_end_sampling|>"));
     auto next = std::make_shared<Job>();
-    next->request = {.message_id = "msg_1", .prompt = second->tokens, .max_new_tokens = 10};
+    next->request = {.message_id = "msg_1",
+                     .prompt = second->tokens,
+                     .max_new_tokens = 10,
+                     .parser = parser(*again)};
     ASSERT_TRUE(engine.submit(next));
     const auto later = drain(*next);
     ASSERT_FALSE(later.empty());
@@ -442,17 +482,20 @@ TEST_F(Inkling2Server, ATurnReusesTheModelsOwnTokens) {
 TEST_F(Inkling2Server, ATurnThatStopsEarlyComesBackClosed) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
-    auto request = parse_messages_request(
-        R"({"max_tokens": 5, "messages": [{"role": "user", "content": "Count."}]})");
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
+    auto request =
+        parse_request(R"({"max_tokens": 5, "messages": [{"role": "user", "content": "Count."}]})");
     ASSERT_TRUE(request);
-    auto prompt = prompt_tokens(*request, *tokenizer_, answers);
+    auto prompt = format().prompt_tokens(*request, *tokenizer_, answers);
     ASSERT_TRUE(prompt);
     const auto script = encode("<|message_model|><|content_text|>one two three four five six"
                                "<|end_message|><|content_model_end_sampling|>");
     fake.script(script);
     auto job = std::make_shared<Job>();
-    job->request = {.message_id = "msg_2", .prompt = prompt->tokens, .max_new_tokens = 4};
+    job->request = {.message_id = "msg_2",
+                    .prompt = prompt->tokens,
+                    .max_new_tokens = 4,
+                    .parser = parser(*request)};
     ASSERT_TRUE(engine.submit(job));
     const auto updates = drain(*job);
     ASSERT_FALSE(updates.empty());
@@ -464,12 +507,12 @@ TEST_F(Inkling2Server, ATurnThatStopsEarlyComesBackClosed) {
         }
     }
 
-    auto again = parse_messages_request(
+    auto again = parse_request(
         R"({"max_tokens": 5, "messages": [{"role": "user", "content": "Count."},
           {"role": "assistant", "content": [{"type": "text", "text": ")" +
         text + R"("}]}, {"role": "user", "content": "Go on."}]})");
     ASSERT_TRUE(again);
-    auto second = prompt_tokens(*again, *tokenizer_, answers);
+    auto second = format().prompt_tokens(*again, *tokenizer_, answers);
     ASSERT_TRUE(second);
     EXPECT_EQ(second->spliced, 1U);
     const auto end_message = *tokenizer_->token_id(tokenizer::kInkling2EndMessage);
@@ -484,7 +527,10 @@ TEST_F(Inkling2Server, ATurnThatStopsEarlyComesBackClosed) {
     fake.script(encode("<|message_model|><|content_text|>six<|end_message|>"
                        "<|content_model_end_sampling|>"));
     auto next = std::make_shared<Job>();
-    next->request = {.message_id = "msg_3", .prompt = second->tokens, .max_new_tokens = 10};
+    next->request = {.message_id = "msg_3",
+                     .prompt = second->tokens,
+                     .max_new_tokens = 10,
+                     .parser = parser(*again)};
     ASSERT_TRUE(engine.submit(next));
     const auto later = drain(*next);
     ASSERT_FALSE(later.empty());
@@ -497,14 +543,16 @@ TEST_F(Inkling2Server, ATurnThatStopsEarlyComesBackClosed) {
 TEST_F(Inkling2Server, AStopSequenceEndsTheAnswer) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
     fake.script(encode("<|message_model|><|content_text|>One two END three<|end_message|>"
                        "<|content_model_end_sampling|>"));
+    MessagesRequest stops;
+    stops.stop_sequences = {"END"};
     auto job = std::make_shared<Job>();
     job->request = {.message_id = "msg_4",
                     .prompt = encode("<|message_user|><|content_text|>Hi<|end_message|>"),
                     .max_new_tokens = 50,
-                    .stop_sequences = {"END"}};
+                    .parser = parser(stops)};
     ASSERT_TRUE(engine.submit(job));
     const auto updates = drain(*job);
     std::string text;
@@ -527,8 +575,9 @@ TEST_F(Inkling2Server, ServesTheMessagesApiOverHttp) {
     StatusBoard board;
     ModelHost host(
         [&](const ModelRequest&) -> Result<LoadedModel> {
-            return LoadedModel{.model = fake.engine(2048),
+            return LoadedModel{.model = fake.engine(2048, /*state_copies=*/false),
                                .tokenizer = {std::shared_ptr<void>(), tokenizer_},
+                               .format = format_ptr(),
                                .name = "inkling-2-mini"};
         },
         board);
@@ -536,6 +585,8 @@ TEST_F(Inkling2Server, ServesTheMessagesApiOverHttp) {
     ServerOptions options;
     options.port = 0;
     options.api_key = "secret";
+    options.family = "inkling-2-mini";
+    options.model_name = "inkling-2-mini";
     options.keep_alive = std::chrono::milliseconds(50);
     HttpServer http(host, board, options);
     ASSERT_TRUE(http.bind());
@@ -601,4 +652,4 @@ TEST_F(Inkling2Server, ServesTheMessagesApiOverHttp) {
 }
 
 } // namespace
-} // namespace macinfer::server::inkling2
+} // namespace macinfer::server::shared

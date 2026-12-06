@@ -1,5 +1,6 @@
-// Tests for the control API of `macinfer serve` (server/status.hpp, server/control.hpp, and
-// the /macinfer/v1/ routes of server/http.hpp), with the scripted fake model.
+// Tests for the control API of `macinfer serve` (server/status.hpp, server/shared/control.hpp,
+// and the /macinfer/v1/ routes of server/shared/http.hpp), with the scripted fake model and the
+// DeepSeek-V4 format, whose loads take a cache bonus.
 #include <gtest/gtest.h>
 
 #include <httplib.h>
@@ -14,13 +15,13 @@
 #include <vector>
 
 #include "server/catalog.hpp"
-#include "server/control.hpp"
-#include "server/engine.hpp"
-#include "server/fake_model.hpp"
-#include "server/http.hpp"
+#include "server/family_fixture.hpp"
+#include "server/shared/control.hpp"
+#include "server/shared/engine.hpp"
+#include "server/shared/http.hpp"
 #include "server/status.hpp"
 
-namespace macinfer::server {
+namespace macinfer::server::shared {
 namespace {
 
 using namespace std::chrono_literals;
@@ -164,6 +165,8 @@ TEST(ControlHttp, AnUnloadedServerNamesItsFamilyAndNoModel) {
     ServerOptions options;
     options.port = 0;
     options.api_key = "secret";
+    options.family = "deepseek-v4";
+    options.cache_aware_routing = true;
     HttpServer http(host, status, options);
     EXPECT_EQ(status.snapshot().family, "deepseek-v4");
     ASSERT_TRUE(http.bind());
@@ -188,7 +191,7 @@ TEST(ControlHttp, AnUnloadedServerNamesItsFamilyAndNoModel) {
     EXPECT_EQ(list["has_more"], false);
 }
 
-class Control : public ServerFixture {
+class Control : public DeepseekV4Fixture {
 protected:
     // A loader for the fake model. Each load counts, and keeps the request that it got.
     Loader loader(FakeModel& fake, std::int64_t max_context = 4096) {
@@ -204,10 +207,11 @@ protected:
             // A stand-in for the model's memory: it lives as long as the model's functions.
             auto memory = std::make_shared<int>(0);
             memory_ = memory;
-            EngineModel model = fake.engine(max_context);
+            EngineModel model = fake.engine(max_context, /*state_copies=*/false);
             model.reset = [&fake, memory] { ++fake.resets; };
             return LoadedModel{.model = std::move(model),
                                .tokenizer = {std::shared_ptr<void>(), tokenizer_},
+                               .format = format_ptr(),
                                .path = request.path,
                                .name = "fake model",
                                .cache_bonus = static_cast<float>(request.cache_bonus.value_or(0))};
@@ -229,7 +233,7 @@ TEST_F(Control, TheEngineReportsEachPieceAndToken) {
     FakeModel fake(tokenizer_->vocab_size());
     StatusBoard status;
     status.update([](ServerStatus& s) { s.phase = ModelPhase::Loaded; });
-    Engine engine(fake.engine(8192), *tokenizer_, answers_, {.status = &status});
+    Engine engine(fake.engine(8192, /*state_copies=*/false), answers_, {.status = &status});
     EXPECT_EQ(state_name(status.snapshot()), "ready");
 
     std::vector<std::pair<std::size_t, std::size_t>> pieces;
@@ -251,7 +255,8 @@ TEST_F(Control, TheEngineReportsEachPieceAndToken) {
     // 5,000 tokens: pieces of 2,048, 2,048 and 904.
     job->request = {.message_id = "msg_p",
                     .prompt = std::vector<std::int32_t>(5000, 100),
-                    .max_new_tokens = 50};
+                    .max_new_tokens = 50,
+                    .parser = parser()};
     ASSERT_TRUE(engine.submit(job));
     const auto updates = drain(*job);
     ASSERT_FALSE(updates.empty());
@@ -279,12 +284,14 @@ TEST_F(Control, TheEngineReportsEachPieceAndToken) {
 TEST_F(Control, ACancelledRequestGetsAnError) {
     FakeModel fake(tokenizer_->vocab_size());
     StatusBoard status;
-    Engine engine(fake.engine(4096), *tokenizer_, answers_, {.status = &status});
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers_, {.status = &status});
     fake.script(encode("a b c d e f g h i j k l m n o p<｜end▁of▁sentence｜>"));
     auto running = std::make_shared<Job>();
-    running->request = {.message_id = "msg_run", .prompt = {5, 6, 7}, .max_new_tokens = 50};
+    running->request = {
+        .message_id = "msg_run", .prompt = {5, 6, 7}, .max_new_tokens = 50, .parser = parser()};
     auto waiting = std::make_shared<Job>();
-    waiting->request = {.message_id = "msg_wait", .prompt = {5, 6, 8}, .max_new_tokens = 50};
+    waiting->request = {
+        .message_id = "msg_wait", .prompt = {5, 6, 8}, .max_new_tokens = 50, .parser = parser()};
     int steps = 0;
     bool cancelled_wrong = true;
     bool cancelled_waiting = false;
@@ -318,7 +325,8 @@ TEST_F(Control, ACancelledRequestGetsAnError) {
     fake.on_decode = {};
     fake.script(encode("Ok.<｜end▁of▁sentence｜>"));
     auto next = std::make_shared<Job>();
-    next->request = {.message_id = "msg_next", .prompt = {5, 9}, .max_new_tokens = 5};
+    next->request = {
+        .message_id = "msg_next", .prompt = {5, 9}, .max_new_tokens = 5, .parser = parser()};
     ASSERT_TRUE(engine.submit(next));
     const auto later = drain(*next);
     ASSERT_FALSE(later.empty());
@@ -361,7 +369,8 @@ TEST_F(Control, AModelLoadsAndUnloads) {
         EXPECT_EQ(model.engine().max_context(), 4096);
         fake.script(encode("Hi.<｜end▁of▁sentence｜>"));
         auto job = std::make_shared<Job>();
-        job->request = {.message_id = "msg_l", .prompt = {5, 6}, .max_new_tokens = 5};
+        job->request = {
+            .message_id = "msg_l", .prompt = {5, 6}, .max_new_tokens = 5, .parser = parser()};
         ASSERT_TRUE(model.engine().submit(job));
         EXPECT_EQ(drain(*job).back().kind, Update::Kind::Finished);
     }
@@ -447,9 +456,11 @@ TEST_F(Control, AnUnloadEndsTheRunningRequest) {
     ASSERT_TRUE(host.load({.path = "/models/fake"}));
     fake.script(encode("a b c d e f g h<｜end▁of▁sentence｜>"));
     auto running = std::make_shared<Job>();
-    running->request = {.message_id = "msg_a", .prompt = {5, 6}, .max_new_tokens = 50};
+    running->request = {
+        .message_id = "msg_a", .prompt = {5, 6}, .max_new_tokens = 50, .parser = parser()};
     auto waiting = std::make_shared<Job>();
-    waiting->request = {.message_id = "msg_b", .prompt = {5, 7}, .max_new_tokens = 50};
+    waiting->request = {
+        .message_id = "msg_b", .prompt = {5, 7}, .max_new_tokens = 50, .parser = parser()};
     std::atomic<bool> decoding = false;
     fake.on_decode = [&] {
         if (!decoding) {
@@ -485,6 +496,8 @@ TEST_F(Control, ServesTheControlApiOverHttp) {
     ServerOptions options;
     options.port = 0;
     options.api_key = "secret";
+    options.family = "deepseek-v4";
+    options.cache_aware_routing = true;
     options.keep_alive = std::chrono::milliseconds(50);
     options.load_wait = std::chrono::milliseconds(10'000);
     HttpServer http(host, status, options);
@@ -626,4 +639,4 @@ TEST_F(Control, ServesTheControlApiOverHttp) {
 }
 
 } // namespace
-} // namespace macinfer::server
+} // namespace macinfer::server::shared

@@ -1,7 +1,7 @@
 # ADR-093: New model families use shared CPU code, Qwen 4 first
 
 Date: 2026-12-05
-Status: Accepted
+Status: Accepted. ADR-095 replaces decision 4: every family now uses the shared server.
 
 ## Context
 
@@ -25,4 +25,4 @@ The numbers come from the M5 Pro (24 GB), macOS 27.2.1, Xcode 27.3 beta 2 and th
 
 - Memory watch: with Docker running and the swap full, Qwen 4 decoded at 16.43 tokens/s with the watch and at 4.95 tokens/s without it. Both runs gave the same tokens.
 - Shared server: Claude Code in print mode ran a tool and answered correctly. The `openai` SDK script of ADR-089 passed, and a tool result turn reused 231 of 262 prompt tokens.
-- A later ADR records the move of DeepSeek-V4 and Inkling-2-Mini to the shared code.
+- ADR-095 records the move of DeepSeek-V4 and Inkling-2-Mini to the shared server.

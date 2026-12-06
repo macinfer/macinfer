@@ -237,6 +237,10 @@ TEST(Inkling2RealRepack, RecordsMatchTheCheckpoint) {
     if (!std::filesystem::exists(repack_dir / "experts.json")) {
         GTEST_SKIP() << "no repack in " << repack_dir << "; run macinfer-repack " << dir;
     }
+    if (!test::checkpoint_on_disk(dir)) {
+        GTEST_SKIP() << "needs the checkpoint shards in " << dir
+                     << " too; the repack alone is not enough for this test";
+    }
     auto config = Inkling2Config::load(dir / "config.json");
     ASSERT_TRUE(config) << config.error().describe();
     auto repacked = RepackedExperts::open(repack_dir, *config);

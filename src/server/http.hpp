@@ -27,6 +27,13 @@
 // A request to /v1/messages while a model loads waits for the load. Without a model it gets
 // 503.
 //
+// POST /v1/chat/completions (ADR-089) takes the OpenAI Chat Completions API through the same
+// steps: openai.hpp reads the request, chat_completions.hpp maps it to the prompt of the
+// Messages API, and the job streams as chat.completion.chunk events. Its errors have the
+// OpenAI shape. POST /v1/responses (ADR-090) takes the OpenAI Responses API the same way:
+// server/responses.hpp reads it into the same request and writes the response events.
+// GET /v1/models lists the model with the fields of both APIs (status.hpp).
+//
 // Checks: the server listens on 127.0.0.1. A web page can still send requests to it from a
 // browser on this Mac, so a request with an Origin header is refused, and so is a Host other
 // than 127.0.0.1 or localhost (a DNS name that a page points at 127.0.0.1).
@@ -34,6 +41,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <string>
 
@@ -80,8 +88,16 @@ public:
     int port() const { return port_; }
 
 private:
+    // What a route asks of a job beyond its request (http.cpp).
+    struct JobSettings;
+
     void routes();
     void control_routes();
+    // Makes the prompt tokens under a lease on the model, and puts the job in the engine's
+    // queue. The errors: 503 without a model, 400 for a prompt that does not fit, 529 for a
+    // full queue.
+    std::expected<std::shared_ptr<Job>, ApiError> submit(const MessagesRequest& request,
+                                                         const JobSettings& settings);
 
     ModelHost& host_;
     StatusBoard& status_;

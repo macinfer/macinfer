@@ -29,9 +29,28 @@ std::string canonical_answer(const tokenizer::ChatMessage& turn) {
     return out;
 }
 
-void AnswerMemory::remember(std::string id, std::string canonical, Answer answer) {
+std::string visible_answer(const tokenizer::ChatMessage& turn) {
+    tokenizer::ChatMessage visible = turn;
+    visible.thinking.clear();
+    return canonical_answer(visible);
+}
+
+void TokenHash::add(std::span<const std::int32_t> tokens) {
+    for (const std::int32_t token : tokens) {
+        auto bits = static_cast<std::uint32_t>(token);
+        for (int byte = 0; byte < 4; ++byte) {
+            value_ ^= bits & 0xFFU;
+            value_ *= 0x100000001b3ULL;
+            bits >>= 8;
+        }
+    }
+}
+
+void AnswerMemory::remember(std::string id, std::string canonical, Answer answer,
+                            std::string visible, std::uint64_t prompt) {
     const std::lock_guard lock(mutex_);
-    entries_.push_back({std::move(id), std::move(canonical), std::move(answer)});
+    entries_.push_back(
+        {std::move(id), std::move(canonical), std::move(answer), std::move(visible), prompt});
     while (entries_.size() > capacity_) {
         entries_.pop_front();
     }
@@ -54,6 +73,17 @@ std::optional<AnswerMemory::Answer> AnswerMemory::find(std::string_view id,
     return std::nullopt;
 }
 
+std::optional<AnswerMemory::Answer> AnswerMemory::find_after(std::string_view visible,
+                                                             std::uint64_t prompt) const {
+    const std::lock_guard lock(mutex_);
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+        if (!it->visible.empty() && it->visible == visible && it->prompt == prompt) {
+            return it->answer;
+        }
+    }
+    return std::nullopt;
+}
+
 std::size_t AnswerMemory::size() const {
     const std::lock_guard lock(mutex_);
     return entries_.size();
@@ -66,43 +96,63 @@ Result<PromptTokens> prompt_tokens(const MessagesRequest& request,
     if (!rendered) {
         return forward_error(rendered);
     }
-    PromptTokens out;
-    // The bodies to replace, from the last to the first, so the earlier ranges stay valid.
-    for (std::size_t i = request.messages.size(); i-- > 0;) {
-        const auto [first, last] = rendered->bodies[i];
-        if (first == last) {
-            continue;
-        }
-        const std::string id = i < request.answer_keys.size() ? request.answer_keys[i] : "";
-        const auto answer = answers.find(id, canonical_answer(request.messages[i]));
-        if (!answer || answer->thinking != request.chat.thinking) {
-            continue;
-        }
-        auto& pieces = rendered->pieces;
-        const auto at = pieces.begin() + static_cast<std::ptrdiff_t>(first);
-        pieces.erase(at, pieces.begin() + static_cast<std::ptrdiff_t>(last));
-        pieces.insert(pieces.begin() + static_cast<std::ptrdiff_t>(first),
-                      tokenizer::PromptPiece{"", false, answer->body});
-        ++out.spliced;
-    }
-    // Two parts, split at the first user token. encode_prompt() ends a run of text at each
-    // added token anyway, so the two parts give the same tokens as one call.
     const std::span<const tokenizer::PromptPiece> pieces(rendered->pieces);
+    // The base ends at the first user token: the system prompt and the tools come before it.
     const auto first_user = std::ranges::find_if(pieces, [](const tokenizer::PromptPiece& p) {
         return p.special && p.text == tokenizer::kDeepseekUser;
     });
     const auto split = static_cast<std::size_t>(first_user - pieces.begin());
-    auto head = tokenizer::encode_prompt(tokenizer, pieces.first(split));
-    if (!head) {
-        return forward_error(head);
+
+    // The pieces go into tokens from the first to the last, so the tokens before each answer
+    // are known when its turn comes: find_after() needs their hash. Each cut lies at an added
+    // token (the first user token, and both ends of an answer's body), where encode_prompt()
+    // ends a run of text anyway, so the parts give the same tokens as one call.
+    PromptTokens out;
+    TokenHash hash;
+    std::size_t done = 0; // the pieces in out.tokens
+    const auto encode_until = [&](std::size_t end) -> Status {
+        while (done < end) {
+            const std::size_t stop = done < split && split < end ? split : end;
+            auto ids = tokenizer::encode_prompt(tokenizer, pieces.subspan(done, stop - done));
+            if (!ids) {
+                return forward_error(ids);
+            }
+            hash.add(*ids);
+            out.tokens.insert(out.tokens.end(), ids->begin(), ids->end());
+            done = stop;
+            if (done == split) {
+                out.base = out.tokens.size();
+            }
+        }
+        return {};
+    };
+    if (split == 0) {
+        out.base = 0;
     }
-    auto tail = tokenizer::encode_prompt(tokenizer, pieces.subspan(split));
-    if (!tail) {
-        return forward_error(tail);
+    for (std::size_t i = 0; i < request.messages.size(); ++i) {
+        const auto [first, last] = rendered->bodies[i];
+        if (first == last) {
+            continue;
+        }
+        if (auto encoded = encode_until(first); !encoded) {
+            return forward_error(encoded);
+        }
+        const std::string id = i < request.answer_keys.size() ? request.answer_keys[i] : "";
+        auto answer = answers.find(id, canonical_answer(request.messages[i]));
+        if (!answer && request.find_answers_by_text) {
+            answer = answers.find_after(visible_answer(request.messages[i]), hash.value());
+        }
+        if (!answer || answer->thinking != request.chat.thinking) {
+            continue; // encode_until() encodes the client's copy of the turn
+        }
+        hash.add(answer->body);
+        out.tokens.insert(out.tokens.end(), answer->body.begin(), answer->body.end());
+        done = last;
+        ++out.spliced;
     }
-    out.base = head->size();
-    out.tokens = std::move(*head);
-    out.tokens.insert(out.tokens.end(), tail->begin(), tail->end());
+    if (auto encoded = encode_until(pieces.size()); !encoded) {
+        return forward_error(encoded);
+    }
     return out;
 }
 

@@ -26,6 +26,8 @@
 #include "model/gpt_oss/config.hpp"
 #include "model/inkling2/config.hpp"
 #include "model/inkling2/weights.hpp"
+#include "model/qwen4/config.hpp"
+#include "model/qwen4/weights.hpp"
 
 namespace {
 
@@ -81,6 +83,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         spec = deepseek_v4::repack_spec(*config);
+    } else if (model_type == "qwen4_moe") {
+        auto config = qwen4::Qwen4Config::parse(*text);
+        if (!config) {
+            std::println(stderr, "error: {}", config.error().describe());
+            return 1;
+        }
+        spec = qwen4::repack_spec(*config);
     } else if (model_type == "inkling2_loop") {
         auto config = inkling2::Inkling2Config::parse(*text);
         if (!config) {
@@ -107,6 +116,15 @@ int main(int argc, char** argv) {
     const auto progress = [](std::string_view message) { std::println("  {}", message); };
     const auto start = std::chrono::steady_clock::now();
 
+    // Qwen 4 keeps its n-gram table in a file of its own. It goes first: experts.json, the
+    // last file of the repack, marks a complete repack.
+    if (!verify_only && model_type == "qwen4_moe") {
+        if (auto written = qwen4::write_ngram_table(*checkpoint, out_dir); !written) {
+            std::println(stderr, "error: {}", written.error().describe());
+            return 1;
+        }
+        std::println("wrote the n-gram table: {}", (out_dir / qwen4::kNgramFile).string());
+    }
     if (!verify_only) {
         auto stats = experts::repack(*checkpoint, spec, out_dir, progress);
         if (!stats) {
@@ -123,6 +141,12 @@ int main(int argc, char** argv) {
     if (auto verified = experts::verify_repack(*checkpoint, spec, out_dir, progress); !verified) {
         std::println(stderr, "verify FAILED: {}", verified.error().describe());
         return 1;
+    }
+    if (model_type == "qwen4_moe") {
+        if (auto verified = qwen4::verify_ngram_table(*checkpoint, out_dir); !verified) {
+            std::println(stderr, "verify FAILED: {}", verified.error().describe());
+            return 1;
+        }
     }
     // Inkling-2-Mini has two expert formats, and the GPU runner keeps a store of each (ADR-076).
     if (model_type == "inkling2_loop") {

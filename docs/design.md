@@ -43,8 +43,8 @@ MacInfer compiles into one static library, `macinfer_engine`, linked by `macinfe
 - `src/tokenizer/`: PCRE2 JIT pre-split, flat-table byte-level BPE, streaming UTF-8 decoder, model chat formats, and output parsers for reasoning and tool calls.
 - `src/sampler/`: greedy, temperature, and top-p sampling.
 - `src/generate/`: token loop, single-prompt session, multi-turn conversation state, prefix checkpoints, and SSD conversation slots.
-- `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). See [ADR-062](adr/ADR-062-macinfer-serve.md) and [ADR-077](adr/ADR-077-inkling-2-mini-serve.md).
-- `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)).
+- `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the OpenAI Chat Completions API (`POST /v1/chat/completions`), the OpenAI Responses API (`POST /v1/responses`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). All three APIs share the prompt tokens, the answer memory and the engine. See [ADR-062](adr/ADR-062-macinfer-serve.md), [ADR-077](adr/ADR-077-inkling-2-mini-serve.md), [ADR-089](adr/ADR-089-serve-openai-chat-completions.md) and [ADR-090](adr/ADR-090-serve-openai-responses.md).
+- `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)). It also gives the size, the state and the removal of model folders for `macinfer models` and `macinfer rm` ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)).
 - `src/profile/`: per-token profile row types and `macinfer profile-report`.
 - `src/cli/`: the `macinfer` command-line interface.
 
@@ -75,6 +75,7 @@ All GPU kernels live in `src/kernels/` and compile through `src/kernels/engine.m
 - Shared and gpt-oss kernels: `calibrate.h`, `matvec.h`, `matmul.h`, `elementwise.h`, `norms.h`, `rope.h`, `attention.h`, `attention_prefill.h`, `routers.h`.
 - DeepSeek-V4 kernels: `v4_linear.h`, `v4_ops.h`, `v4_attention.h`, `v4_matmul.h`, `v4_prompt.h`.
 - Inkling-2-Mini kernels: `inkling2_ops.h`, `inkling2_attention.h`, `inkling2_attention_tiled.h`, `inkling2_attention_split.h`, `inkling2_experts.h`, `inkling2_matmul.h`, `inkling2_prompt.h`.
+- Qwen 4 decode kernels (milestone 11, in progress): `qwen4_ops.h` (BF16 and FP8 products, norms, the gated residual, RoPE, the router, the n-gram gate, convolution steps), `qwen4_deltanet.h` (the Gated DeltaNet step), `qwen4_attention.h` (the indexer, its top-k and the sparse attention).
 
 Decode uses custom matrix-vector kernels (bound by memory bandwidth) that decode MXFP4, NVFP4, MXFP8, and FP8 weights in registers without constant lookup tables ([ADR-022](adr/ADR-022-mxfp4-decode-without-a-table.md)). Prompt passes group tokens by selected expert ([ADR-030](adr/ADR-030-prefill-expert-groups.md)). They run tiled matrix multiplications and tiled attention on Metal 4 TensorOps (`matmul2d`, Apple GPU matrix units, see [ADR-028](adr/ADR-028-tensorops-matmul.md), [ADR-036](adr/ADR-036-tiled-prompt-attention.md), and [ADR-075](adr/ADR-075-inkling-2-mini-attention-on-the-matrix-units.md)).
 
@@ -99,6 +100,8 @@ The pull reads `config.json` first. If no supported family has its `model_type`,
 Each file downloads into `<name>.part`. After a break, the next pull continues at the end of the part file with an HTTP Range request. When the size and the checksum match the file list of the Hub, the file gets its final name. The checksum is the SHA-256 of a large file, or the git object id of a small file. The record `.macinfer-pull.json` keeps the checked files, so a second pull reads nothing. libcurl and CommonCrypto, both part of macOS, do the transfer and the checksums.
 
 The folder of model folders is `--dir`, else `MACINFER_MODELS_DIR`, else `~/.macinfer/models`. `HF_TOKEN` gives a token for gated repos, and `HF_ENDPOINT` names a mirror of the Hub.
+
+`macinfer models` shows the state, the size and the source of each model folder, and `macinfer rm <model>` deletes one after a question ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)). A folder is `ready`, `not repacked`, `repack due` or `download stopped`. The repack is due when `config.json`, the index or a weight file that the index lists is newer than `macinfer/experts.json`. A stopped download leaves part files. The source is the repo and the commit in `.macinfer-pull.json`. rm takes only a folder name inside the models folder, and the folder must hold a file that only a model folder has.
 
 ## Toolchain
 
@@ -147,9 +150,9 @@ Open roadmap items:
 
 - Unify `src/server/` and `src/server/inkling2/` behind a shared runner interface so one server process can switch across model families cleanly.
 - Publish prebuilt binary releases and a Homebrew formula on top of CMake `install()` and relocatable `engine.metallib` lookup.
-- Evaluate OpenAI Chat Completions (`/v1/chat/completions`) support alongside Anthropic Messages (`/v1/messages`).
 - Explore speculative decoding (DSpark / MTP) on Macs with 48 GB or more RAM where expert reads are not SSD-bound ([ADR-063](adr/ADR-063-v4-dspark-acceptance.md)).
 - Add newer 4-bit and 8-bit MoE model families such as DeepSeek-V4.1-Flash and Inkling-2-Small ([ADR-037](adr/ADR-037-target-models.md)).
+- Milestone 11, in progress: Qwen 4, first Qwen4-35B-A3B in its official FP8 release. It has a CPU reference checked against transformers 5.26.0, a repack, and its own kernels and GPU runner. The runner reads prompts in passes. If RAM is short, it gives cache memory back. `chat`, `generate`, `chat-prompt` and `serve` run it. `serve` uses the shared server in `src/server/shared/`, with the Messages API and the Chat Completions API. It does not answer the Responses API of ADR-090 yet. `macinfer pull` takes the FP8 release and refuses a release in BF16, because MacInfer never quantizes weights. See [ADR-091](adr/ADR-091-qwen4-formats-reference-and-repack.md), [ADR-092](adr/ADR-092-qwen4-on-the-gpu.md), [ADR-093](adr/ADR-093-shared-code-for-new-families.md) and [ADR-094](adr/ADR-094-qwen4-runner-after-a-failed-step.md).
 
 ## Measured facts
 
@@ -176,3 +179,5 @@ Each item below records a measured result or architectural decision from real ha
 - `macinfer serve` accepts the messages with the role `system` that Claude Code sends after the first user turn. Inkling-2-Mini keeps them in place, and DeepSeek-V4 adds their text to its system prompt. On the M5 Pro, Claude Code fixed a failing test with each model. A follow-up turn with Inkling-2-Mini read only 874 of 94,030 input tokens ([ADR-083](adr/ADR-083-serve-system-role-messages.md)).
 - `macinfer serve` writes the definition of each tool that Claude Code loads with ToolSearch where the tool result refers to it. Inkling-2-Mini also adds the tool to its tool list. Both models then called a deferred tool on the M5 Pro ([ADR-084](adr/ADR-084-serve-tool-references.md)).
 - `macinfer serve` leaves the billing block of Claude Code out of the system prompt, so a new conversation starts from the checkpoint after the system prompt. On the M5 Pro, the first answer of a new conversation came after 6.7 to 9.7 s instead of 21.1 s with Inkling-2-Mini. With DeepSeek-V4-Flash it came after 14.6 to 16.2 s instead of 93.2 s ([ADR-085](adr/ADR-085-serve-billing-block.md)).
+- `macinfer serve` answers the OpenAI Chat Completions API too, with the reasoning in `reasoning_content`. An answer that a client sends back without its reasoning still finds the model's own tokens, by its text and the hash of the prompt before it. On the M5 Pro with Inkling-2-Mini and the official `openai` SDK, a tool round with a 14,545-token prompt got its first token after 20.6 s. The turn with the tool result reused 14,600 tokens, read 29, and got its first token after 0.59 s ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md)).
+- `macinfer serve` answers the OpenAI Responses API too, so Codex can use a local model. The reasoning item carries the model's reasoning in `encrypted_content`, so Codex sends it back. On the M5 Pro with Inkling-2-Mini, Codex 0.174.0 fixed and ran a Python file in 31.7 s. Its second and third turns read only 95 and 48 of about 12,000 prompt tokens ([ADR-090](adr/ADR-090-serve-openai-responses.md)).

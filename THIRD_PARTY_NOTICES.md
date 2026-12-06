@@ -11,6 +11,18 @@ MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICE
 - Use: `src/model/inkling2/` is a C++ port of that Python code. `tools/fixtures/make_inkling2_fixtures.py` runs it to write reference values.
 - Changes: MacInfer wrote the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
 
+- Source: the `qwen4_moe` model code of Hugging Face transformers 5.26.0. Copyright 2026 The Qwen Team and The HuggingFace Inc. team.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/model/qwen4/` is a C++ port of that Python code. `tools/fixtures/make_qwen4_fixtures.py` runs it to write reference values into `tests/fixtures/qwen4/`, with random weights.
+- Changes: MacInfer writes the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
+
+### Qwen 4 chat encoding
+
+- Source: `encoding_qwen4.py` and `tokenization_qwen4.py`, which come with the Qwen4-35B-A3B release (`Qwen/Qwen4-35B-A3B`). Copyright 2026 the Qwen Team, Alibaba Group.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/tokenizer/qwen4_chat.cpp` is a C++ port of the chat encoder. `tools/fixtures/make_qwen4_tokenizer_fixtures.py` runs the release's encoder and its BPE to write `tests/fixtures/qwen4/chat.json`: texts, conversations and their token IDs.
+- Changes: MacInfer writes the port in C++. No file of the release is in this repository.
+
 ### DeepSeek-V4 reference code
 
 - Source: `inference/model.py` and `inference/kernel.py`, which come with the DeepSeek-V4-Flash-0731 checkpoint. Copyright (c) 2023 DeepSeek.
@@ -37,7 +49,7 @@ The small models in `tests/fixtures/` have random weights, with the tensor names
 
 ## Build dependencies
 
-CMake downloads these projects when it configures a build (`cmake/dependencies.cmake`). They are not in this repository. A binary release of MacInfer must include the notices of the projects that it links.
+When CMake configures a build, it downloads these projects (`cmake/dependencies.cmake`). They are not in this repository. A binary release of MacInfer must include the notices of the projects that it links.
 
 | Project | Version | License | Use |
 | --- | --- | --- | --- |
@@ -46,6 +58,10 @@ CMake downloads these projects when it configures a build (`cmake/dependencies.c
 | PCRE2 | 10.49 | BSD-3-Clause, with the PCRE2 exception | the pre-split of the tokenizers |
 | cpp-httplib | 0.65.0 | MIT License | `macinfer serve` |
 | GoogleTest | 1.18.0 | BSD-3-Clause | the tests only |
+
+## Logo font
+
+The MacInfer logo files in `site/brand/` and `site/favicon.svg` use the letter shapes of Varela Round, converted to SVG paths. The repository does not contain the font itself. Varela Round is copyright 2023 The Varela Round Project Authors (https://github.com/alefalefalef/Varela-Round-Hebrew/), with the Reserved Font Names "Varela" and "Varela Round". It is licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org).
 
 ## MIT License of the DeepSeek code
 

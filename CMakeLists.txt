@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 project(MacInfer
-  VERSION 0.2.0
+  VERSION 0.4.1
   DESCRIPTION "Inference engine for mixture-of-experts models on Apple silicon"
   LANGUAGES CXX)
 

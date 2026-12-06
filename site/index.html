@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MacInfer</title>
-  <meta name="description" content="Run frontier mixture-of-experts models on your Mac. Keep hot experts in RAM, stream the rest from your NVMe SSD, and serve the Anthropic Messages API locally.">
+  <meta name="description" content="Run frontier mixture-of-experts models on your Mac. Keep hot experts in RAM, stream the rest from your NVMe SSD, and serve the Anthropic and OpenAI APIs locally.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -12,8 +12,7 @@
   <header class="site-header">
     <div class="container header-inner">
       <a href="#top" class="brand" aria-label="MacInfer home">
-        <img src="favicon.svg" alt="" width="24" height="24">
-        <span>MacInfer</span>
+        <img src="brand/macinfer-wordmark-light.svg" alt="MacInfer" width="104" height="22">
       </a>
 
       <nav class="nav" id="primary-nav" aria-label="Primary navigation">
@@ -48,8 +47,7 @@
   <main id="top" class="container">
     <section class="hero">
       <div class="hero-identity">
-        <img src="favicon.svg" alt="" width="28" height="28">
-        <span class="hero-name">MacInfer</span>
+        <img src="brand/macinfer-wordmark-light.svg" alt="MacInfer" width="151" height="32">
       </div>
 
       <h1>Run frontier MoE models on your Mac.</h1>
@@ -100,6 +98,7 @@
       <div class="seg-tabs" role="tablist" aria-label="Quick start model">
         <button class="seg-btn active" role="tab" aria-selected="true" data-qs="inkling">Inkling-2-Mini</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gptoss">gpt-oss-20b</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-qs="qwen">Qwen4-35B-A3B</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="deepseek">DeepSeek-V4-Flash</button>
       </div>
 
@@ -111,8 +110,8 @@
 
     <section class="section" id="server">
       <div class="section-head">
-        <h2>Drop-in local backend for coding agents and Anthropic SDKs</h2>
-        <p><code>macinfer serve</code> exposes the Anthropic Messages API on <code>127.0.0.1:8740</code> with tool use, thinking effort levels, prompt-state reuse across turns, and <code>/macinfer/v1/</code> control routes. It rejects browser <code>Origin</code> headers and non-localhost <code>Host</code> headers to stop DNS rebinding.</p>
+        <h2>Drop-in local backend for coding agents and AI SDKs</h2>
+        <p><code>macinfer serve</code> exposes the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs on <code>127.0.0.1:8740</code> with tool use, thinking effort levels, prompt-state reuse across turns, and <code>/macinfer/v1/</code> control routes. It rejects browser <code>Origin</code> headers and non-localhost <code>Host</code> headers to stop DNS rebinding.</p>
       </div>
 
       <div class="code-block">
@@ -127,8 +126,8 @@ curl http://127.0.0.1:8740/v1/messages \
   -H "x-api-key: $(head -n 1 ~/.macinfer-key)" \
   -d '{
     "model": "inkling-2-mini",
-    "max_tokens": 256,
-    "messages": [{"role": "user", "content": "Write a C++23 function that reverses a span."}]
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'</code></pre>
       </div>
     </section>
@@ -136,7 +135,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="why">
       <div class="section-head">
         <h2>Why MacInfer</h2>
-        <p>General-purpose local engines work best when the model fits in unified RAM, and many run their own quantized builds. MacInfer is built for mixture-of-experts models that are larger than RAM on Apple silicon. Each row links to the decision records that measured it.</p>
+        <p>MacInfer runs large open models on your Mac. You pay nothing per token, and your prompts never leave your computer. Here is the list of current features.</p>
       </div>
 
       <div class="table-wrap">
@@ -160,13 +159,18 @@ curl http://127.0.0.1:8740/v1/messages \
               <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-046-v4-expert-repack.md" data-repo-path="blob/main/docs/adr/ADR-046-v4-expert-repack.md" target="_blank" rel="noopener">ADR-046</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-068-inkling-2-mini-expert-repack.md" data-repo-path="blob/main/docs/adr/ADR-068-inkling-2-mini-expert-repack.md" target="_blank" rel="noopener">ADR-068</a></td>
             </tr>
             <tr>
+              <td>Your data stays on your Mac</td>
+              <td><span class="o-ok">No account and no telemetry. The local server accepts connections only from this Mac, and only the model download uses the network.</span></td>
+              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-062-macinfer-serve.md" data-repo-path="blob/main/docs/adr/ADR-062-macinfer-serve.md" target="_blank" rel="noopener">ADR-062</a></td>
+            </tr>
+            <tr>
               <td>Busy Mac under memory pressure</td>
               <td><span class="o-ok">Memory watch returns 1.1 to 1.4 GB cache blocks to macOS</span></td>
               <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-056-v4-cache-gives-memory-back.md" data-repo-path="blob/main/docs/adr/ADR-056-v4-cache-gives-memory-back.md" target="_blank" rel="noopener">ADR-056</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-072-inkling-2-mini-cache-gives-memory-back.md" data-repo-path="blob/main/docs/adr/ADR-072-inkling-2-mini-cache-gives-memory-back.md" target="_blank" rel="noopener">ADR-072</a></td>
             </tr>
             <tr>
               <td>Agent workflow integration</td>
-              <td><span class="o-ok">Local Anthropic Messages API with RAM + SSD prompt reuse</span></td>
+              <td><span class="o-ok">Local Anthropic and OpenAI APIs with RAM + SSD prompt reuse</span></td>
               <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-061-v4-prompt-reuse-between-requests.md" data-repo-path="blob/main/docs/adr/ADR-061-v4-prompt-reuse-between-requests.md" target="_blank" rel="noopener">ADR-061</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-077-inkling-2-mini-serve.md" data-repo-path="blob/main/docs/adr/ADR-077-inkling-2-mini-serve.md" target="_blank" rel="noopener">ADR-077</a></td>
             </tr>
           </tbody>
@@ -240,6 +244,7 @@ curl http://127.0.0.1:8740/v1/messages \
             <div class="pill-group" id="model-pills" role="radiogroup" aria-label="Model">
               <button type="button" class="pill active" data-model="deepseek-v4" aria-checked="true">DeepSeek-V4-Flash (156 GB)</button>
               <button type="button" class="pill" data-model="inkling-2-mini" aria-checked="false">Inkling-2-Mini (18.9 GB)</button>
+              <button type="button" class="pill" data-model="qwen4-35b-a3b" aria-checked="false">Qwen4-35B-A3B (58.5 GB)</button>
               <button type="button" class="pill" data-model="gpt-oss-20b" aria-checked="false">gpt-oss-20b (13.8 GB)</button>
             </div>
           </div>
@@ -272,7 +277,7 @@ curl http://127.0.0.1:8740/v1/messages \
             <button type="button" class="copy-btn" id="copy-calc-cmd">Copy</button>
           </div>
           <p class="footnote">
-            Uses Metal's typical working set (about 75% of RAM) minus each family's fixed weights, state buffers, and safety margin (1 GiB for gpt-oss, 2 GiB for DeepSeek-V4 and Inkling-2-Mini).
+            Uses Metal's typical working set (about 75% of RAM) minus each family's fixed weights, state buffers, and safety margin (1 GiB for gpt-oss, 2 GiB for DeepSeek-V4, Inkling-2-Mini and Qwen 4).
           </p>
         </div>
       </div>
@@ -296,7 +301,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="models">
       <div class="section-head">
         <h2>Supported models</h2>
-        <p>Three open-weight MoE families running official checkpoints with text generation.</p>
+        <p>Four open-weight MoE families running official checkpoints with text generation.</p>
       </div>
 
       <div class="table-wrap">
@@ -327,6 +332,14 @@ curl http://127.0.0.1:8740/v1/messages \
               <td class="mono">18.9 GB</td>
               <td class="mono">24.8 to 25.0 tok/s<span class="cell-sub">6 GB cache</span></td>
               <td class="mono">490 tok/s<span class="cell-sub">2.1 s / 1K tokens</span></td>
+            </tr>
+            <tr>
+              <td class="col-model"><code>Qwen/Qwen4-35B-A3B-FP8</code></td>
+              <td class="mono">35B / 3B</td>
+              <td>FP8, BF16</td>
+              <td class="mono">58.5 GB</td>
+              <td class="mono">30.0 to 30.4 tok/s<span class="cell-sub">10 GB cache</span></td>
+              <td class="mono">279 tok/s<span class="cell-sub">8.7 s / 2.4K tokens</span></td>
             </tr>
             <tr>
               <td class="col-model"><code>deepseek-ai/DeepSeek-V4-Flash-0731</code></td>

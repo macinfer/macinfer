@@ -94,6 +94,12 @@ struct JobRequest {
     int max_new_tokens = 1;
     sampler::SamplerConfig sampling;
     std::vector<std::string> stop_sequences;
+    // Chat Completions' tool_choice (ADR-089). A named function: the tokens that follow the
+    // role token of its call (forced_call_tokens()). The engine writes them in place of the
+    // first answer message, so the turn's reasoning stays. None: the answer ends where the
+    // model starts a call, and the call goes to no client.
+    std::vector<std::int32_t> forced_call;
+    bool tool_calls = true;
 };
 
 // What the engine reports about a job, in this order: Started, then text and tool calls, then
@@ -172,6 +178,12 @@ private:
     StatusBoard* status_;
     std::function<CacheCounters()> cache_;
     CacheCounters cache_at_answer_; // the counters when the last answer started
+    // The format's tokens that tool_choice looks for: <|message_model|>,
+    // <|content_thinking|>, <|content_invoke_tool_json|> and <|content_model_end_sampling|>.
+    std::int32_t model_id_ = -1;
+    std::int32_t thinking_id_ = -1;
+    std::int32_t tool_json_id_ = -1;
+    std::int32_t end_turn_id_ = -1;
     // The conversations on the SSD, before prefix_, which points at them. Engine thread only.
     std::optional<generate::StateSlots> slots_;
     // The tokens that the model holds, its checkpoints and the parked conversation. Engine

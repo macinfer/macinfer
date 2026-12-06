@@ -87,6 +87,11 @@ struct JobRequest {
     sampler::SamplerConfig sampling;
     bool thinking = false;
     std::vector<std::string> stop_sequences;
+    // Chat Completions' tool_choice (ADR-089). A named function: the tokens that open its
+    // call, which the engine writes where the answer starts, after the reasoning. None: the
+    // answer ends where the model starts a call, and the call goes to no client.
+    std::vector<std::int32_t> forced_call;
+    bool tool_calls = true;
 };
 
 // What the engine reports about a job, in this order: Started, then text and tool calls, then

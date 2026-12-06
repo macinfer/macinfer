@@ -1,5 +1,8 @@
 #include "server/status.hpp"
 
+#include <chrono>
+#include <format>
+
 #include "server/catalog.hpp"
 
 namespace macinfer::server {
@@ -85,13 +88,24 @@ nlohmann::ordered_json model_list_json(const ServerStatus& status) {
     Json first = nullptr;
     if (status.phase == ModelPhase::Loaded && !status.model_name.empty()) {
         // The folder's name, as `macinfer models` lists it. A request may name any model:
-        // the server runs the one that it holds.
-        data.push_back(
-            {{"type", "model"}, {"id", status.model_name}, {"display_name", status.model_name}});
+        // the server runs the one that it holds. Anthropic's fields come first (type,
+        // display_name, created_at), then OpenAI's (object, created, owned_by). Both name the
+        // time of the load.
+        const std::chrono::sys_seconds loaded{std::chrono::seconds(status.loaded_at)};
+        data.push_back({{"type", "model"},
+                        {"id", status.model_name},
+                        {"display_name", status.model_name},
+                        {"created_at", std::format("{:%FT%TZ}", loaded)},
+                        {"object", "model"},
+                        {"created", status.loaded_at},
+                        {"owned_by", "macinfer"}});
         first = status.model_name;
     }
-    return {
-        {"data", std::move(data)}, {"has_more", false}, {"first_id", first}, {"last_id", first}};
+    return {{"object", "list"},
+            {"data", std::move(data)},
+            {"has_more", false},
+            {"first_id", first},
+            {"last_id", first}};
 }
 
 std::string status_event(const ServerStatus& status) {

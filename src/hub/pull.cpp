@@ -16,9 +16,10 @@
 #include <unistd.h>
 
 #include "core/file_io.hpp"
-#include "experts/repack.hpp"
 #include "hub/digest.hpp"
 #include "hub/http.hpp"
+#include "hub/model_store.hpp"
+#include "model/qwen4/config.hpp"
 
 namespace macinfer::hub {
 namespace {
@@ -38,24 +39,6 @@ std::uint64_t add_bytes(std::uint64_t a, std::uint64_t b) {
     return b > std::numeric_limits<std::uint64_t>::max() - a
                ? std::numeric_limits<std::uint64_t>::max()
                : a + b;
-}
-
-// A file that macinfer-repack reads: a .safetensors file, the index or config.json.
-bool is_repack_input(std::string_view path) {
-    return path.ends_with(".safetensors") || path == "model.safetensors.index.json" ||
-           path == "config.json";
-}
-
-// A size for a line of text, in KB, MB or GB, so a small file does not show as "0.0 GB".
-std::string size_text(std::uint64_t bytes) {
-    const auto value = static_cast<double>(bytes);
-    if (bytes < 1'000'000) {
-        return std::format("{:.1f} KB", value / 1e3);
-    }
-    if (bytes < 1'000'000'000) {
-        return std::format("{:.1f} MB", value / 1e6);
-    }
-    return std::format("{:.1f} GB", gb(bytes));
 }
 
 // "1 file", "2 files".
@@ -508,23 +491,19 @@ std::uint64_t repack_estimate(std::span<const RepoFile> files) {
 }
 
 bool repack_is_current(const std::filesystem::path& folder, std::span<const RepoFile> files) {
-    const fs::path repack = folder / "macinfer";
-    if (!experts::is_repacked(repack)) {
-        return false;
-    }
     // macinfer-repack writes experts.json last. A repack that stopped early leaves the old
     // experts.json, which is older than the new weights.
-    std::error_code error;
-    const auto repacked_at = fs::last_write_time(repack / "experts.json", error);
-    if (error) {
+    const auto repacked_at = repack_time(folder);
+    if (!repacked_at) {
         return false;
     }
     for (const RepoFile& file : files) {
         if (!is_repack_input(file.path)) {
             continue;
         }
+        std::error_code error;
         const auto written = fs::last_write_time(folder / file.path, error);
-        if (error || written > repacked_at) {
+        if (error || written > *repacked_at) {
             return false;
         }
     }
@@ -584,9 +563,27 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                 ? root["model_type"].get<std::string>()
                 : std::string("none");
         return fail(ErrorCode::Unsupported,
-                    "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4 and "
-                    "inkling2_loop.",
+                    "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4, "
+                    "inkling2_loop and qwen4_moe.",
                     ref.repo, type);
+    }
+    // MacInfer runs Qwen 4 from its FP8 release: the repack copies the FP8 experts and n-gram
+    // table with their block scales as they ship (milestone 11). A release in BF16 would need
+    // weights that MacInfer quantizes itself, which it never does. So pull reads the config as
+    // the engine does, and stops before the weights of a repo that the engine would refuse.
+    if (family == ModelFamily::Qwen4) {
+        auto qwen = qwen4::Qwen4Config::parse(*config);
+        if (!qwen) {
+            return fail(ErrorCode::Unsupported, "{} is a Qwen 4 model that MacInfer cannot run: {}",
+                        ref.repo, qwen.error().message);
+        }
+        if (!qwen->fp8) {
+            return fail(ErrorCode::Unsupported,
+                        "{} holds Qwen 4 weights in BF16. MacInfer runs Qwen 4 from its FP8 "
+                        "release, which `macinfer pull` knows as qwen4-35b-a3b-fp8 "
+                        "(Qwen/Qwen4-35B-A3B-FP8), and never quantizes weights itself.",
+                        ref.repo);
+        }
     }
 
     // 2. The files that the engine reads.

@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <spawn.h>
 #include <string>
 #include <string_view>
@@ -39,10 +41,11 @@ inline std::string read_all(int fd) {
 // Runs `macinfer <args>` to its end. The environment is the test's without the variables that
 // pick model folders, Hugging Face servers and tokens, plus `env` ("NAME=value" entries). HOME
 // names a folder that does not exist, unless `env` sets it, so no test reads the folders or
-// the Hugging Face token of the user. The outputs are small, so reading stdout first and then
-// stderr cannot fill a pipe.
-inline ProgramRun run_macinfer(const std::vector<std::string>& args,
-                               const std::vector<std::string>& env = {}) {
+// the Hugging Face token of the user. stdin is `input`, or /dev/null when `input` is -1, so no
+// program waits for the terminal that runs the tests. The outputs are small, so reading stdout
+// first and then stderr cannot fill a pipe.
+inline ProgramRun run_macinfer_with_input(const std::vector<std::string>& args, int input,
+                                          const std::vector<std::string>& env) {
     static constexpr std::array<std::string_view, 7> kRemoved = {
         "MACINFER_MODELS_DIR=", "MACINFER_REPACK=", "HF_ENDPOINT=", "HF_TOKEN=",
         "HF_TOKEN_PATH=",       "HF_HOME=",         "HOME="};
@@ -83,6 +86,11 @@ inline ProgramRun run_macinfer(const std::vector<std::string>& args,
     }
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    if (input >= 0) {
+        posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO);
+    } else {
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    }
     posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
     for (const int fd : {out[0], out[1], err[0], err[1]}) {
@@ -103,6 +111,38 @@ inline ProgramRun run_macinfer(const std::vector<std::string>& args,
     if (::waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
         run.exit_code = WEXITSTATUS(status);
     }
+    return run;
+}
+
+inline ProgramRun run_macinfer(const std::vector<std::string>& args,
+                               const std::vector<std::string>& env = {}) {
+    return run_macinfer_with_input(args, -1, env);
+}
+
+// Runs `macinfer <args>` with a terminal as its stdin, as when a person runs it, and types
+// `typed` into the terminal, for example "y\n". The terminal is a pseudo-terminal: the test
+// writes to one end, and the program reads from the other end, where isatty() is true.
+inline ProgramRun run_macinfer_in_terminal(const std::vector<std::string>& args,
+                                           std::string_view typed,
+                                           const std::vector<std::string>& env = {}) {
+    const int terminal = ::posix_openpt(O_RDWR | O_NOCTTY);
+    if (terminal < 0 || ::grantpt(terminal) != 0 || ::unlockpt(terminal) != 0) {
+        ADD_FAILURE() << "posix_openpt: " << std::strerror(errno);
+        return {};
+    }
+    const int input = ::open(::ptsname(terminal), O_RDWR | O_NOCTTY);
+    if (input < 0) {
+        ADD_FAILURE() << "cannot open the terminal: " << std::strerror(errno);
+        ::close(terminal);
+        return {};
+    }
+    // The terminal keeps the typed line until the program reads it.
+    if (::write(terminal, typed.data(), typed.size()) != static_cast<ssize_t>(typed.size())) {
+        ADD_FAILURE() << "cannot type into the terminal: " << std::strerror(errno);
+    }
+    ProgramRun run = run_macinfer_with_input(args, input, env);
+    ::close(input);
+    ::close(terminal);
     return run;
 }
 

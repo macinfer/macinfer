@@ -1277,6 +1277,19 @@ int cmd_generate_inkling2(const std::vector<std::string>& args) {
     return 0;
 }
 
+// The note after a chat turn that stopped at the token limit: what to do next. `limit` is
+// the limit of the turn and `asked` the limit of --max-tokens, or the context without it. A
+// turn with a smaller limit than asked ran out of positions in the context.
+std::string chat_limit_note(int limit, int asked) {
+    if (limit < asked) {
+        return "the conversation filled the context. /reset starts a new one, and a larger "
+               "--context gives room for longer conversations";
+    }
+    return std::format("the answer stopped at the limit of {} new tokens. Type \"continue\" "
+                       "for the rest, or start chat with a larger --max-tokens",
+                       limit);
+}
+
 // `chat` for Inkling-2-Mini: a conversation of many turns that keeps the model's state, so
 // each turn reads only its new tokens (generate/inkling2_conversation.hpp).
 int cmd_chat_inkling2(const std::vector<std::string>& args) {
@@ -1292,9 +1305,15 @@ int cmd_chat_inkling2(const std::vector<std::string>& args) {
                      positional->front());
         return 2;
     }
-    const auto setup = inkling2_setup(args, dir, 16384, 4096);
+    auto setup = inkling2_setup(args, dir, 16384, 4096);
     if (!setup) {
         return 2;
+    }
+    // Inkling thinks before it answers, and its thinking counts as new tokens. A fixed limit
+    // of a few thousand tokens cut long answers before they began. Without --max-tokens, a
+    // turn can use every position that is left in the context.
+    if (!flag_value(args, "--max-tokens")) {
+        setup->generate.max_new_tokens = static_cast<int>(setup->runner.max_context);
     }
     auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
     if (!tokenizer) {
@@ -1310,7 +1329,8 @@ int cmd_chat_inkling2(const std::vector<std::string>& args) {
         generate::Inkling2Conversation::create(*tokenizer, model->step, model->reset,
                                                {.system = flag_value(args, "--system").value_or(""),
                                                 .reasoning_effort = setup->effort,
-                                                .generate = setup->generate});
+                                                .generate = setup->generate,
+                                                .max_context = model->max_context});
     if (!conversation) {
         return report(conversation.error());
     }
@@ -1366,6 +1386,11 @@ int cmd_chat_inkling2(const std::vector<std::string>& args) {
                      stats.new_tokens, stats.decode_tokens_per_second(),
                      stop_text(turn->generation.stop), conversation->context_tokens(),
                      model->max_context, color ? "\x1b[0m" : "");
+        if (turn->generation.stop == generate::StopReason::MaxTokens) {
+            std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "",
+                         chat_limit_note(turn->max_new_tokens, setup->generate.max_new_tokens),
+                         color ? "\x1b[0m" : "");
+        }
         // A block of the expert cache that went back to macOS during the turn.
         for (const std::string& note : model->cache_notes()) {
             std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "", note, color ? "\x1b[0m" : "");
@@ -1504,19 +1529,6 @@ int cmd_generate_qwen4(const std::vector<std::string>& args) {
     return 0;
 }
 
-// The note after a Qwen 4 turn that stopped at the token limit: what to do next. `limit` is
-// the limit of the turn and `asked` the limit of --max-tokens, or the context without it. A
-// turn with a smaller limit than asked ran out of positions in the context.
-std::string qwen4_limit_note(int limit, int asked) {
-    if (limit < asked) {
-        return "the conversation filled the context. /reset starts a new one, and a larger "
-               "--context gives room for longer conversations";
-    }
-    return std::format("the answer stopped at the limit of {} new tokens. Type \"continue\" "
-                       "for the rest, or start chat with a larger --max-tokens",
-                       limit);
-}
-
 // `chat` for Qwen 4: a conversation of many turns that keeps the model's state, so each turn
 // reads only its new tokens (generate/qwen4_conversation.hpp).
 int cmd_chat_qwen4(const std::vector<std::string>& args) {
@@ -1614,7 +1626,7 @@ int cmd_chat_qwen4(const std::vector<std::string>& args) {
                      model->max_context, color ? "\x1b[0m" : "");
         if (turn->generation.stop == generate::StopReason::MaxTokens) {
             std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "",
-                         qwen4_limit_note(turn->max_new_tokens, setup->generate.max_new_tokens),
+                         chat_limit_note(turn->max_new_tokens, setup->generate.max_new_tokens),
                          color ? "\x1b[0m" : "");
         }
         // A block of the expert cache that went back to macOS during the turn.

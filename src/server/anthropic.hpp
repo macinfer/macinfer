@@ -1,24 +1,14 @@
-// The Anthropic Messages API for DeepSeek-V4: requests in, events out (design doc:
-// Architecture; `macinfer serve`).
-//
-// A client such as DeepSeek Harness sends POST /v1/messages with a JSON body: a system text,
-// the whole conversation as messages of content blocks, the tools, and the sampling settings.
-// parse_messages_request() turns it into the ChatMessages that deepseek_chat.hpp renders:
-//   system            the system message, with the tools on it
-//   text block        user text, or assistant answer text
-//   thinking block    the assistant's reasoning
-//   tool_use block    a call: its input object becomes the JSON arguments
-//   tool_result block a result in the user turn, as one text
-// Images and other blocks become "[Unsupported type]", as DeepSeek's reference writes them.
-// Fields that this server does not use (metadata, cache_control, top_k, tool_choice, and the
-// extra fields of some clients) are accepted and ignored.
+// The parts of the Anthropic Messages API that know no model: the error type, the message ids,
+// the answer keys, and the events of an answer (design doc: Architecture; `macinfer serve`).
+// The shared server reads the requests (server/shared/request.hpp), and each family's format
+// maps them to its prompt (server/shared/format.hpp).
 //
 // The answer streams as Server-Sent Events. MessageStream writes them in the order that
 // strict clients check: message_start with the usage first, then blocks that each open, get
 // deltas and close, then message_delta with the stop reason, then message_stop. A thinking
 // block ends with a signature_delta that carries the message id. A client sends the thinking
 // block back in the next request, and the server finds its own tokens of that answer by the id
-// (see answer_key()). Tool calls go out whole: the parser reads a DSML block only at its end.
+// (see answer_key()). Tool calls go out whole: a format's parser reads a call only at its end.
 #pragma once
 
 #include <cstdint>
@@ -31,7 +21,6 @@
 #include <vector>
 
 #include "tokenizer/chat_format.hpp"
-#include "tokenizer/deepseek_chat.hpp"
 
 namespace macinfer::server {
 
@@ -46,26 +35,6 @@ ApiError api_error(std::string message);        // 500: the engine failed
 ApiError overloaded_error(std::string message); // 529: the queue is full
 // {"type": "error", "error": {"type": ..., "message": ...}}
 std::string error_body(const ApiError& error);
-
-struct MessagesRequest {
-    std::string model;
-    std::vector<tokenizer::ChatMessage> messages; // the system message first, if any
-    tokenizer::DeepseekChatOptions chat;          // thinking mode and effort
-    int max_tokens = 0;
-    std::optional<double> temperature;
-    std::optional<double> top_p;
-    std::vector<std::string> stop_sequences;
-    bool stream = false;
-    // For each message, the key of the answer that this server wrote, if the client sent back
-    // one of its own answers (answer_key()). Empty for the other messages.
-    std::vector<std::string> answer_keys;
-    // Chat Completions (ADR-089): an OpenAI client often sends an answer back without its
-    // reasoning. prompt_tokens() then also finds the server's answer by its text and calls,
-    // where the prompt before it is the prompt that the model answered.
-    bool find_answers_by_text = false;
-};
-
-std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view body);
 
 // The key of an answer of this server: its message id, which the client sends back in the
 // thinking block's signature or in the ids of its tool calls. Empty when neither holds it.

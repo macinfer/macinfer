@@ -14,7 +14,8 @@
 
 #include "server/anthropic.hpp"
 #include "server/catalog.hpp"
-#include "server/inkling2/request.hpp"
+#include "server/deepseek_v4/format.hpp"
+#include "server/inkling2/format.hpp"
 #include "server/model_folders.hpp"
 #include "server/qwen4/format.hpp"
 #include "server/shared/request.hpp"
@@ -58,37 +59,42 @@ TEST(Catalog, ServesDeepseekV4Inkling2AndQwen4) {
     EXPECT_EQ(served_family("gpt-oss"), nullptr);
 }
 
-// The table must say what the servers do: each listed effort passes the family's parser and
-// reaches the chat format as it is, a request with thinking and no effort gets the default
+// The table must say what the server does: each listed effort passes the family's format and
+// reaches the chat template as it is, a request with thinking and no effort gets the default
 // effort, and a request that says nothing about thinking thinks as default_thinking says.
 TEST(Catalog, EffortsAreWhatEachServerAccepts) {
     const ServedFamily& deepseek = *served_family(ModelFamily::DeepseekV4);
+    const auto deepseek_format = deepseek_v4::deepseek_format();
+    const auto deepseek_options = [&](std::string_view body) {
+        auto request = shared::parse_messages_request(body, *deepseek_format);
+        EXPECT_TRUE(request) << body;
+        auto options = deepseek_v4::deepseek_options(*request);
+        EXPECT_TRUE(options) << options.error().message;
+        return options.value_or(tokenizer::DeepseekChatOptions{});
+    };
     for (const std::string_view effort : deepseek.efforts) {
-        auto request = parse_messages_request(thinking_request(effort));
-        ASSERT_TRUE(request) << effort << ": " << request.error().message;
-        EXPECT_EQ(request->chat.reasoning_effort, effort);
+        EXPECT_EQ(deepseek_options(thinking_request(effort)).reasoning_effort, effort);
     }
-    auto plain = parse_messages_request(thinking_request(""));
-    ASSERT_TRUE(plain);
-    EXPECT_EQ(plain->chat.reasoning_effort, deepseek.default_effort);
-    EXPECT_TRUE(plain->chat.thinking);
-    auto silent = parse_messages_request(kSilentRequest);
-    ASSERT_TRUE(silent);
-    EXPECT_EQ(silent->chat.thinking, deepseek.default_thinking);
+    const auto plain = deepseek_options(thinking_request(""));
+    EXPECT_EQ(plain.reasoning_effort, deepseek.default_effort);
+    EXPECT_TRUE(plain.thinking);
+    EXPECT_EQ(deepseek_options(kSilentRequest).thinking, deepseek.default_thinking);
 
     const ServedFamily& inkling = *served_family(ModelFamily::Inkling2);
+    const auto inkling_format = inkling2::inkling2_format();
+    const auto inkling_effort = [&](std::string_view body) {
+        auto request = shared::parse_messages_request(body, *inkling_format);
+        EXPECT_TRUE(request) << body;
+        auto effort = inkling2::inkling2_effort(*request);
+        EXPECT_TRUE(effort) << effort.error().message;
+        return effort.value_or("");
+    };
     for (const std::string_view effort : inkling.efforts) {
-        auto request = inkling2::parse_messages_request(thinking_request(effort));
-        ASSERT_TRUE(request) << effort << ": " << request.error().message;
-        EXPECT_EQ(request->chat.reasoning_effort, effort);
+        EXPECT_EQ(inkling_effort(thinking_request(effort)), effort);
     }
-    auto inkling_plain = inkling2::parse_messages_request(thinking_request(""));
-    ASSERT_TRUE(inkling_plain);
-    EXPECT_EQ(inkling_plain->chat.reasoning_effort, inkling.default_effort);
+    EXPECT_EQ(inkling_effort(thinking_request("")), inkling.default_effort);
     // Inkling's format turns thinking off with the effort "none".
-    auto inkling_silent = inkling2::parse_messages_request(kSilentRequest);
-    ASSERT_TRUE(inkling_silent);
-    EXPECT_EQ(inkling_silent->chat.reasoning_effort != "none", inkling.default_thinking);
+    EXPECT_EQ(inkling_effort(kSilentRequest) != "none", inkling.default_thinking);
 
     // Qwen 4 runs on the shared server: its format takes each listed effort, and maps them to
     // its own (server/qwen4/format.hpp).

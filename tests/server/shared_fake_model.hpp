@@ -1,6 +1,5 @@
-// A scripted model for the tests of the shared server of `macinfer serve`
-// (qwen4_server_test.cpp): no GPU and no weights. A copy of inkling2_fake_model.hpp for the
-// engine types of server/shared/.
+// A scripted model for the tests of the shared server of `macinfer serve`: no GPU and no weights.
+// The tests of each family use it with that family's format and tokenizer.
 #pragma once
 
 #include <gtest/gtest.h>
@@ -26,16 +25,19 @@ public:
         script_ = std::move(tokens);
         next_ = 0;
     }
-    // The model offers copies of its rolling state, as checkpoints need. The copies hold
-    // nothing: the script decides the logits anyway.
-    EngineModel engine(std::int64_t max_context) {
+    // With state_copies, the model offers the copies of its rolling state that checkpoints
+    // need. The copies hold nothing: the script decides the logits anyway. Without them, a
+    // prompt that leaves the model's path starts over at position 0.
+    EngineModel engine(std::int64_t max_context, bool state_copies = true) {
         EngineModel model;
-        model.state.save_rolling = [] { return std::vector<std::byte>(16); };
-        model.state.restore_rolling = [this](std::span<const std::byte>,
-                                             std::int64_t position) -> Status {
-            restores.push_back(position);
-            return {};
-        };
+        if (state_copies) {
+            model.state.save_rolling = [] { return std::vector<std::byte>(16); };
+            model.state.restore_rolling = [this](std::span<const std::byte>,
+                                                 std::int64_t position) -> Status {
+                restores.push_back(position);
+                return {};
+            };
+        }
         model.state.read = [this](std::span<const std::int32_t> tokens) {
             reads.emplace_back(tokens.begin(), tokens.end());
             if (on_read) {

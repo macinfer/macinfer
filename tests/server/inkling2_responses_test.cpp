@@ -1,6 +1,6 @@
 // Tests for the OpenAI Responses API of `macinfer serve` with Inkling-2-Mini
 // (server/responses.hpp, ADR-090): the mapping to the template's format through the Chat
-// Completions code, and the HTTP server with a scripted fake model. The HTTP test needs
+// Completions code, and the shared HTTP server with a scripted fake model. The HTTP test needs
 // Inkling-2-Mini's tokenizer. Every stream must pass response_checker.hpp.
 #include <gtest/gtest.h>
 
@@ -10,16 +10,16 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 
-#include "server/inkling2/chat_completions.hpp"
-#include "server/inkling2/control.hpp"
-#include "server/inkling2/http.hpp"
-#include "server/inkling2_fake_model.hpp"
+#include "server/family_fixture.hpp"
+#include "server/inkling2/format.hpp"
 #include "server/openai.hpp"
 #include "server/response_checker.hpp"
 #include "server/responses.hpp"
+#include "server/shared/control.hpp"
+#include "server/shared/http.hpp"
 #include "tokenizer/inkling2_chat.hpp"
 
-namespace macinfer::server::inkling2 {
+namespace macinfer::server::shared {
 namespace {
 
 // A function tool and a namespace, as Codex sends them.
@@ -62,17 +62,23 @@ TEST(Inkling2Responses, MapsToTheSamePromptAsChatCompletions) {
         {"role": "tool", "tool_call_id": "call_0123456789abcdef01234567_0", "content": "a.txt"},
         {"role": "user", "content": "And now?"}]})");
     ASSERT_TRUE(chat) << chat.error().message;
-    const auto from_responses = chat_messages_request(responses->chat);
-    const auto from_chat = chat_messages_request(*chat);
+    const auto format = inkling2::inkling2_format();
+    const auto from_responses = format->chat_request(responses->chat);
+    const auto from_chat = format->chat_request(*chat);
     ASSERT_TRUE(from_responses && from_chat);
     EXPECT_EQ(from_responses->answer_keys, from_chat->answer_keys);
-    auto a = tokenizer::render_inkling2(from_responses->messages, from_responses->chat);
-    auto b = tokenizer::render_inkling2(from_chat->messages, from_chat->chat);
+    const auto options = [](const MessagesRequest& request) {
+        return tokenizer::Inkling2ChatOptions{.reasoning_effort =
+                                                  inkling2::inkling2_effort(request).value_or(""),
+                                              .tools = request.tools};
+    };
+    auto a = tokenizer::render_inkling2(from_responses->messages, options(*from_responses));
+    auto b = tokenizer::render_inkling2(from_chat->messages, options(*from_chat));
     ASSERT_TRUE(a && b);
     EXPECT_EQ(*a, *b);
 }
 
-class Inkling2ResponsesServer : public Inkling2ServerFixture {};
+class Inkling2ResponsesServer : public Inkling2Fixture {};
 
 // The model's turn as it writes it: thinking, text, and a call of the namespace's tool.
 constexpr std::string_view kToolAnswer =
@@ -87,14 +93,17 @@ TEST_F(Inkling2ResponsesServer, ServesTheResponsesApiOverHttp) {
     StatusBoard board;
     ModelHost host(
         [&](const ModelRequest&) -> Result<LoadedModel> {
-            return LoadedModel{.model = fake.engine(4096),
+            return LoadedModel{.model = fake.engine(4096, /*state_copies=*/false),
                                .tokenizer = {std::shared_ptr<void>(), tokenizer_},
+                               .format = format_ptr(),
                                .name = "inkling-2-mini"};
         },
         board);
     ASSERT_TRUE(host.load({.path = "fake"}));
     ServerOptions options;
     options.port = 0;
+    options.family = "inkling-2-mini";
+    options.model_name = "inkling-2-mini";
     options.keep_alive = std::chrono::milliseconds(50);
     HttpServer http(host, board, options);
     ASSERT_TRUE(http.bind());
@@ -161,4 +170,4 @@ TEST_F(Inkling2ResponsesServer, ServesTheResponsesApiOverHttp) {
 }
 
 } // namespace
-} // namespace macinfer::server::inkling2
+} // namespace macinfer::server::shared

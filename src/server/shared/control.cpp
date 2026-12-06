@@ -42,7 +42,8 @@ ApiError busy_error() {
 
 } // namespace
 
-std::expected<ModelRequest, ApiError> parse_model_request(std::string_view body) {
+std::expected<ModelRequest, ApiError> parse_model_request(std::string_view body,
+                                                          bool cache_aware_routing) {
     ModelRequest request;
     if (body.find_first_not_of(" \t\r\n") == std::string_view::npos) {
         return request;
@@ -72,6 +73,12 @@ std::expected<ModelRequest, ApiError> parse_model_request(std::string_view body)
                 return std::unexpected(parsed.error());
             }
             request.cache_gb = *parsed;
+        } else if (key == "cache_bonus" && cache_aware_routing) {
+            auto parsed = number(value, key.c_str(), 0);
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            request.cache_bonus = *parsed;
         } else if (key == "cache_bonus") {
             if (!value.is_number() || value.get<double>() != 0.0) {
                 return std::unexpected(invalid_request(
@@ -84,8 +91,9 @@ std::expected<ModelRequest, ApiError> parse_model_request(std::string_view body)
             }
             request.context = value.get<std::int64_t>();
         } else {
-            return std::unexpected(invalid_request(std::format(
-                "unknown field \"{}\": the fields are path, cache_gb and context", key)));
+            return std::unexpected(invalid_request(
+                std::format("unknown field \"{}\": the fields are path, cache_gb{} and context",
+                            key, cache_aware_routing ? ", cache_bonus" : "")));
         }
     }
     return request;
@@ -152,6 +160,7 @@ std::expected<void, ApiError> ModelHost::load(const ModelRequest& request) {
         full.path = request.path;
     }
     full.cache_gb = request.cache_gb ? request.cache_gb : full.cache_gb;
+    full.cache_bonus = request.cache_bonus ? request.cache_bonus : full.cache_bonus;
     full.context = request.context ? request.context : full.context;
     if (full.path.empty()) {
         return std::unexpected(
@@ -200,6 +209,7 @@ void ModelHost::run_load(ModelRequest request) {
             s.model_path = loaded->path.string();
             s.model_name = loaded->name;
             s.context_window = loaded->model.max_context;
+            s.cache_bonus = loaded->cache_bonus;
         });
         loaded->engine.status = &status_;
         session->engine = std::make_unique<Engine>(std::move(loaded->model), session->answers,

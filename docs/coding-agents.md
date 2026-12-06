@@ -6,7 +6,7 @@ Five agents have end-to-end tests with MacInfer: Claude Code, Codex, DeepSeek Ha
 
 ## Start the server
 
-1. Get a model with `macinfer pull inkling-2-mini`. Inkling-2-Mini is the practical model for agents on a 24 GB Mac (25 tokens/s). Qwen 4 (`macinfer pull qwen4-35b-a3b-fp8`) also works for agents, with the Anthropic API and the Chat Completions API. DeepSeek-V4-Flash works too, but its first answer on a long agent prompt takes minutes.
+1. Get a model with `macinfer pull inkling-2-mini`. Inkling-2-Mini is the practical model for agents on a 24 GB Mac (25 tokens/s). Qwen 4 (`macinfer pull qwen4-35b-a3b-fp8`) also works for agents. DeepSeek-V4-Flash works too, but its first answer on a long agent prompt takes minutes.
 2. Start the server:
 
 ```bash
@@ -17,7 +17,7 @@ The model id is the name of the model folder, for example `inkling-2-mini`, `qwe
 
 An answer stops at the output limit that the agent sends with each request, or at the end of the context. A thinking model writes its reasoning first, and the reasoning counts toward that limit. If answers stop in the middle, raise the output limit in the configuration of the agent.
 
-Agents that speak the OpenAI Chat Completions API or the OpenAI Responses API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md)). Codex uses the Responses API. The other setups below use the Anthropic API. The Qwen 4 server does not answer the Responses API yet, so Codex cannot use Qwen 4.
+Agents that speak the OpenAI Chat Completions API or the OpenAI Responses API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md)). Codex uses the Responses API. The other setups below use the Anthropic API.
 
 ## The base URL: with or without /v1
 
@@ -70,7 +70,7 @@ codex
 
 Keep `model_context_window` at the context of the server. Codex does not know the model, so it prints `Model metadata for inkling-2-mini not found` once. You can ignore it. Do not set `wire_api = "chat"`: Codex refuses to start with it. Codex offers its web search in every request, but the model does not see that tool, because the server cannot search the web. Codex sends no effort unless you set `model_reasoning_effort`, so Inkling-2-Mini thinks at `high`. The models read text only: an image that a tool such as `view_image` returns reaches the model as a short note. Do not set `capabilities.remote_compaction` for this provider. Codex then compacts a long session with a normal turn.
 
-Test on an M5 Pro with 24 GB, with Codex 0.174.0 and Inkling-2-Mini: Codex sends about 11,000 tokens of instructions and tool definitions. The first answer of a new session took 17 s. A task that read, fixed and ran a Python file took 31.7 s in three turns. The second and third turns reused all but 95 and 48 tokens of the prompt.
+Test on an M5 Pro with 24 GB, with Codex 0.174.0 and Inkling-2-Mini: Codex sends about 11,000 tokens of instructions and tool definitions. The first answer of a new session took 17 s. A task that read, fixed and ran a Python file took 31.7 s in three turns. The second and third turns reused all but 95 and 48 tokens of the prompt. With Qwen 4, the same kind of task took 65 s.
 
 ## DeepSeek Harness desktop app (tested)
 

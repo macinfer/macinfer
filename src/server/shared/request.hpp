@@ -16,13 +16,14 @@
 //
 // Claude Code. Its billing line at the start of the system prompt stays out of the prompt
 // (ADR-085). A system message keeps its place in the conversation (ADR-083). A tool that the
-// client marks for later (defer_loading) joins the tools only when a tool result refers to it,
-// and the reference shows the tool's spec as the format writes it (ADR-084).
+// client marks for later (defer_loading) shows its spec where a tool result refers to it, as
+// the format writes the spec (ADR-084). For most formats it then also joins the tools
+// (ChatFormat::referenced_tools_join).
 //
 // The effort and the thinking mode stay as the client sent them: each format maps them to its
 // own settings and refuses what its model does not have (format.hpp).
 //
-// A copy of the parser of server/inkling2/request.hpp without Inkling's effort names.
+// One parser for every family: DeepSeek-V4, Inkling-2-Mini and Qwen 4 (ADR-093).
 #pragma once
 
 #include <expected>

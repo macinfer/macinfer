@@ -409,7 +409,8 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
     }
     const Json* tools_json = field_ptr(json, "tools");
     if (tools_json != nullptr && tools_json->is_array()) {
-        const ToolNames referenced = referenced_tools(*messages_json);
+        const ToolNames referenced =
+            format.referenced_tools_join() ? referenced_tools(*messages_json) : ToolNames{};
         for (const Json& tool : *tools_json) {
             if (auto spec = tool_spec(tool, referenced)) {
                 request.tools.push_back(std::move(*spec));

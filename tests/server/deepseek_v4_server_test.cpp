@@ -1,6 +1,7 @@
-// Tests for the engine and the HTTP server of `macinfer serve` (server/engine.hpp,
-// server/http.hpp), with a scripted fake model: no GPU and no weights, only DeepSeek-V4's
-// tokenizer. Every stream must pass the rules that DeepSeek Harness checks.
+// Tests for the shared server of `macinfer serve` with the DeepSeek-V4 format
+// (server/shared/engine.hpp, server/shared/http.hpp, server/deepseek_v4/format.hpp), with a
+// scripted fake model: no GPU and no weights, only DeepSeek-V4's tokenizer. Every stream must
+// pass the rules that DeepSeek Harness checks.
 #include <gtest/gtest.h>
 
 #include <httplib.h>
@@ -11,19 +12,20 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 
-#include "server/answers.hpp"
-#include "server/control.hpp"
-#include "server/engine.hpp"
-#include "server/fake_model.hpp"
-#include "server/http.hpp"
+#include "server/family_fixture.hpp"
+#include "server/shared/answers.hpp"
+#include "server/shared/control.hpp"
+#include "server/shared/engine.hpp"
+#include "server/shared/http.hpp"
+#include "server/shared/request.hpp"
 #include "server/stream_checker.hpp"
 #include "test_support.hpp"
 #include "tokenizer/deepseek_chat.hpp"
 
-namespace macinfer::server {
+namespace macinfer::server::shared {
 namespace {
 
-class Server : public ServerFixture {};
+class DeepseekV4Server : public DeepseekV4Fixture {};
 
 constexpr std::string_view kToolAnswer =
     "Let me check.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n"
@@ -33,18 +35,18 @@ constexpr std::string_view kToolAnswer =
 // The engine reads the prompt, streams the answer text and the call, and keeps the answer's
 // tokens. The client then sends the answer back with a tool result: the spliced prompt
 // extends what the model read, so the engine reads only the end token and the new turn.
-TEST_F(Server, ATurnReusesTheModelsOwnTokens) {
+TEST_F(DeepseekV4Server, ATurnReusesTheModelsOwnTokens) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
 
     const std::string first_body = R"({"max_tokens": 100,
       "system": "Be brief.",
       "tools": [{"name": "bash", "description": "Run.", "input_schema": {"type": "object"}}],
       "messages": [{"role": "user", "content": "List the files."}]})";
-    auto request = parse_messages_request(first_body);
+    auto request = parse_messages_request(first_body, format());
     ASSERT_TRUE(request);
-    auto prompt = prompt_tokens(*request, *tokenizer_, answers);
+    auto prompt = format().prompt_tokens(*request, *tokenizer_, answers);
     ASSERT_TRUE(prompt);
     // The system prompt and the tools end where the first user turn starts.
     ASSERT_GT(prompt->base, 1U);
@@ -54,7 +56,8 @@ TEST_F(Server, ATurnReusesTheModelsOwnTokens) {
     auto job = std::make_shared<Job>();
     job->request = {.message_id = "msg_0123456789abcdef01234567",
                     .prompt = prompt->tokens,
-                    .max_new_tokens = 100};
+                    .max_new_tokens = 100,
+                    .parser = parser(*request)};
     ASSERT_TRUE(engine.submit(job));
     const auto updates = drain(*job);
     ASSERT_GE(updates.size(), 4U);
@@ -90,9 +93,9 @@ TEST_F(Server, ATurnReusesTheModelsOwnTokens) {
            "input": {"command": "ls"}}]},
         {"role": "user", "content": [{"type": "tool_result",
           "tool_use_id": "toolu_0123456789abcdef01234567_0", "content": "a.txt"}]}]})";
-    auto again = parse_messages_request(second_body);
+    auto again = parse_messages_request(second_body, format());
     ASSERT_TRUE(again);
-    auto second = prompt_tokens(*again, *tokenizer_, answers);
+    auto second = format().prompt_tokens(*again, *tokenizer_, answers);
     ASSERT_TRUE(second);
     EXPECT_EQ(second->spliced, 1U);
     // The spliced prompt holds the first prompt and the model's own tokens.
@@ -103,7 +106,10 @@ TEST_F(Server, ATurnReusesTheModelsOwnTokens) {
 
     fake.script(encode("Done.<｜end▁of▁sentence｜>"));
     auto next = std::make_shared<Job>();
-    next->request = {.message_id = "msg_1", .prompt = second->tokens, .max_new_tokens = 10};
+    next->request = {.message_id = "msg_1",
+                     .prompt = second->tokens,
+                     .max_new_tokens = 10,
+                     .parser = parser(*again)};
     ASSERT_TRUE(engine.submit(next));
     const auto later = drain(*next);
     ASSERT_FALSE(later.empty());
@@ -117,16 +123,49 @@ TEST_F(Server, ATurnReusesTheModelsOwnTokens) {
     EXPECT_EQ(later.back().stop_reason, "end_turn");
 }
 
+// The template writes a thinking answer and a chat answer in other ways, so an answer's tokens
+// go back only into a request of the same mode (OutputParser::answer_tag).
+TEST_F(DeepseekV4Server, AnAnswerFitsOnlyARequestOfItsMode) {
+    AnswerMemory answers;
+    const std::string id = "msg_0123456789abcdef01234567";
+    const tokenizer::ChatMessage turn{
+        .role = tokenizer::ChatMessage::Role::Assistant, .content = "Done.", .thinking = "Hmm."};
+    auto made = parser(*parse_messages_request(
+        R"({"max_tokens": 5, "thinking": {"type": "enabled"},
+            "messages": [{"role": "user", "content": "a"}]})",
+        format()));
+    ASSERT_TRUE(made);
+    answers.remember(id, canonical_answer(turn) + made->answer_tag(), {11, 22, 33});
+    const auto spliced = [&](std::string_view thinking) {
+        auto request = parse_messages_request(
+            std::format(R"({{"max_tokens": 5, "thinking": {{"type": "{}"}}, "messages": [
+              {{"role": "user", "content": "a"}},
+              {{"role": "assistant", "content": [
+                {{"type": "thinking", "thinking": "Hmm.", "signature": "{}"}},
+                {{"type": "text", "text": "Done."}}]}},
+              {{"role": "user", "content": "b"}}]}})",
+                        thinking, id),
+            format());
+        EXPECT_TRUE(request) << request.error().message;
+        auto prompt = format().prompt_tokens(*request, *tokenizer_, answers);
+        EXPECT_TRUE(prompt) << prompt.error().describe();
+        return prompt ? prompt->spliced : 99U;
+    };
+    EXPECT_EQ(spliced("enabled"), 1U);
+    EXPECT_EQ(spliced("disabled"), 0U) << "a chat request renders the turn another way";
+}
+
 // A prompt that does not extend what the model read starts over.
-TEST_F(Server, ADifferentPromptStartsOver) {
+TEST_F(DeepseekV4Server, ADifferentPromptStartsOver) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
     for (const auto& prompt :
          {std::vector<std::int32_t>{5, 6, 7}, std::vector<std::int32_t>{5, 9}}) {
         fake.script(encode("Hi.<｜end▁of▁sentence｜>"));
         auto job = std::make_shared<Job>();
-        job->request = {.message_id = "msg_x", .prompt = prompt, .max_new_tokens = 5};
+        job->request = {
+            .message_id = "msg_x", .prompt = prompt, .max_new_tokens = 5, .parser = parser()};
         ASSERT_TRUE(engine.submit(job));
         (void)drain(*job);
     }
@@ -137,16 +176,17 @@ TEST_F(Server, ADifferentPromptStartsOver) {
 
 // A retried request finds the checkpoint at its prompt's end, with the last logits: the
 // model reads nothing and answers at once.
-TEST_F(Server, ARetryReadsNothing) {
+TEST_F(DeepseekV4Server, ARetryReadsNothing) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096, /*state_copies=*/true), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/true), answers);
     const std::vector<std::int32_t> prompt = {5, 6, 7, 8};
     std::vector<std::string> texts;
     for (int attempt = 0; attempt < 2; ++attempt) {
         fake.script(encode("Hi there.<｜end▁of▁sentence｜>"));
         auto job = std::make_shared<Job>();
-        job->request = {.message_id = "msg_r", .prompt = prompt, .max_new_tokens = 9};
+        job->request = {
+            .message_id = "msg_r", .prompt = prompt, .max_new_tokens = 9, .parser = parser()};
         ASSERT_TRUE(engine.submit(job));
         const auto updates = drain(*job);
         ASSERT_FALSE(updates.empty());
@@ -169,13 +209,14 @@ TEST_F(Server, ARetryReadsNothing) {
 
 // A job that the client leaves stops between two tokens. The model keeps what it read, so the
 // next request still reuses it.
-TEST_F(Server, ACancelledJobStopsAndKeepsTheState) {
+TEST_F(DeepseekV4Server, ACancelledJobStopsAndKeepsTheState) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    Engine engine(fake.engine(4096), *tokenizer_, answers);
+    Engine engine(fake.engine(4096, /*state_copies=*/false), answers);
     fake.script(encode("one two three four five six seven<｜end▁of▁sentence｜>"));
     auto job = std::make_shared<Job>();
-    job->request = {.message_id = "msg_c", .prompt = {5, 6, 7}, .max_new_tokens = 50};
+    job->request = {
+        .message_id = "msg_c", .prompt = {5, 6, 7}, .max_new_tokens = 50, .parser = parser()};
     int steps = 0;
     fake.on_decode = [&] {
         if (++steps == 3) {
@@ -195,7 +236,8 @@ TEST_F(Server, ACancelledJobStopsAndKeepsTheState) {
     extended.push_back(8);
     fake.script(encode("Ok.<｜end▁of▁sentence｜>"));
     auto next = std::make_shared<Job>();
-    next->request = {.message_id = "msg_d", .prompt = extended, .max_new_tokens = 5};
+    next->request = {
+        .message_id = "msg_d", .prompt = extended, .max_new_tokens = 5, .parser = parser()};
     ASSERT_TRUE(engine.submit(next));
     const auto later = drain(*next);
     ASSERT_FALSE(later.empty());
@@ -204,16 +246,17 @@ TEST_F(Server, ACancelledJobStopsAndKeepsTheState) {
 }
 
 // stop() fails the jobs that wait, and the engine takes no more.
-TEST_F(Server, StoppingFailsTheWaitingJobs) {
+TEST_F(DeepseekV4Server, StoppingFailsTheWaitingJobs) {
     FakeModel fake(tokenizer_->vocab_size());
     AnswerMemory answers;
-    auto engine = std::make_unique<Engine>(fake.engine(4096), *tokenizer_, answers,
+    auto engine = std::make_unique<Engine>(fake.engine(4096, /*state_copies=*/false), answers,
                                            EngineOptions{.queue_limit = 4});
     fake.script(encode("a b c d e f g h<｜end▁of▁sentence｜>"));
     std::vector<std::shared_ptr<Job>> jobs;
     for (int i = 0; i < 3; ++i) {
         auto job = std::make_shared<Job>();
-        job->request = {.message_id = "msg_s", .prompt = {5, 6}, .max_new_tokens = 20};
+        job->request = {
+            .message_id = "msg_s", .prompt = {5, 6}, .max_new_tokens = 20, .parser = parser()};
         jobs.push_back(job);
         ASSERT_TRUE(engine->submit(job));
     }
@@ -230,13 +273,14 @@ TEST_F(Server, StoppingFailsTheWaitingJobs) {
 
 // The whole path over HTTP: checks, a streamed answer that passes dsh's rules, a JSON answer
 // for stream: false, the models list, and the errors.
-TEST_F(Server, ServesTheMessagesApiOverHttp) {
+TEST_F(DeepseekV4Server, ServesTheMessagesApiOverHttp) {
     FakeModel fake(tokenizer_->vocab_size());
     StatusBoard board;
     ModelHost host(
         [&](const ModelRequest&) -> Result<LoadedModel> {
             return LoadedModel{.model = fake.engine(2048),
                                .tokenizer = {std::shared_ptr<void>(), tokenizer_},
+                               .format = format_ptr(),
                                .name = "deepseek-v4-flash"};
         },
         board);
@@ -305,4 +349,4 @@ TEST_F(Server, ServesTheMessagesApiOverHttp) {
 }
 
 } // namespace
-} // namespace macinfer::server
+} // namespace macinfer::server::shared

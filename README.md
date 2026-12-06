@@ -23,7 +23,7 @@ You pay nothing per token, and your prompts never leave your computer.
 MacInfer runs four model families today:
 
 - Inkling-2-Mini from Thinking Machines, about 20 GB. Start with this model: it is small and quick, and it works for chat and with coding agents.
-- Qwen4-35B-A3B from Qwen, 58.5 GB in its official FP8 release. It needs about 120 GB of free SSD space for the download and the repack. A Mac with an M5 Pro and 24 GB of RAM decodes it at about 30 tokens per second. Codex cannot use it yet, because its server does not answer the OpenAI Responses API.
+- Qwen4-35B-A3B from Qwen, 58.5 GB in its official FP8 release. It needs about 120 GB of free SSD space for the download and the repack. A Mac with an M5 Pro and 24 GB of RAM decodes it at about 30 tokens per second.
 - DeepSeek-V4-Flash from DeepSeek, 284 billion parameters in 156 GB. It is larger than the RAM of most Macs, and it needs about 330 GB of free SSD space for the download and the repack.
 - gpt-oss-20b from OpenAI, about 14 GB. It fits in RAM and answers single prompts fast.
 

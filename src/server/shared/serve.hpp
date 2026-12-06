@@ -20,7 +20,6 @@
 // stop during a load waits for its end. SIGPIPE is ignored: a client that goes away while the
 // server writes must not stop the process.
 //
-// A copy of server/inkling2/serve.hpp.
 #pragma once
 
 #include <functional>

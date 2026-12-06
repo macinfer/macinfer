@@ -22,8 +22,8 @@
 // server stops. Only a client that went away reads no end. The others get an error event, so
 // that a client never waits for an answer that does not come.
 //
-// A copy of server/inkling2/engine.hpp that takes its parser from the job, so that it knows no
-// model.
+// The engine takes its parser from the job, so that it knows no model. It runs every family
+// (ADR-093).
 #pragma once
 
 #include <atomic>

@@ -6,16 +6,18 @@ Five agents have end-to-end tests with MacInfer: Claude Code, Codex, DeepSeek Ha
 
 ## Start the server
 
-1. Get a model with `macinfer pull inkling-2-mini`. Inkling-2-Mini is the practical model for agents on a 24 GB Mac (25 tokens/s). DeepSeek-V4-Flash works too, but its first answer on a long agent prompt takes minutes.
+1. Get a model with `macinfer pull inkling-2-mini`. Inkling-2-Mini is the practical model for agents on a 24 GB Mac (25 tokens/s). Qwen 4 (`macinfer pull qwen4-35b-a3b-fp8`) also works for agents, with the Anthropic API and the Chat Completions API. DeepSeek-V4-Flash works too, but its first answer on a long agent prompt takes minutes.
 2. Start the server:
 
 ```bash
 macinfer serve ~/.macinfer/models/inkling-2-mini
 ```
 
-The model id is the name of the model folder, for example `inkling-2-mini` or `deepseek-v4-flash-0731`. Without `--api-key-file`, the server accepts any API key, so the examples below use the key `macinfer`. The server keeps 65,536 tokens of context for Inkling-2-Mini by default. Change it with `--context`.
+The model id is the name of the model folder, for example `inkling-2-mini`, `qwen4-35b-a3b-fp8` or `deepseek-v4-flash-0731`. Without `--api-key-file`, the server accepts any API key, so the examples below use the key `macinfer`. The server keeps 65,536 tokens of context for Inkling-2-Mini and Qwen 4 by default. Change it with `--context`.
 
-Agents that speak the OpenAI Chat Completions API or the OpenAI Responses API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md)). Codex uses the Responses API. The other setups below use the Anthropic API.
+An answer stops at the output limit that the agent sends with each request, or at the end of the context. A thinking model writes its reasoning first, and the reasoning counts toward that limit. If answers stop in the middle, raise the output limit in the configuration of the agent.
+
+Agents that speak the OpenAI Chat Completions API or the OpenAI Responses API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md)). Codex uses the Responses API. The other setups below use the Anthropic API. The Qwen 4 server does not answer the Responses API yet, so Codex cannot use Qwen 4.
 
 ## The base URL: with or without /v1
 
@@ -89,7 +91,7 @@ The app hides the route until it has an API key. Enter any key on its DeepSeek p
 
 ## Pi (tested)
 
-Install Pi with `npm install -g @earendil-works/pi-coding-agent`. The older package `@mariozechner/pi-coding-agent` is deprecated. Add a provider to `~/.pi/agent/models.json`:
+Install Pi with `brew install pi-coding-agent`, or with `npm install -g @earendil-works/pi-coding-agent`. The older package `@mariozechner/pi-coding-agent` is deprecated. Add a provider to `~/.pi/agent/models.json`. This example lists Inkling-2-Mini and Qwen 4. Keep only the models that you pulled:
 
 ```json
 {
@@ -106,6 +108,14 @@ Install Pi with `npm install -g @earendil-works/pi-coding-agent`. The older pack
           "contextWindow": 65536,
           "maxTokens": 16384,
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        },
+        {
+          "id": "qwen4-35b-a3b-fp8",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 16384,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }
       ]
     }
@@ -113,9 +123,16 @@ Install Pi with `npm install -g @earendil-works/pi-coding-agent`. The older pack
 }
 ```
 
-Pick the model with `/model` in Pi, or start Pi with `--model macinfer/inkling-2-mini`. Pi needs an `apiKey`, or it hides the model.
+Pick the model with `/model` in Pi, or start Pi with `--model macinfer/inkling-2-mini`. Pi needs an `apiKey`, or it hides the model. If a script runs `pi -p`, close its input with `< /dev/null`. Otherwise Pi waits for more input and does not send the request.
 
-Test on an M5 Pro with 24 GB, with Pi 1.8.0 and Inkling-2-Mini: a one-word answer took 6.1 s. A task that read, fixed and ran a Python file took 21.5 s.
+Tests on an M5 Pro with 24 GB, with Pi 1.8.0:
+
+| Model | One-word answer | Task: read, fix and run a Python file |
+| --- | --- | --- |
+| Inkling-2-Mini | 6.1 s | 21.5 s |
+| Qwen 4 | 5.9 s | 22 s |
+
+With Qwen 4, a long question at thinking level high got its full answer (1,029 output tokens) in 52 s.
 
 ## OpenCode (tested)
 

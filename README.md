@@ -29,6 +29,23 @@ MacInfer runs four model families today:
 
 More families are on the way. Each one has a [tracking issue](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel). The [user guide](docs/usage.md) lists the sizes, the weight formats, and example speeds.
 
+## MacInfer vs. Unsloth
+
+Unsloth and MacInfer take opposite paths to run large mixture-of-experts models on a Mac.
+
+Unsloth ships Dynamic GGUF quantizations and Unsloth Desktop. To fit a large model into limited RAM, Unsloth re-quantizes weights into lower bit widths (often 1 to 4 bits per weight). Unsloth Desktop then runs those files through `llama.cpp` or MLX. When a model still exceeds RAM, those engines fall back to `mmap` (operating system file paging) or partial table offloading.
+
+MacInfer is a native C++ and Metal 4 inference engine built only for Apple silicon Macs. Instead of shrinking the weights, MacInfer keeps the official checkpoint bytes unchanged. It holds hot experts in RAM and streams cold experts directly from the SSD while the GPU computes.
+
+| Area | MacInfer | Unsloth |
+| --- | --- | --- |
+| Model weights | Runs official checkpoint bytes with no re-quantization | Re-quantizes weights into custom low-bit GGUF files |
+| Models larger than RAM | Built for SSD streaming: page-aligned records, direct SSD reads outside the macOS file cache, lookahead prefetch, and a fixed RAM cache | Compresses weights first, then falls back to `llama.cpp` or MLX offloading when RAM fills |
+| Memory pressure on macOS | Monitors GPU memory stalls and returns cache blocks to macOS before swap builds up | Depends on the wrapped runtime and operating system paging |
+| Target hardware | Native Metal 4 kernels built for Apple silicon (M2 and later) | Cross-platform wrapper over `llama.cpp` and MLX |
+
+If you want exact official weights on a 16 GB or 24 GB Mac, choose MacInfer. You can run a 156 GB model such as `DeepSeek-V4-Flash-0731` with no re-quantization and no wait for third-party GGUF files.
+
 ## Get started
 
 You need a Mac with Apple silicon, M2 or later, and macOS 27.2 or later.

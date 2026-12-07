@@ -8,7 +8,7 @@ Each model runs text generation only. The speeds below are examples from one Mac
 
 | Model | Params (total / active) | Formats | Repack | Commands | Example speed |
 | --- | --- | --- | --- | --- | --- |
-| `openai/gpt-oss-20b` | 20B / 3.6B | MXFP4, BF16 | 13.8 GB | `generate`, `info`, `plan` | 65 to 67 tok/s decode (in RAM), 2,179 to 2,804 tok/s prefill |
+| `openai/gpt-oss-20b` | 20B / 3.6B | MXFP4, BF16 | 13.8 GB | `generate`, `plan` | 65 to 67 tok/s decode (in RAM), 2,179 to 2,804 tok/s prefill |
 | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4, MXFP8, BF16 | 18.9 GB | `generate`, `chat`, `serve` | 24.8 to 25.0 tok/s decode (6 GB cache), 21.0 tok/s at 31.2K context, up to 262K context |
 | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8, BF16 | 58.5 GB | `generate`, `chat`, `serve` | 30.0 to 30.4 tok/s decode (10 GB cache), 21.3 tok/s after a 2.4K prompt, 8.7 s for a 2.4K prompt |
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
@@ -50,6 +50,12 @@ macinfer rm gpt-oss-20b
 ```
 
 `macinfer rm` asks before it deletes. In a script, add `--yes`. It deletes only folders inside the models folder, and only folders that hold a model ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)). Release 0.2.0 does not have `macinfer rm` or these columns of `macinfer models`. Builds from the `main` branch have them.
+
+To see one folder in detail, run `macinfer info` with the path of the folder. It shows the family, the longest context, the size, the source, the repack and the state of the folder. If the folder needs a step, such as a repack, `info` prints the command for it:
+
+```bash
+macinfer info ~/.macinfer/models/qwen4-35b-a3b-fp8
+```
 
 ## Chat in the terminal
 

@@ -12,8 +12,9 @@ Each model runs text generation only. The speeds below are examples from one Mac
 | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4, MXFP8, BF16 | 18.9 GB | `generate`, `chat`, `serve` | 24.8 to 25.0 tok/s decode (6 GB cache), 21.0 tok/s at 31.2K context, up to 262K context |
 | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8, BF16 | 58.5 GB | `generate`, `chat`, `serve` | 30.0 to 30.4 tok/s decode (10 GB cache), 21.3 tok/s after a 2.4K prompt, 8.7 s for a 2.4K prompt |
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
+| `zai-org/GLM-5.3-Flash` | 320B / 18B | FP8, BF16 | 319.8 GB | `generate`, `chat`, `serve` | 0.5 tok/s decode (2.2 GB cache, SSD-bound on 24 GB of RAM), 3.8 tok/s prefill for a 126-token prompt |
 
-`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini`, `Qwen4-35B-A3B` and `DeepSeek-V4-Flash-0731` run on the GPU. If other apps need RAM, these three models give memory back.
+`gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini`, `Qwen4-35B-A3B`, `DeepSeek-V4-Flash-0731` and `GLM-5.3-Flash` run on the GPU. If other apps need RAM, these four models give memory back. `GLM-5.3-Flash` needs about 665 GB of free SSD space for the download and the repack. It runs faster on a Mac with more RAM, because more of its experts stay in the cache.
 
 ## Download models with `macinfer pull`
 
@@ -24,9 +25,10 @@ macinfer pull inkling-2-mini
 macinfer pull gpt-oss-20b
 macinfer pull deepseek-v4-flash-0731
 macinfer pull qwen4-35b-a3b-fp8
+macinfer pull glm-5.3-flash
 ```
 
-Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run. It also refuses a Qwen 4 release in BF16. MacInfer runs Qwen 4 only from its FP8 release, and it never quantizes weights.
+Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run. It also refuses a Qwen 4 or GLM-5.3-Flash release in BF16. MacInfer runs these two models only from their FP8 releases, and it never quantizes weights.
 
 The pull works in this order:
 
@@ -65,7 +67,7 @@ macinfer info ~/.macinfer/models/qwen4-35b-a3b-fp8
 macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
 ```
 
-The context is the number of positions for the whole conversation, 16,384 by default. A thinking model writes its reasoning before its answer, and the reasoning counts as new tokens. For Qwen 4 and Inkling-2-Mini, an answer can use every position that is left in the context. For DeepSeek-V4, an answer stops at 4,096 new tokens by default. If you set `--max-tokens`, each answer stops at that limit. If an answer stops at a limit, chat tells you what to do next: type "continue", start a new conversation with `/reset`, or start chat with a larger `--context`. A larger context uses more RAM.
+The context is the number of positions for the whole conversation, 16,384 by default. A thinking model writes its reasoning before its answer, and the reasoning counts as new tokens. For Qwen 4, Inkling-2-Mini and GLM-5.3-Flash, an answer can use every position that is left in the context. For DeepSeek-V4, an answer stops at 4,096 new tokens by default. If you set `--max-tokens`, each answer stops at that limit. If an answer stops at a limit, chat tells you what to do next: type "continue", start a new conversation with `/reset`, or start chat with a larger `--context`. A larger context uses more RAM.
 
 ## Benchmark your Mac
 
@@ -79,7 +81,7 @@ Post the summary line in the [benchmark results discussion](https://github.com/m
 
 ## Local API server
 
-`macinfer serve` exposes the Anthropic Messages API (`POST /v1/messages`) the OpenAI Chat Completions API (`POST /v1/chat/completions`), and the OpenAI Responses API (`POST /v1/responses`) on `127.0.0.1:8740` for each model family that it runs: `DeepSeek-V4-Flash-0731`, `Inkling-2-Mini` and `Qwen4-35B-A3B`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.
+`macinfer serve` exposes three APIs on `127.0.0.1:8740`: the Anthropic Messages API (`POST /v1/messages`), the OpenAI Chat Completions API (`POST /v1/chat/completions`), and the OpenAI Responses API (`POST /v1/responses`). It serves each model family that MacInfer runs with these APIs: `DeepSeek-V4-Flash-0731`, `Inkling-2-Mini`, `Qwen4-35B-A3B` and `GLM-5.3-Flash`. It supports tool use, thinking effort levels, stop sequences, and prompt-state reuse across turns in RAM and on SSD. The server binds only to `127.0.0.1` and rejects browser `Origin` headers and non-localhost `Host` headers.
 
 ### The API key
 
@@ -141,9 +143,9 @@ The example uses the key `macinfer`, which works for a server without `--api-key
 
 ## Memory and expert cache
 
-The expert cache holds hot experts in unified RAM. When a token selects an expert outside RAM, MacInfer reads that expert from the SSD. If you omit `--cache-gb`, MacInfer starts from the working set that Metal recommends. It subtracts fixed weights, state buffers, and a safety margin (1 GiB for `gpt-oss`, 2 GiB for `DeepSeek-V4` and `Inkling-2-Mini`).
+The expert cache holds hot experts in unified RAM. When a token selects an expert outside RAM, MacInfer reads that expert from the SSD. If you omit `--cache-gb`, MacInfer starts from the working set that Metal recommends. It subtracts fixed weights, state buffers, and a safety margin (1 GiB for `gpt-oss`, 2 GiB for `DeepSeek-V4`, `Inkling-2-Mini` and `GLM-5.3-Flash`).
 
-macOS shares unified RAM across all apps. During `DeepSeek-V4` and `Inkling-2-Mini` runs, MacInfer watches system swap and GPU memory waits. If macOS swaps and memory waits exceed 30%, MacInfer returns cache blocks (1.1 to 1.4 GB each) to macOS down to a two-block floor. Pass `--fixed-cache` to disable dynamic shrinking.
+macOS shares unified RAM across all apps. During `DeepSeek-V4`, `Inkling-2-Mini` and `GLM-5.3-Flash` runs, MacInfer watches system swap and GPU memory waits. If macOS swaps and memory waits exceed 30%, MacInfer returns cache blocks (1.1 to 1.4 GB each) to macOS down to a two-block floor. Pass `--fixed-cache` to disable dynamic shrinking.
 
 For `DeepSeek-V4`, `chat`, `generate`, and `serve` apply `--cache-bonus 0.32` during decode to favor experts already in RAM. That raises decode speed by up to 50% with different tokens than the exact router. Pass `--cache-bonus 0` for exact output ([ADR-057](adr/ADR-057-v4-cache-aware-routing.md)).
 

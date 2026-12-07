@@ -23,8 +23,8 @@ MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICE
 
 ### GLM-5.3-Flash chat template
 
-- Source: `chat_template.jinja` and `generation_config.json`, which come with the GLM-5.3-Flash release (`zai-org/GLM-5.3-Flash`, commit `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`). Copyright Zhipu AI (zai-org).
-- License: MIT License.
+- Source: `chat_template.jinja` and `generation_config.json`, which come with the GLM-5.3-Flash release (`zai-org/GLM-5.3-Flash`, commit `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`). Copyright (c) 2026 Z.AI Co., Ltd.
+- License: MIT License. Its text is at the end of this file.
 - Use: `src/tokenizer/glm5_next_chat.cpp` and `src/tokenizer/glm5_next_parser.cpp` port the chat template, tool format, and output tags into C++.
 - Changes: MacInfer writes the port in C++. No file of the release is in this repository.
 
@@ -81,6 +81,32 @@ The MacInfer logo files in `site/brand/` and `site/favicon.svg` use the letter s
 MIT License
 
 Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## MIT License of the GLM-5.3-Flash chat template
+
+```text
+MIT License
+
+Copyright (c) 2026 Z.AI Co., Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

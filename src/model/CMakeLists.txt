@@ -74,6 +74,8 @@ target_sources(macinfer_engine PRIVATE
   glm5_next/layer.cpp
   glm5_next/weights.cpp
   glm5_next/model.cpp
+  glm5_next/gpu_runner.cpp
+  glm5_next/runner.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

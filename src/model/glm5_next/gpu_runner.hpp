@@ -1,0 +1,99 @@
+// GLM-5.3-Flash decode on the GPU (design doc: Expert streaming; Kernels; issue #26 Stage 4).
+//
+// Reads a repack (weights.hpp): fixed.safetensors stays in GPU memory, and routed experts of the
+// MoE layers stream from experts.bin through experts::ExpertStore. Dense layers (0 to 2 in the
+// release) run straight through from fixed.safetensors with no expert store traffic. DSA layers
+// store only the compressed KV latent cache (kv_lora_rank floats per token) and use NoPE MLA
+// weight absorption.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "core/error.hpp"
+#include "experts/cache_watch.hpp"
+#include "experts/expert_store.hpp"
+#include "model/glm5_next/config.hpp"
+
+namespace macinfer::glm5_next {
+
+struct GpuRunnerOptions {
+    // Expert cache budget in bytes. 0 uses Metal's working set minus fixed weights, state, and a
+    // 2 GiB margin, capped at all experts.
+    std::uint64_t cache_bytes = 0;
+    // Extra host RAM reserved for caller rolling state copies and parked conversations.
+    std::size_t rolling_copies = 0;
+    std::uint64_t host_bytes = 0;
+    // Maximum context length, capped by config.max_position_embeddings.
+    std::int64_t max_context = 8192;
+    // Path to engine.metallib. Empty calls find_metallib().
+    std::filesystem::path metallib;
+    // Warm up Metal residency sets during open().
+    bool warm_up = true;
+    // Shrink expert cache blocks if macOS swaps.
+    bool shrink_cache = true;
+    std::uint64_t cache_block_bytes = 0;
+    experts::MemoryWatchConfig memory_watch{};
+};
+
+inline constexpr std::uint64_t kCacheBlockBytes = std::uint64_t{1} << 30;
+inline constexpr std::size_t kMinCacheBlocks = 2;
+
+struct DecodeProfile {
+    std::uint64_t tokens = 0;
+    std::uint64_t submits = 0;
+    double wall_seconds = 0;
+    double gpu_busy_seconds = 0;
+    double gpu_wait_seconds = 0;
+    double expert_wait_seconds = 0;
+    std::uint64_t expert_hits = 0;
+    std::uint64_t expert_misses = 0;
+};
+
+class GpuRunner {
+public:
+    // model_dir holds config.json and the repack in model_dir/macinfer.
+    static Result<std::unique_ptr<GpuRunner>> open(const std::filesystem::path& model_dir,
+                                                   const GpuRunnerOptions& options = {});
+    ~GpuRunner();
+    GpuRunner(const GpuRunner&) = delete;
+    GpuRunner& operator=(const GpuRunner&) = delete;
+
+    // Reads one token at the next position and returns its logits [vocab_size].
+    Result<std::span<const float>> decode(std::int32_t token);
+
+    // Reads tokens in sequence and returns the logits of the last token.
+    Result<std::span<const float>> prompt(std::span<const std::int32_t> tokens);
+
+    // Resets rolling state and position to 0.
+    void reset();
+
+    // Rolling state (KDA conv + state, DSA open indexer buffers) and append-only entries (DSA
+    // latent KV cache + compressed group keys) for prompt reuse in `macinfer serve`.
+    std::vector<std::byte> save_rolling() const;
+    Status restore_rolling(std::span<const std::byte> bytes, std::int64_t position);
+    std::uint64_t entry_bytes(std::int64_t from, std::int64_t to) const;
+    Status save_entries(std::int64_t from, std::int64_t to, std::span<std::byte> out) const;
+    Status restore_entries(std::int64_t from, std::int64_t to, std::span<const std::byte> in);
+
+    std::int64_t position() const;
+    std::int64_t max_context() const;
+    const Glm5NextConfig& config() const;
+    std::uint64_t fixed_bytes() const;
+    std::uint64_t cache_bytes() const;
+    std::vector<experts::CacheShrink> take_cache_shrinks();
+    experts::StoreStats store_stats() const;
+    DecodeProfile profile() const;
+    void reset_profile();
+
+private:
+    struct Impl;
+    explicit GpuRunner(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace macinfer::glm5_next

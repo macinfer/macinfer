@@ -1,5 +1,6 @@
-// Tests for the repack lines of `macinfer info` (src/cli/main.cpp, cmd_info). info gives the
-// same state and the same advice as `macinfer models` (hub/model_store.hpp, ADR-088).
+// Tests for `macinfer info` (src/cli/main.cpp, cmd_info). info describes a model folder of every
+// family, and it gives the same state and the same advice as `macinfer models`
+// (hub/model_store.hpp, ADR-088).
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -45,6 +46,9 @@ TEST(InfoCommand, ShowsTheStateOfTheFolderAndTheCommandItNeeds) {
     write_synthetic_gpt_oss(dir);
 
     auto out = info(dir);
+    EXPECT_NE(out.find("family:    gpt-oss (runs with generate and bench)\n"), std::string::npos)
+        << out;
+    EXPECT_NE(out.find("decode bytes per token"), std::string::npos) << out;
     EXPECT_NE(out.find("repacked:  no"), std::string::npos) << out;
     EXPECT_NE(out.find("state:     not repacked; run macinfer-repack " + dir.string()),
               std::string::npos)
@@ -78,6 +82,73 @@ TEST(InfoCommand, QuotesAFolderWithASpace) {
     write_synthetic_gpt_oss(dir);
     const auto out = info(dir);
     EXPECT_NE(out.find("run macinfer-repack '" + dir.string() + "'"), std::string::npos) << out;
+}
+
+// A folder of each family that `chat` and `serve` run, first before and then after its repack.
+// These folders hold no weights, so info prints no byte budget for them.
+TEST(InfoCommand, DescribesAFolderOfEveryFamily) {
+    struct Case {
+        const char* model_type;
+        const char* id;
+    };
+    for (const Case& family :
+         {Case{"deepseek_v4", "deepseek-v4"}, Case{"inkling2_loop", "inkling-2-mini"},
+          Case{"qwen4_moe", "qwen4"}}) {
+        TempDir root;
+        const fs::path dir = root / family.id;
+        write_model_folder(dir, family.model_type, false);
+        auto out = info(dir);
+        EXPECT_NE(out.find("folder:    " + dir.string() + "\n"), std::string::npos) << out;
+        EXPECT_NE(out.find(std::string("family:    ") + family.id +
+                           " (runs with chat, serve, generate and bench)\n"),
+                  std::string::npos)
+            << out;
+        EXPECT_NE(out.find("size:      "), std::string::npos) << out;
+        EXPECT_EQ(out.find("decode bytes per token"), std::string::npos) << out;
+        EXPECT_NE(out.find("repacked:  no\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("source:    unknown; macinfer pull did not download this folder\n"),
+                  std::string::npos)
+            << out;
+        EXPECT_NE(out.find("state:     not repacked; run macinfer-repack " + dir.string()),
+                  std::string::npos)
+            << out;
+
+        write_model_folder(dir, family.model_type, true);
+        const auto now = fs::file_time_type::clock::now();
+        fs::last_write_time(dir / "config.json", now - std::chrono::hours(2));
+        fs::last_write_time(dir / "macinfer" / "experts.json", now - std::chrono::hours(1));
+        write_file(dir / ".macinfer-pull.json",
+                   R"({"repo": "owner/model", "commit": "0123456789abcdef", "files": {}})");
+        out = info(dir);
+        EXPECT_NE(out.find("source:    owner/model@0123456\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("repacked:  " + (dir / "macinfer").string() + " ("), std::string::npos)
+            << out;
+        EXPECT_NE(out.find("state:     ready\n"), std::string::npos) << out;
+    }
+}
+
+TEST(InfoCommand, NamesAFamilyThatMacInferDoesNotRun) {
+    TempDir root;
+    write_model_folder(root / "llama", "llama", false);
+    const auto out = info(root / "llama");
+    EXPECT_NE(out.find("family:    unknown; MacInfer does not run this model\n"), std::string::npos)
+        << out;
+}
+
+TEST(InfoCommand, RefusesAFolderWithoutConfig) {
+    TempDir root;
+    const auto run = run_macinfer({"info", root.path().string()});
+    EXPECT_EQ(run.exit_code, 1);
+    EXPECT_NE(run.err.find("has no config.json"), std::string::npos) << run.err;
+}
+
+TEST(InfoCommand, RefusesAnUnknownOptionAndASecondFolder) {
+    TempDir root;
+    write_model_folder(root / "qwen4", "qwen4_moe", false);
+    const auto dir = (root / "qwen4").string();
+    EXPECT_EQ(run_macinfer({"info", dir, "--bogus"}).exit_code, 2);
+    EXPECT_EQ(run_macinfer({"info", dir, dir}).exit_code, 2);
+    EXPECT_EQ(run_macinfer({"info", dir, "--bandwidth"}).exit_code, 2);
 }
 
 } // namespace

@@ -314,62 +314,113 @@ std::map<std::string, std::uint64_t, std::less<>> tensor_sizes(const std::filesy
     return sizes;
 }
 
+std::optional<std::vector<std::string>>
+positional_args(const std::vector<std::string>& args, std::span<const std::string_view> with_value,
+                std::span<const std::string_view> alone);
+
+// `macinfer info`: what a model folder holds and what it still needs, for every family. The
+// state and the advice are the same as in `macinfer models` (hub/model_store.hpp, ADR-088). For
+// gpt-oss, info also prints the bytes that one new token reads, and the speed limit that the
+// RAM bandwidth sets.
 int cmd_info(const std::vector<std::string>& args) {
+    const auto positional = positional_args(args, kInfoWithValue, {});
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: info takes one model folder; got also \"{}\"",
+                     positional->front());
+        return 2;
+    }
     const std::filesystem::path dir = args[0];
-    auto config = gpt_oss::GptOssConfig::load(dir / "config.json");
-    if (!config) {
-        return report(config.error());
+    if (std::error_code error; !std::filesystem::is_regular_file(dir / "config.json", error)) {
+        std::println(stderr, "error: {} is not a model folder: it has no config.json",
+                     dir.string());
+        return 1;
     }
-    std::println(
-        "model:     gpt-oss, {} layers, hidden {}, {} experts ({} active), {} query heads, "
-        "{} KV heads",
-        config->num_layers, config->hidden_size, config->num_experts, config->experts_per_token,
-        config->num_heads, config->num_kv_heads);
-
-    const auto sizes = tensor_sizes(dir);
-    if (sizes.empty()) {
-        std::println("weights:   not found, so no byte budget");
+    const Family family = model_family(dir);
+    std::println("folder:    {}", std::filesystem::absolute(dir).string());
+    if (const auto id = family_id(family)) {
+        // gpt-oss runs only in generate and bench. The other families run in every command.
+        std::println("family:    {} (runs with {})", *id,
+                     family == Family::GptOss ? "generate and bench"
+                                              : "chat, serve, generate and bench");
     } else {
-        auto budget = gpt_oss::decode_byte_budget(*config, [&](std::string_view name) {
-            const auto it = sizes.find(name);
-            return it == sizes.end() ? std::nullopt : std::optional<std::uint64_t>(it->second);
-        });
-        if (!budget) {
-            return report(budget.error());
+        std::println("family:    unknown; MacInfer does not run this model");
+    }
+    if (const auto context = model_max_context(dir)) {
+        std::println("context:   {} positions at most", *context);
+    }
+
+    if (family == Family::GptOss) {
+        auto config = gpt_oss::GptOssConfig::load(dir / "config.json");
+        if (!config) {
+            return report(config.error());
         }
-        const auto bandwidth = ram_bandwidth(args);
-        if (!bandwidth) {
-            return 2;
-        }
-        std::println("decode bytes per token (KV cache not counted):");
-        std::println("  attention   {:7.3f} GB", gb(budget->attention));
-        std::println("  experts     {:7.3f} GB", gb(budget->experts));
-        std::println("  lm_head     {:7.3f} GB", gb(budget->lm_head));
-        std::println("  routers     {:7.3f} GB", gb(budget->routers));
-        std::println("  norms       {:7.3f} GB", gb(budget->norms));
-        std::println("  embedding   {:7.3f} GB", gb(budget->embedding_row));
-        std::println("  total       {:7.3f} GB", gb(budget->total()));
-        if (bandwidth->gb_per_s > 0) {
-            std::println("decode ceiling at {:.0f} GB/s ({}): {:.1f} tokens/s", bandwidth->gb_per_s,
-                         bandwidth->source, bandwidth->gb_per_s / gb(budget->total()));
+        std::println("model:     {} layers, hidden {}, {} experts ({} active), {} query heads, "
+                     "{} KV heads",
+                     config->num_layers, config->hidden_size, config->num_experts,
+                     config->experts_per_token, config->num_heads, config->num_kv_heads);
+        const auto sizes = tensor_sizes(dir);
+        if (sizes.empty()) {
+            std::println("weights:   not found, so no byte budget");
         } else {
-            std::println("decode ceiling: the RAM bandwidth of this chip is unknown; pass "
-                         "--bandwidth <GB/s>");
+            auto budget = gpt_oss::decode_byte_budget(*config, [&](std::string_view name) {
+                const auto it = sizes.find(name);
+                return it == sizes.end() ? std::nullopt : std::optional<std::uint64_t>(it->second);
+            });
+            if (!budget) {
+                return report(budget.error());
+            }
+            const auto bandwidth = ram_bandwidth(args);
+            if (!bandwidth) {
+                return 2;
+            }
+            std::println("decode bytes per token (KV cache not counted):");
+            std::println("  attention   {:7.3f} GB", gb(budget->attention));
+            std::println("  experts     {:7.3f} GB", gb(budget->experts));
+            std::println("  lm_head     {:7.3f} GB", gb(budget->lm_head));
+            std::println("  routers     {:7.3f} GB", gb(budget->routers));
+            std::println("  norms       {:7.3f} GB", gb(budget->norms));
+            std::println("  embedding   {:7.3f} GB", gb(budget->embedding_row));
+            std::println("  total       {:7.3f} GB", gb(budget->total()));
+            if (bandwidth->gb_per_s > 0) {
+                std::println("decode ceiling at {:.0f} GB/s ({}): {:.1f} tokens/s",
+                             bandwidth->gb_per_s, bandwidth->source,
+                             bandwidth->gb_per_s / gb(budget->total()));
+            } else {
+                std::println("decode ceiling: the RAM bandwidth of this chip is unknown; pass "
+                             "--bandwidth <GB/s>");
+            }
         }
     }
 
-    // The same state and the same advice as `macinfer models` (hub/model_store.hpp). So a repack
-    // that is older than new weights, or a stopped download, does not show as ready.
-    const hub::FolderState state = hub::read_folder_disk(dir).state;
-    auto index = experts::read_expert_index(dir / "macinfer" / "experts.json");
-    if (index && state != hub::FolderState::NotRepacked) {
-        std::println("repacked:  {} ({:.2f} GB of expert records, slot size {} bytes)",
-                     (dir / "macinfer").string(), gb(index->total_bytes()), index->slot_size());
+    // The same state and the same advice as `macinfer models`. So a repack that is older than
+    // new weights, or a stopped download, does not show as ready.
+    const hub::FolderDisk disk = hub::read_folder_disk(dir);
+    std::println("size:      {} on the SSD", hub::size_text(disk.bytes));
+    if (disk.repo) {
+        std::println("source:    {}{}", *disk.repo,
+                     disk.commit ? "@" + disk.commit->substr(0, 7) : std::string());
+    } else {
+        std::println("source:    unknown; macinfer pull did not download this folder");
+    }
+    if (experts::is_repacked(dir / "macinfer") && disk.state != hub::FolderState::NotRepacked) {
+        // The size of the whole repack, as `macinfer pull` lists it before a download.
+        std::uint64_t bytes = 0;
+        std::error_code error;
+        for (const auto& entry : std::filesystem::directory_iterator(dir / "macinfer", error)) {
+            if (entry.is_regular_file(error)) {
+                bytes += entry.file_size(error);
+            }
+        }
+        std::println("repacked:  {} ({})", (dir / "macinfer").string(), hub::size_text(bytes));
     } else {
         std::println("repacked:  no");
     }
-    const std::string step = next_step(dir, state);
-    std::println("state:     {}{}", hub::folder_state_text(state), step.empty() ? "" : "; " + step);
+    const std::string step = next_step(dir, disk.state);
+    std::println("state:     {}{}", hub::folder_state_text(disk.state),
+                 step.empty() ? "" : "; " + step);
     return 0;
 }
 

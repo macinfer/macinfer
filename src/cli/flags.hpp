@@ -83,6 +83,7 @@ inline constexpr std::array<std::string_view, 3> kServeAlone = {"--no-prefetch",
                                                                 "--exit-with-stdin"};
 
 // The options of the commands that work on model folders and on the Mac.
+inline constexpr std::array<std::string_view, 1> kInfoWithValue = {"--bandwidth"};
 inline constexpr std::array<std::string_view, 1> kModelsWithValue = {"--dir"};
 inline constexpr std::array<std::string_view, 1> kModelsAlone = {"--json"};
 inline constexpr std::array<std::string_view, 1> kRmWithValue = {"--dir"};
@@ -102,7 +103,7 @@ struct Parser {
 };
 
 // Every parser that refuses an unknown option. The help test walks this list.
-inline constexpr std::array<Parser, 14> kParsers = {{
+inline constexpr std::array<Parser, 15> kParsers = {{
     {"chat", kDeepseekV4, kDeepseekWithValue, kChatDeepseekAlone},
     {"chat", kInkling2, kInkling2WithValue, kChatInkling2Alone},
     {"chat", kQwen4, kQwen4WithValue, kChatQwen4Alone},
@@ -117,6 +118,7 @@ inline constexpr std::array<Parser, 14> kParsers = {{
     {"rm", 0, kRmWithValue, kRmAlone},
     {"pull", 0, kPullWithValue, kPullAlone},
     {"bench", 0, kBenchWithValue, kBenchAlone},
+    {"info", 0, kInfoWithValue, {}},
 }};
 
 } // namespace macinfer::cli

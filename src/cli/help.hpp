@@ -204,7 +204,7 @@ inline constexpr auto kTokenizeOptions = std::to_array<OptionHelp>({
 });
 
 inline constexpr auto kInfoOptions = std::to_array<OptionHelp>({
-    {"--bandwidth", "<GB/s>", kInfoBandwidthText},
+    {"--bandwidth", "<GB/s>", kInfoBandwidthText, kGptOss},
 });
 
 inline constexpr auto kPlanOptions = std::to_array<OptionHelp>({
@@ -265,6 +265,14 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "Then it lists the model folders in the models folder, with the family, the state and "
      "the size of each.",
      kModelsOptions, std::string_view{}},
+    {"info", kManageModels, "Show what a model folder holds and what it still needs",
+     "info <model_dir> [options]", kGptOss | kDeepseekV4 | kInkling2 | kQwen4,
+     "Prints the family of a model folder, its longest context, its size on the SSD, where "
+     "macinfer pull got it, its repack, and its state. If the folder still needs a step, such "
+     "as a repack, info prints the command for it.\n"
+     "For gpt-oss, info also prints the bytes that the model reads for each new token, and the "
+     "speed limit that the RAM bandwidth sets.",
+     kInfoOptions, std::string_view{}},
     {"rm", kManageModels, "Delete a model folder", "rm <model> [options]", 0,
      "Deletes one model folder: its weights, its repack and the files of an unfinished "
      "download. <model> is a name that \"macinfer models\" shows, a short name of pull, or a "
@@ -319,12 +327,6 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "Prints the text of the token ids with the tokenizer of the model folder.",
      {},
      std::string_view{}},
-    {"info", kDeveloperTools, "Show the decode budget and the state of a gpt-oss folder",
-     "info <model_dir> [options]", 0,
-     "Prints the configuration of a gpt-oss model folder, the bytes that the model reads for "
-     "each new token, the speed limit that the RAM bandwidth sets, and the state of the "
-     "folder. The other families are not supported yet.",
-     kInfoOptions, std::string_view{}},
     {"plan", kDeveloperTools, "Show the time of each step of a token for gpt-oss",
      "plan <model_dir> [options]", 0,
      "Lists the steps that a gpt-oss model runs for one new token, with the bytes and the "

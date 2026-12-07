@@ -122,6 +122,7 @@ add_executable(macinfer_tests
   model/glm5_next_linear_test.cpp
   model/glm5_next_layer_test.cpp
   model/glm5_next_model_test.cpp
+  model/glm5_next_repack_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp
   end_to_end/deepseek_v4_chat_test.cpp
   end_to_end/inkling2_chat_test.cpp

@@ -26,16 +26,34 @@ struct Plan {
 
 // Finds the checkpoint bytes of every part of every expert and builds the layout.
 Result<Plan> plan(const Checkpoint& checkpoint, const RepackSpec& spec) {
-    if (spec.num_layers <= 0 || spec.num_experts <= 0 || spec.part_names.empty() ||
-        !spec.tensor_name == !spec.expert_tensor_name) {
+    if ((spec.expert_layers.empty() && spec.num_layers <= 0) || spec.num_experts <= 0 ||
+        spec.part_names.empty() || !spec.tensor_name == !spec.expert_tensor_name) {
         return fail(ErrorCode::InvalidArgument,
                     "repack spec is incomplete or sets both tensor name functions");
     }
+    std::vector<int> layer_ids;
+    if (spec.expert_layers.empty()) {
+        layer_ids.reserve(static_cast<std::size_t>(spec.num_layers));
+        for (int l = 0; l < spec.num_layers; ++l) {
+            layer_ids.push_back(l);
+        }
+    } else {
+        for (std::size_t i = 0; i < spec.expert_layers.size(); ++i) {
+            const int l = spec.expert_layers[i];
+            if (l < 0 || (spec.num_layers > 0 && l >= spec.num_layers) ||
+                (i > 0 && l <= spec.expert_layers[i - 1])) {
+                return fail(ErrorCode::InvalidArgument,
+                            "repack spec expert_layers must be valid and strictly increasing");
+            }
+        }
+        layer_ids = spec.expert_layers;
+    }
     const auto experts = static_cast<std::size_t>(spec.num_experts);
     Plan result;
-    result.sources.resize(static_cast<std::size_t>(spec.num_layers));
-    for (int l = 0; l < spec.num_layers; ++l) {
-        auto& sources = result.sources[static_cast<std::size_t>(l)];
+    result.sources.resize(layer_ids.size());
+    for (std::size_t idx = 0; idx < layer_ids.size(); ++idx) {
+        const int l = layer_ids[idx];
+        auto& sources = result.sources[idx];
         sources.assign(experts, std::vector<Source>(spec.part_names.size()));
         ExpertLayer layer;
         layer.layer = l;
@@ -218,6 +236,13 @@ Status verify_repack(const Checkpoint& checkpoint, const RepackSpec& spec,
     std::vector<std::byte> source_bytes;
     for (std::size_t l = 0; l < index->layers.size(); ++l) {
         const ExpertLayer& layer = index->layers[l];
+        const ExpertLayer& expected_layer = expected_index.layers[l];
+        if (layer.layer != expected_layer.layer ||
+            layer.num_experts != expected_layer.num_experts ||
+            layer.parts.size() != expected_layer.parts.size()) {
+            return fail(ErrorCode::Format, "experts.json layer entry {} does not match the spec",
+                        l);
+        }
         record.resize(layer.record_size);
         for (int e = 0; e < layer.num_experts; ++e) {
             if (auto read = data->read_exact(layer.offsets[static_cast<std::size_t>(e)], record);

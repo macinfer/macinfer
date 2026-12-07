@@ -21,6 +21,7 @@ TEST(ModelFamily, ReadsTheModelTypeOfConfigJson) {
         {R"({"model_type": "inkling2_loop"})", ModelFamily::Inkling2},
         {R"({"model_type": "gpt_oss"})", ModelFamily::GptOss},
         {R"({"model_type": "qwen4_moe"})", ModelFamily::Qwen4},
+        {R"({"model_type": "glm5_next"})", ModelFamily::Glm5Next},
         {R"({"model_type": "llama"})", ModelFamily::Unknown},
         {R"({"model_type": 7})", ModelFamily::Unknown},
         {R"({"hidden_size": 4096})", ModelFamily::Unknown},
@@ -42,6 +43,7 @@ TEST(ModelFamily, HasAnIdForEachKnownFamily) {
     EXPECT_EQ(family_id(ModelFamily::Inkling2), "inkling-2-mini");
     EXPECT_EQ(family_id(ModelFamily::GptOss), "gpt-oss");
     EXPECT_EQ(family_id(ModelFamily::Qwen4), "qwen4");
+    EXPECT_EQ(family_id(ModelFamily::Glm5Next), "glm5-next");
     EXPECT_FALSE(family_id(ModelFamily::Unknown).has_value());
 }
 
@@ -53,6 +55,9 @@ TEST(ModelFamily, TheLongestContextComesFromTheFamilysParser) {
     std::filesystem::copy_file(test::fixture("inkling2/small_config.json"),
                                inkling / "config.json");
     EXPECT_EQ(model_max_context(inkling.path()), 4096);
+    test::TempDir glm; // text_config.max_position_embeddings 4096
+    std::filesystem::copy_file(test::fixture("glm5_next/small_config.json"), glm / "config.json");
+    EXPECT_EQ(model_max_context(glm.path()), 4096);
     // A config that its parser refuses gives nothing, as does an unknown family.
     test::TempDir partial;
     test::write_file(partial / "config.json", R"({"model_type": "deepseek_v4"})");

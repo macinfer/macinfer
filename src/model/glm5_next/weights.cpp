@@ -2,6 +2,8 @@
 // doc: Models and weight formats).
 #include "model/glm5_next/weights.hpp"
 
+#include <cassert>
+#include <charconv>
 #include <format>
 #include <string>
 #include <vector>
@@ -13,6 +15,56 @@ constexpr std::int64_t kFp8Block = 128;
 
 std::int64_t blocks(std::int64_t size) {
     return (size + kFp8Block - 1) / kFp8Block;
+}
+
+struct ExpectedPart {
+    DType dtype;
+    std::vector<std::int64_t> shape;
+};
+
+std::array<ExpectedPart, 6> stored_parts(const Glm5NextConfig& c) {
+    const std::int64_t hidden = c.hidden_size;
+    const std::int64_t inter = c.moe_intermediate_size;
+    const std::int64_t hb = blocks(hidden);
+    const std::int64_t ib = blocks(inter);
+    return {{
+        {DType::F8_E4M3, {inter, hidden}},
+        {DType::F32, {ib, hb}},
+        {DType::F8_E4M3, {inter, hidden}},
+        {DType::F32, {ib, hb}},
+        {DType::F8_E4M3, {hidden, inter}},
+        {DType::F32, {hb, ib}},
+    }};
+}
+
+// True for checkpoint layers past the text decoder, such as the release's MTP drafter at layer 45.
+bool is_extra_layer(std::string_view name, int num_layers) {
+    constexpr std::string_view kLayersPrefix = "model.language_model.layers.";
+    if (!name.starts_with(kLayersPrefix)) {
+        return false;
+    }
+    const std::string_view rest = name.substr(kLayersPrefix.size());
+    const std::size_t dot = rest.find('.');
+    if (dot == std::string_view::npos || dot == 0) {
+        return false;
+    }
+    int layer = -1;
+    const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + dot, layer);
+    return ec == std::errc{} && ptr == rest.data() + dot && layer >= num_layers;
+}
+
+Fp8Matrix repacked_matrix(const RepackedExperts& experts, int layer, int expert, std::size_t part,
+                          std::int64_t rows, std::int64_t cols) {
+    const auto scales = experts.part(layer, expert, part + 1);
+    return {
+        .codes = experts.part(layer, expert, part),
+        // Parts start on 4 KiB boundaries of a mapped file, so the floats are aligned.
+        .scales = {reinterpret_cast<const float*>(scales.data()), scales.size() / sizeof(float)},
+        .rows = static_cast<std::size_t>(rows),
+        .cols = static_cast<std::size_t>(cols),
+        .scale_rows = static_cast<std::size_t>(blocks(rows)),
+        .scale_cols = static_cast<std::size_t>(blocks(cols)),
+    };
 }
 
 class TensorLoader : public TensorReader {
@@ -119,7 +171,8 @@ DsaWeights load_dsa(TensorLoader& t, const std::string& p, const Glm5NextConfig&
     };
 }
 
-MoeWeights load_moe(TensorLoader& t, const std::string& p, const Glm5NextConfig& c) {
+MoeWeights load_moe(TensorLoader& t, const std::string& p, const Glm5NextConfig& c, int layer,
+                    const RepackedExperts* repacked) {
     const std::int64_t hidden = c.hidden_size;
     const std::int64_t inter = c.moe_intermediate_size;
     const std::int64_t shared = c.shared_intermediate_size();
@@ -131,6 +184,14 @@ MoeWeights load_moe(TensorLoader& t, const std::string& p, const Glm5NextConfig&
     };
     w.experts.reserve(static_cast<std::size_t>(c.num_experts));
     for (int e = 0; e < c.num_experts; ++e) {
+        if (repacked != nullptr) {
+            w.experts.push_back({
+                .gate = repacked_matrix(*repacked, layer, e, 0, inter, hidden),
+                .up = repacked_matrix(*repacked, layer, e, 2, inter, hidden),
+                .down = repacked_matrix(*repacked, layer, e, 4, hidden, inter),
+            });
+            continue;
+        }
         w.experts.push_back(t.fp8_mlp(std::format("{}experts.{}.", p, e), hidden, inter));
     }
     return w;
@@ -138,9 +199,102 @@ MoeWeights load_moe(TensorLoader& t, const std::string& p, const Glm5NextConfig&
 
 } // namespace
 
+experts::RepackSpec repack_spec(const Glm5NextConfig& config) {
+    experts::RepackSpec spec;
+    spec.num_layers = config.num_layers;
+    spec.num_experts = config.num_experts;
+    for (int layer = 0; layer < config.num_layers; ++layer) {
+        if (config.is_moe(layer)) {
+            spec.expert_layers.push_back(layer);
+        }
+    }
+    spec.part_names.assign(kExpertParts.begin(), kExpertParts.end());
+    spec.expert_tensor_name = [](int layer, int expert, std::string_view part) {
+        return std::format("{}layers.{}.mlp.experts.{}.{}", kTextPrefix, layer, expert, part);
+    };
+    const int num_layers = config.num_layers;
+    spec.leave_out = [num_layers](std::string_view name) {
+        return name.starts_with(kVisionPrefix) || name.starts_with(kMtpPrefix) ||
+               is_extra_layer(name, num_layers);
+    };
+    return spec;
+}
+
+Result<RepackedExperts> RepackedExperts::open(const std::filesystem::path& dir,
+                                              const Glm5NextConfig& config) {
+    auto index = experts::read_expert_index(dir / "experts.json");
+    if (!index) {
+        return forward_error(index);
+    }
+    std::vector<int> expected_layers;
+    for (int layer = 0; layer < config.num_layers; ++layer) {
+        if (config.is_moe(layer)) {
+            expected_layers.push_back(layer);
+        }
+    }
+    if (index->layers.size() != expected_layers.size()) {
+        return fail(ErrorCode::Format, "{}: {} MoE layers, the config has {}", dir.string(),
+                    index->layers.size(), expected_layers.size());
+    }
+    RepackedExperts repacked;
+    repacked.layer_to_index_.assign(static_cast<std::size_t>(config.num_layers), -1);
+    const auto expected = stored_parts(config);
+    for (std::size_t i = 0; i < index->layers.size(); ++i) {
+        const experts::ExpertLayer& layer = index->layers[i];
+        if (layer.layer != expected_layers[i]) {
+            return fail(ErrorCode::Format, "{}: entry {} of experts.json is layer {}, expected {}",
+                        dir.string(), i, layer.layer, expected_layers[i]);
+        }
+        if (layer.num_experts != config.num_experts) {
+            return fail(ErrorCode::Format, "{}: layer {} has {} experts, the config has {}",
+                        dir.string(), layer.layer, layer.num_experts, config.num_experts);
+        }
+        for (std::size_t p = 0; p < kExpertParts.size(); ++p) {
+            const experts::ExpertPart* part = layer.find_part(kExpertParts[p]);
+            if (part == nullptr || part->dtype != expected[p].dtype ||
+                part->shape != expected[p].shape ||
+                (i > 0 &&
+                 (part->offset != repacked.offsets_[p] || part->size != repacked.sizes_[p]))) {
+                return fail(ErrorCode::Format, "{}: layer {} has no part {} of the expected shape",
+                            dir.string(), layer.layer, kExpertParts[p]);
+            }
+            repacked.offsets_[p] = part->offset;
+            repacked.sizes_[p] = part->size;
+        }
+        repacked.layer_to_index_[static_cast<std::size_t>(layer.layer)] = static_cast<int>(i);
+    }
+    auto data = MappedFile::map(dir / index->data_file);
+    if (!data) {
+        return forward_error(data);
+    }
+    if (data->bytes().size() != index->total_bytes()) {
+        return fail(ErrorCode::Format, "{} has {} bytes, experts.json says {}",
+                    data->path().string(), data->bytes().size(), index->total_bytes());
+    }
+    repacked.data_ = std::move(*data);
+    repacked.index_ = std::move(*index);
+    return repacked;
+}
+
+int RepackedExperts::expert_layer_index(int layer) const {
+    if (layer < 0 || static_cast<std::size_t>(layer) >= layer_to_index_.size()) {
+        return -1;
+    }
+    return layer_to_index_[static_cast<std::size_t>(layer)];
+}
+
+std::span<const std::uint8_t> RepackedExperts::part(int layer, int expert, std::size_t part) const {
+    const int idx = expert_layer_index(layer);
+    assert(idx >= 0 && part < kExpertParts.size());
+    const auto record =
+        index_.layers[static_cast<std::size_t>(idx)].offsets[static_cast<std::size_t>(expert)];
+    const auto bytes = data_.bytes().subspan(record + offsets_[part], sizes_[part]);
+    return {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+}
+
 Result<LayerWeightStore> LayerWeightStore::load(const TensorLookup& lookup,
                                                 const Glm5NextConfig& config, int layer,
-                                                FileMaps* maps) {
+                                                FileMaps* maps, const RepackedExperts* experts) {
     if (layer < 0 || layer >= config.num_layers) {
         return fail(ErrorCode::InvalidArgument, "layer {} is out of range [0, {})", layer,
                     config.num_layers);
@@ -162,7 +316,7 @@ Result<LayerWeightStore> LayerWeightStore::load(const TensorLookup& lookup,
     }
 
     if (config.is_moe(layer)) {
-        store.weights_.moe = load_moe(t, "mlp.", config);
+        store.weights_.moe = load_moe(t, "mlp.", config, layer, experts);
     } else {
         store.weights_.dense_mlp = t.fp8_mlp("mlp.", config.hidden_size, config.intermediate_size);
     }

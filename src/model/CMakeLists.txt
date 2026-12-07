@@ -62,6 +62,18 @@ target_sources(macinfer_engine PRIVATE
   qwen4/model.cpp
   qwen4/gpu_runner.cpp
   qwen4/runner.cpp
+
+  # GLM-5.3-Flash (`glm5_next`, issue #26 stage 2 CPU reference).
+  glm5_next/config.cpp
+  glm5_next/linear.cpp
+  glm5_next/ops.cpp
+  glm5_next/hyper_connections.cpp
+  glm5_next/kda.cpp
+  glm5_next/dsa.cpp
+  glm5_next/moe.cpp
+  glm5_next/layer.cpp
+  glm5_next/weights.cpp
+  glm5_next/model.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

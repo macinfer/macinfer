@@ -1607,9 +1607,9 @@ struct Glm5NextSetup {
     std::uint64_t seed = 0;
 };
 
-constexpr std::array<std::string_view, 8> kGlm5NextWithValue = {
-    "--system", "--effort", "--max-tokens", "--temperature",
-    "--top-p",  "--seed",   "--context",    "--cache-gb"};
+constexpr std::array<std::string_view, 10> kGlm5NextWithValue = {
+    "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
+    "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
 
 std::optional<Glm5NextSetup> glm5_next_setup(const std::vector<std::string>& args,
                                              const std::filesystem::path& dir,
@@ -1621,8 +1621,11 @@ std::optional<Glm5NextSetup> glm5_next_setup(const std::vector<std::string>& arg
     const auto top_p = number_flag(args, "--top-p", 0.95);
     const auto context = number_flag(args, "--context", default_context, 1, true);
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto guesses = number_flag(args, "--prefetch-guesses", 0, 0, true);
+    const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 1, true);
     const auto seed = seed_flag(args);
-    if (!mode || !max_tokens || !temperature || !top_p || !context || !cache_gb || !seed) {
+    if (!mode || !max_tokens || !temperature || !top_p || !context || !cache_gb || !guesses ||
+        !prefill_chunk || !seed) {
         return std::nullopt;
     }
     auto generation_config = generate::load_generation_config(dir / "generation_config.json");
@@ -1636,6 +1639,9 @@ std::optional<Glm5NextSetup> glm5_next_setup(const std::vector<std::string>& arg
     setup.runner.max_context = static_cast<std::int64_t>(*context);
     setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
     setup.runner.shrink_cache = !has_flag(args, "--fixed-cache");
+    setup.runner.prefetch = !has_flag(args, "--no-prefetch");
+    setup.runner.prefetch_guesses = static_cast<int>(*guesses);
+    setup.runner.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
     setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
     setup.generate.stop_tokens = generation_config->stop_tokens;
     setup.generate.sampling = {.temperature = static_cast<float>(*temperature),
@@ -1648,7 +1654,8 @@ int cmd_generate_glm5_next(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
     std::vector<std::string_view> with_value(kGlm5NextWithValue.begin(), kGlm5NextWithValue.end());
     with_value.push_back("--prompt-file");
-    static constexpr std::array<std::string_view, 2> kAlone = {"--show-reasoning", "--fixed-cache"};
+    static constexpr std::array<std::string_view, 3> kAlone = {"--show-reasoning", "--fixed-cache",
+                                                               "--no-prefetch"};
     const auto positional = positional_args(args, with_value, kAlone);
     if (!positional) {
         return 2;
@@ -1714,7 +1721,8 @@ int cmd_generate_glm5_next(const std::vector<std::string>& args) {
 
 int cmd_chat_glm5_next(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 2> kAlone = {"--hide-reasoning", "--fixed-cache"};
+    static constexpr std::array<std::string_view, 3> kAlone = {"--hide-reasoning", "--fixed-cache",
+                                                               "--no-prefetch"};
     const auto positional = positional_args(args, kGlm5NextWithValue, kAlone);
     if (!positional) {
         return 2;
@@ -2818,10 +2826,11 @@ int cmd_serve_qwen4(const std::vector<std::string>& args) {
 // (server/shared/serve.hpp) and the GLM-5.3-Flash format (server/glm5_next/format.hpp).
 int cmd_serve_glm5_next(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 11> kWithValue = {
-        "--port",     "--api-key-file", "--temperature", "--top-p",   "--seed",    "--context",
-        "--cache-gb", "--checkpoints",  "--park-mb",     "--slot-gb", "--slot-dir"};
-    static constexpr std::array<std::string_view, 2> kAlone = {"--fixed-cache",
+    static constexpr std::array<std::string_view, 13> kWithValue = {
+        "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
+        "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
+        "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
+    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--fixed-cache",
                                                                "--exit-with-stdin"};
     const auto positional = positional_args(args, kWithValue, kAlone);
     if (!positional) {
@@ -2837,12 +2846,14 @@ int cmd_serve_glm5_next(const std::vector<std::string>& args) {
     const auto seed = seed_flag(args);
     const auto context = number_flag(args, "--context", serve_context(Family::Glm5Next), 1, true);
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto guesses = number_flag(args, "--prefetch-guesses", 0, 0, true);
+    const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 1, true);
     const auto port = number_flag(args, "--port", 8740, 1, true);
     const auto checkpoints = number_flag(args, "--checkpoints", 4, 0, true);
     const auto park_mb = number_flag(args, "--park-mb", 1024, 0, true);
     const auto slot_gb = number_flag(args, "--slot-gb", 8, 0, true);
-    if (!temperature || !top_p || !seed || !context || !cache_gb || !port || *port > 65535 ||
-        !checkpoints || !park_mb || !slot_gb) {
+    if (!temperature || !top_p || !seed || !context || !cache_gb || !guesses || !prefill_chunk ||
+        !port || *port > 65535 || !checkpoints || !park_mb || !slot_gb) {
         if (port && *port > 65535) {
             std::println(stderr, "error: --port is at most 65535");
         }
@@ -2852,6 +2863,9 @@ int cmd_serve_glm5_next(const std::vector<std::string>& args) {
     runner_flags.max_context = static_cast<std::int64_t>(*context);
     runner_flags.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
     runner_flags.shrink_cache = !has_flag(args, "--fixed-cache");
+    runner_flags.prefetch = !has_flag(args, "--no-prefetch");
+    runner_flags.prefetch_guesses = static_cast<int>(*guesses);
+    runner_flags.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
     runner_flags.rolling_copies = static_cast<std::size_t>(*checkpoints) + 1;
     runner_flags.host_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
 

@@ -21,6 +21,9 @@ struct RunnerOptions {
     std::int64_t max_context = 8192;
     std::uint64_t cache_bytes = 0;
     bool shrink_cache = true;
+    bool prefetch = true;
+    int prefetch_guesses = 0;
+    int prompt_pass_tokens = 0;
     std::size_t rolling_copies = 0;
     std::uint64_t host_bytes = 0;
 };

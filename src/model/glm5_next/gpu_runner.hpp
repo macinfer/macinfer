@@ -38,6 +38,12 @@ struct GpuRunnerOptions {
     bool shrink_cache = true;
     std::uint64_t cache_block_bytes = 0;
     experts::MemoryWatchConfig memory_watch{};
+    // Prefetch the next MoE layer's guessed experts while the current layer runs.
+    bool prefetch = true;
+    // Number of guesses per layer to prefetch (0: experts_per_token).
+    int prefetch_guesses = 0;
+    // Maximum tokens per batched prompt pass (0: default 128; 1: token by token).
+    int prompt_pass_tokens = 0;
 };
 
 inline constexpr std::uint64_t kCacheBlockBytes = std::uint64_t{1} << 30;

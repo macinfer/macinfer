@@ -115,6 +115,34 @@ struct Glm5NextExpertParams {
     u32 pad;
 };
 
+// One grouped (token, expert-slot) row in a batched prompt pass chunk.
+struct Glm5NextPassRow {
+    u32 token;
+    u32 product;
+};
+
+// Batched prompt pass expert gate/up and down projections.
+struct Glm5NextPassExpertParams {
+    u32 hidden;
+    u32 inter;
+    u32 rows;
+    u32 groups_per_row;
+    u32 block_rows;
+    u32 block_cols;
+    float limit;
+    u32 pad;
+};
+
+// Batched prompt pass weighted expert sum added to shared_y on the first chunk.
+struct Glm5NextPassSumParams {
+    u32 tokens;
+    u32 hidden;
+    u32 k;
+    u32 row0;
+    u32 rows;
+    u32 pad;
+};
+
 // Causal depthwise conv1d + SiLU on q, k, v packed as [q | k | v].
 struct Glm5NextConvParams {
     u32 qkv_dim;

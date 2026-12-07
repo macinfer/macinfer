@@ -542,6 +542,103 @@ kernel void glm5_next_experts_down(device const float* h [[buffer(0)]],
     }
 }
 
+// Prompt pass routed experts gate + up + clamped SwiGLU over grouped (token, expert) rows.
+kernel void glm5_next_expert_gate_up_pass(device const float4* x_all [[buffer(0)]],
+                                          device float* h_out [[buffer(1)]],
+                                          device const Glm5NextExpertProduct* products
+                                          [[buffer(2)]],
+                                          device const Glm5NextPassRow* pass_rows [[buffer(3)]],
+                                          constant Glm5NextPassExpertParams& p [[buffer(4)]],
+                                          uint group [[threadgroup_position_in_grid]],
+                                          uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    const uint row_idx = group / p.groups_per_row;
+    const uint row = (group % p.groups_per_row) * kGlm5RowsPerGroup + simdgroup;
+    if (row_idx >= p.rows || row >= p.inter) {
+        return;
+    }
+    const Glm5NextPassRow r = pass_rows[row_idx];
+    const Glm5NextExpertProduct e = products[r.product];
+    const uint quads = p.hidden / 4;
+    const uint quads_per_block = p.block_cols / 4;
+    const uint scale_cols = (p.hidden + p.block_cols - 1) / p.block_cols;
+    device const float4* x = x_all + ulong(r.token) * quads;
+    device const uchar4* g = reinterpret_cast<device const uchar4*>(e.gate) + ulong(row) * quads;
+    device const uchar4* u = reinterpret_cast<device const uchar4*>(e.up) + ulong(row) * quads;
+    device const float* gs = e.gate_scales + (row / p.block_rows) * scale_cols;
+    device const float* us = e.up_scales + (row / p.block_rows) * scale_cols;
+    float g_sum = 0.0f;
+    float u_sum = 0.0f;
+    for (uint q = lane; q < quads; q += 32) {
+        const float4 xv = x[q];
+        const uint b = q / quads_per_block;
+        g_sum += metal::dot(glm5_e4m3x4(g[q]) * gs[b], xv);
+        u_sum += metal::dot(glm5_e4m3x4(u[q]) * us[b], xv);
+    }
+    g_sum = metal::simd_sum(g_sum);
+    u_sum = metal::simd_sum(u_sum);
+    if (lane == 0) {
+        h_out[ulong(row_idx) * p.inter + row] = glm5_clamped_swiglu(g_sum, u_sum, p.limit);
+    }
+}
+
+// Prompt pass routed experts down_proj over grouped (token, expert) rows.
+kernel void glm5_next_expert_down_pass(device const float4* h_all [[buffer(0)]],
+                                       device float* ed_out [[buffer(1)]],
+                                       device const Glm5NextExpertProduct* products [[buffer(2)]],
+                                       device const Glm5NextPassRow* pass_rows [[buffer(3)]],
+                                       constant Glm5NextPassExpertParams& p [[buffer(4)]],
+                                       uint group [[threadgroup_position_in_grid]],
+                                       uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint row_idx = group / p.groups_per_row;
+    const uint row = (group % p.groups_per_row) * kGlm5RowsPerGroup + simdgroup;
+    if (row_idx >= p.rows || row >= p.hidden) {
+        return;
+    }
+    const Glm5NextPassRow r = pass_rows[row_idx];
+    const Glm5NextExpertProduct e = products[r.product];
+    const uint quads = p.inter / 4;
+    const uint quads_per_block = p.block_cols / 4;
+    const uint scale_cols = (p.inter + p.block_cols - 1) / p.block_cols;
+    device const float4* h = h_all + ulong(row_idx) * quads;
+    device const uchar4* d = reinterpret_cast<device const uchar4*>(e.down) + ulong(row) * quads;
+    device const float* ds = e.down_scales + (row / p.block_rows) * scale_cols;
+    float sum = 0.0f;
+    for (uint q = lane; q < quads; q += 32) {
+        sum += metal::dot(glm5_e4m3x4(d[q]) * ds[q / quads_per_block], h[q]);
+    }
+    sum = metal::simd_sum(sum);
+    if (lane == 0) {
+        ed_out[ulong(row_idx) * p.hidden + row] = sum;
+    }
+}
+
+// Prompt pass weighted expert sum: accumulates chunk rows into block_out[tok][d] in router order.
+kernel void glm5_next_expert_sum_pass(device const uint* erow [[buffer(0)]],
+                                      device const float* weights [[buffer(1)]],
+                                      device const float* ed [[buffer(2)]],
+                                      device const float* shared_y [[buffer(3)]],
+                                      device float* out [[buffer(4)]],
+                                      constant Glm5NextPassSumParams& p [[buffer(5)]],
+                                      uint i [[thread_position_in_grid]]) {
+    const uint total_elems = p.tokens * p.hidden;
+    if (i >= total_elems) {
+        return;
+    }
+    const uint tok = i / p.hidden;
+    const uint d = i % p.hidden;
+    float acc = p.row0 == 0 ? shared_y[i] : out[i];
+    const uint base = tok * p.k;
+    for (uint j = 0; j < p.k; ++j) {
+        const uint r = erow[base + j];
+        if (r >= p.row0 && r < p.row0 + p.rows) {
+            acc += weights[base + j] * ed[ulong(r - p.row0) * p.hidden + d];
+        }
+    }
+    out[i] = acc;
+}
+
 // Depthwise causal conv1d + SiLU over [q_raw | k_raw | v_raw], updating the ring state.
 kernel void glm5_next_conv_step(device const float* q_raw [[buffer(0)]],
                                 device const float* k_raw [[buffer(1)]],

@@ -125,7 +125,7 @@ Result<Glm5NextTurn> Glm5NextConversation::say(std::string_view text, const Sess
             return false;
         }
         send(*step);
-        return !step->done && !(stop && stop());
+        return !(stop && stop());
     };
 
     auto gen = generate(model_, result.fed, step_opts, on_token);

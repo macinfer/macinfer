@@ -15,6 +15,7 @@
 #include "core/metallib_path.hpp"
 #include "core/quant.hpp"
 #include "core/safetensors.hpp"
+#include "experts/token_groups.hpp"
 #include "kernels/glm5_next_params.h"
 #include "metal/command_queue.hpp"
 #include "metal/device.hpp"
@@ -22,6 +23,7 @@
 #include "metal/foundation.hpp"
 #include "metal/pipeline_cache.hpp"
 #include "metal/residency.hpp"
+#include "metal/timestamps.hpp"
 #include "model/glm5_next/weights.hpp"
 #include "model/tensor_store.hpp"
 
@@ -39,6 +41,8 @@ constexpr std::uint64_t kArenaChunk = std::uint64_t{1} << 30;
 constexpr std::uint64_t kMargin = std::uint64_t{2} << 30;
 constexpr std::size_t kWideRows = 1024;
 constexpr std::size_t kFp8Block = 128;
+constexpr int kDefaultPromptPassTokens = 128;
+constexpr std::size_t kMinPassScratchRows = 512;
 constexpr std::chrono::seconds kWaitTimeout{30};
 
 std::uint32_t u32(std::size_t v) {
@@ -149,6 +153,9 @@ struct GpuRunner::Impl {
     std::array<std::uint64_t, kExpertParts.size()> expert_offsets{};
     std::optional<experts::CacheWatch> cache_watch;
     std::size_t min_cache_slots = 0;
+    bool use_prefetch = false;
+    std::size_t max_pass_tokens = 1;
+    std::size_t pass_scratch_rows = 0;
 
     // Scratch buffers for one token.
     MTL::Buffer* streams_a = nullptr;
@@ -163,11 +170,31 @@ struct GpuRunner::Impl {
     std::array<MTL::Buffer*, 7> scratch{};
     MTL::Buffer* experts_picked = nullptr;
     MTL::Buffer* expert_weights = nullptr;
+    MTL::Buffer* guessed_picked = nullptr;
+    MTL::Buffer* guessed_weights = nullptr;
     MTL::Buffer* products_buf = nullptr;
     MTL::Buffer* logits = nullptr;
     MTL::Buffer* zeros = nullptr;
 
+    // Scratch buffers for batched prompt prefill (allocated when max_pass_tokens > 1).
+    MTL::Buffer* pass_streams_a = nullptr;
+    MTL::Buffer* pass_streams_b = nullptr;
+    MTL::Buffer* pass_normed = nullptr;
+    MTL::Buffer* pass_shared_y = nullptr;
+    MTL::Buffer* pass_block_out = nullptr;
+    MTL::Buffer* pass_hc_post = nullptr;
+    MTL::Buffer* pass_hc_comb = nullptr;
+    MTL::Buffer* pass_ids = nullptr;
+    MTL::Buffer* pass_weights = nullptr;
+    MTL::Buffer* pass_erow = nullptr;
+    MTL::Buffer* pass_rows = nullptr;
+    MTL::Buffer* pass_products = nullptr;
+    MTL::Buffer* pass_eh = nullptr;
+    MTL::Buffer* pass_ed = nullptr;
+
     std::vector<int> picked;
+    std::vector<int> guesses;
+    std::vector<std::pair<std::uint64_t, double>> allowed_submits;
     std::int64_t position = 0;
     DecodeProfile profile;
     metal::QueueStats profile_start;
@@ -313,7 +340,8 @@ struct GpuRunner::Impl {
         step(e, "glm5_next_layer_norm", {x, weight, bias, out, param(p)}, 1, kThreads);
     }
 
-    void encode_hc_pre(Encoder* e, const GpuHc& hc, MTL::Buffer* cur_streams) {
+    void encode_hc_pre(Encoder* e, const GpuHc& hc, Address cur_streams, Address collapsed_out,
+                       Address post_out, Address comb_out) {
         const std::size_t mixes = hc.fn.rows;
         const Glm5NextHcPreParams p{
             .dim = u32(config.hidden_size),
@@ -323,40 +351,40 @@ struct GpuRunner::Impl {
             .norm_eps = config.rms_norm_eps,
             .hc_eps = config.hc_eps,
         };
-        step(e, "glm5_next_hc_mixes", {addr(cur_streams), hc.fn.address, addr(hc_mixes), param(p)},
-             mixes, kThreads);
+        step(e, "glm5_next_hc_mixes", {cur_streams, hc.fn.address, addr(hc_mixes), param(p)}, mixes,
+             kThreads);
         step(e, "glm5_next_hc_pre",
-             {addr(cur_streams), addr(hc_mixes), hc.scale, hc.base, addr(collapsed),
-              addr(hc_post_buf), addr(hc_comb_buf), param(p)},
+             {cur_streams, addr(hc_mixes), hc.scale, hc.base, collapsed_out, post_out, comb_out,
+              param(p)},
              1, kThreads);
     }
 
-    void encode_hc_post(Encoder* e, MTL::Buffer* layer_out, MTL::Buffer* cur_streams,
-                        MTL::Buffer* next_streams) {
+    void encode_hc_post(Encoder* e, Address layer_out, Address cur_streams, Address post_in,
+                        Address comb_in, Address next_streams) {
         const Glm5NextHcPostParams p{.dim = u32(config.hidden_size), .hc = u32(config.hc_mult)};
         elementwise(e, "glm5_next_hc_post",
-                    {addr(layer_out), addr(cur_streams), addr(hc_post_buf), addr(hc_comb_buf),
-                     addr(next_streams), param(p)},
+                    {layer_out, cur_streams, post_in, comb_in, next_streams, param(p)},
                     sz(config.stream_size()));
     }
 
-    void encode_kda(Encoder* e, const GpuLayer& g) {
+    void encode_kda(Encoder* e, const GpuLayer& g, std::int64_t pos, Address normed_in,
+                    Address out_addr) {
         const auto& c = config;
         const std::size_t qkv = sz(c.qkv_dim());
         const std::size_t channels = 3 * qkv;
-        matvec(e, g.q_proj, addr(normed), addr(scratch[0]), false);
-        matvec(e, g.k_proj, addr(normed), addr(scratch[1]), false);
-        matvec(e, g.v_proj, addr(normed), addr(scratch[2]), false);
-        matvec(e, g.f_a_proj, addr(normed), addr(scratch[3]), false);
-        matvec(e, g.b_proj, addr(normed), addr(scratch[4]), false);
-        matvec(e, g.g_a_proj, addr(normed), addr(scratch[5]), true);
+        matvec(e, g.q_proj, normed_in, addr(scratch[0]), false);
+        matvec(e, g.k_proj, normed_in, addr(scratch[1]), false);
+        matvec(e, g.v_proj, normed_in, addr(scratch[2]), false);
+        matvec(e, g.f_a_proj, normed_in, addr(scratch[3]), false);
+        matvec(e, g.b_proj, normed_in, addr(scratch[4]), false);
+        matvec(e, g.g_a_proj, normed_in, addr(scratch[5]), true);
 
         const std::size_t rows = sz(c.linear_conv_kernel - 1);
         const Glm5NextConvParams cp{
             .qkv_dim = u32(qkv),
             .taps = u32(c.linear_conv_kernel),
             .state_rows = u32(rows),
-            .head = u32(static_cast<std::size_t>(position) % rows),
+            .head = u32(static_cast<std::size_t>(pos) % rows),
         };
         elementwise(e, "glm5_next_conv_step",
                     {addr(scratch[0]), addr(scratch[1]), addr(scratch[2]), addr(g.conv_state),
@@ -377,10 +405,11 @@ struct GpuRunner::Impl {
              {addr(scratch[6]), addr(scratch[0]), addr(scratch[4]), addr(scratch[1]), g.a_log,
               g.dt_bias, g.o_norm, addr(g.kda_state), addr(scratch[2]), param(kp)},
              sz(c.linear_num_heads), sz(c.linear_head_dim) * MACINFER_GLM5_NEXT_KDA_PARTS);
-        matvec(e, g.o_proj, addr(scratch[2]), addr(block_out));
+        matvec(e, g.o_proj, addr(scratch[2]), out_addr);
     }
 
-    void encode_dsa(Encoder* e, const GpuLayer& g) {
+    void encode_dsa(Encoder* e, const GpuLayer& g, std::int64_t pos, Address normed_in,
+                    Address out_addr) {
         const auto& c = config;
         const std::size_t q_lora = sz(c.q_lora_rank);
         const std::size_t kv_lora = sz(c.kv_lora_rank);
@@ -392,14 +421,14 @@ struct GpuRunner::Impl {
         const std::size_t kpool = sz(c.index_kpool);
 
         // q_resid -> scratch[0], kv_latent -> scratch[1]
-        matvec_fp8(e, g.dsa_q_a, addr(normed), addr(scratch[0]), false);
-        matvec_fp8(e, g.dsa_kv_a, addr(normed), addr(scratch[1]), true);
+        matvec_fp8(e, g.dsa_q_a, normed_in, addr(scratch[0]), false);
+        matvec_fp8(e, g.dsa_kv_a, normed_in, addr(scratch[1]), true);
         rms_norm(e, addr(scratch[0]), g.q_a_layernorm, addr(scratch[0]), q_lora, c.rms_norm_eps);
         rms_norm(e, addr(scratch[1]), g.kv_a_layernorm, addr(scratch[1]), kv_lora, c.rms_norm_eps);
 
         const Glm5NextStoreLatentParams slp{
             .kv_lora_rank = u32(kv_lora),
-            .position = u32(static_cast<std::size_t>(position)),
+            .position = u32(static_cast<std::size_t>(pos)),
         };
         elementwise(e, "glm5_next_store_latent", {addr(scratch[1]), addr(g.c_cache), param(slp)},
                     kv_lora);
@@ -407,9 +436,9 @@ struct GpuRunner::Impl {
         // q -> scratch[2], indexer projections -> scratch[4], scratch[5], scratch[6], scratch[1]
         matvec_fp8(e, g.dsa_q_b, addr(scratch[0]), addr(scratch[2]), false);
         matvec(e, g.idx_wq_b, addr(scratch[0]), addr(scratch[4]), false);
-        matvec(e, g.idx_wk, addr(normed), addr(scratch[5]), false);
-        matvec(e, g.idx_weights_proj, addr(normed), addr(scratch[6]), false);
-        matvec(e, g.idx_compress_gate, addr(normed), addr(scratch[1]), true);
+        matvec(e, g.idx_wk, normed_in, addr(scratch[5]), false);
+        matvec(e, g.idx_weights_proj, normed_in, addr(scratch[6]), false);
+        matvec(e, g.idx_compress_gate, normed_in, addr(scratch[1]), true);
 
         // Absorb W_k into q -> scratch[3]
         const Glm5NextMlaParams mp{
@@ -426,13 +455,13 @@ struct GpuRunner::Impl {
                    idx_dim, 1e-6f);
         const Glm5NextStoreOpenParams sop{
             .dim = u32(idx_dim),
-            .slot = u32(static_cast<std::size_t>(position) % kpool),
+            .slot = u32(static_cast<std::size_t>(pos) % kpool),
         };
         elementwise(
             e, "glm5_next_indexer_store_open",
             {addr(scratch[5]), addr(scratch[1]), addr(g.open_k), addr(g.open_gate), param(sop)},
             idx_dim);
-        const std::size_t len = static_cast<std::size_t>(position) + 1;
+        const std::size_t len = static_cast<std::size_t>(pos) + 1;
         const std::size_t finished_groups = len / kpool;
         if (len % kpool == 0) {
             const Glm5NextCompressGroupParams cgp{
@@ -466,7 +495,7 @@ struct GpuRunner::Impl {
             .groups = u32(finished_groups),
             .pick = u32(sz(c.index_groups())),
             .kpool = u32(kpool),
-            .position = u32(static_cast<std::size_t>(position)),
+            .position = u32(static_cast<std::size_t>(pos)),
             .always_select_tail = c.index_kpool_always_select_tail ? 1u : 0u,
             .pad = 0,
         };
@@ -484,11 +513,11 @@ struct GpuRunner::Impl {
              {addr(scratch[3]), addr(g.c_cache), addr(g.positions), addr(scratch[0]), param(ap)},
              heads, MACINFER_GLM5_NEXT_ATTN_SIMDGROUPS * 32);
 
-        // Expand V -> scratch[2], then o_proj -> block_out
+        // Expand V -> scratch[2], then o_proj -> out_addr
         step(e, "glm5_next_mla_expand_v",
              {g.dsa_kv_b.address, addr(scratch[0]), addr(scratch[2]), param(mp)},
              groups_of(heads * v_dim, kRowsPerGroup), kThreads);
-        matvec_fp8(e, g.dsa_o, addr(scratch[2]), addr(block_out));
+        matvec_fp8(e, g.dsa_o, addr(scratch[2]), out_addr);
     }
 
     void encode_fp8_mlp(Encoder* e, const GpuFp8Matrix& gate, const GpuFp8Matrix& up,
@@ -529,7 +558,13 @@ struct GpuRunner::Impl {
             return forward_error(made_residency);
         }
         residency.emplace(std::move(*made_residency));
-        auto made_params = metal::ParamArena::create(*device, 1 << 20, "glm5_next params");
+        const int configured_pass =
+            options.prompt_pass_tokens > 0 ? options.prompt_pass_tokens : kDefaultPromptPassTokens;
+        max_pass_tokens = static_cast<std::size_t>(
+            std::min<std::int64_t>(options.max_context, std::max(1, configured_pass)));
+        pass_scratch_rows = std::max(kMinPassScratchRows, max_pass_tokens);
+        const std::size_t param_bytes = std::max<std::size_t>(4u << 20, max_pass_tokens * 32768u);
+        auto made_params = metal::ParamArena::create(*device, param_bytes, "glm5_next params");
         if (!made_params) {
             return forward_error(made_params);
         }
@@ -825,6 +860,16 @@ struct GpuRunner::Impl {
             !s) {
             return s;
         }
+        if (auto s = alloc(guessed_picked, sz(c.experts_per_token) * sizeof(std::uint32_t),
+                           "glm5_next guessed_picked");
+            !s) {
+            return s;
+        }
+        if (auto s = alloc(guessed_weights, sz(c.experts_per_token) * sizeof(float),
+                           "glm5_next guessed_weights");
+            !s) {
+            return s;
+        }
         if (auto s = alloc(products_buf, sz(c.experts_per_token) * sizeof(Glm5NextExpertProduct),
                            "glm5_next products");
             !s) {
@@ -835,6 +880,67 @@ struct GpuRunner::Impl {
         }
         if (auto s = alloc(zeros, 64, "glm5_next zeros"); !s) {
             return s;
+        }
+        if (max_pass_tokens > 1) {
+            const std::size_t T = max_pass_tokens;
+            const std::size_t k = sz(c.experts_per_token);
+            const std::size_t inter = sz(c.moe_intermediate_size);
+            if (auto s = alloc(pass_streams_a, T * width * sizeof(float), "glm5_next pass_a"); !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_streams_b, T * width * sizeof(float), "glm5_next pass_b"); !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_normed, T * hidden * sizeof(float), "glm5_next pass_normed");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_shared_y, T * hidden * sizeof(float), "glm5_next pass_shared");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_block_out, T * hidden * sizeof(float), "glm5_next pass_out");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_hc_post, T * hc * sizeof(float), "glm5_next pass_hc_post");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_hc_comb, T * hc * hc * sizeof(float), "glm5_next pass_hc_comb");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_ids, T * k * sizeof(std::uint32_t), "glm5_next pass_ids"); !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_weights, T * k * sizeof(float), "glm5_next pass_weights"); !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_erow, T * k * sizeof(std::uint32_t), "glm5_next pass_erow");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_rows, pass_scratch_rows * sizeof(Glm5NextPassRow),
+                               "glm5_next pass_rows");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_products, sz(c.num_experts) * sizeof(Glm5NextExpertProduct),
+                               "glm5_next pass_products");
+                !s) {
+                return s;
+            }
+            if (auto s =
+                    alloc(pass_eh, pass_scratch_rows * inter * sizeof(float), "glm5_next pass_eh");
+                !s) {
+                return s;
+            }
+            if (auto s =
+                    alloc(pass_ed, pass_scratch_rows * hidden * sizeof(float), "glm5_next pass_ed");
+                !s) {
+                return s;
+            }
         }
         picked.resize(sz(c.experts_per_token));
         return {};
@@ -864,8 +970,15 @@ struct GpuRunner::Impl {
             budget = set > used ? set - used : 0;
         }
         budget = std::min(budget, all);
+        const std::size_t step_slots = sz(config.experts_per_token);
+        const std::uint64_t slot_size = index->slot_size();
+        const std::size_t est_slots =
+            slot_size > 0 ? static_cast<std::size_t>(budget / slot_size) : 0;
+        use_prefetch = options.prefetch && est_slots >= 3 * step_slots;
+
         experts::StoreConfig store_config;
         store_config.pool_bytes = budget;
+        store_config.prefetch_reserve = use_prefetch ? config.experts_per_token : 0;
         store_config.max_buffer_bytes = device->info().max_buffer_length / 2;
         store_config.block_bytes =
             options.cache_block_bytes > 0 ? options.cache_block_bytes : kCacheBlockBytes;
@@ -874,7 +987,6 @@ struct GpuRunner::Impl {
             return forward_error(opened);
         }
         store = std::move(*opened);
-        const std::size_t step_slots = sz(config.experts_per_token);
         if (store->pool().num_slots() < 2 * step_slots) {
             return fail(ErrorCode::OutOfMemory, "{} expert slots cannot hold two steps' experts",
                         store->pool().num_slots());
@@ -882,6 +994,80 @@ struct GpuRunner::Impl {
         min_cache_slots =
             std::max(kMinCacheBlocks * store->pool().slots_per_buffer(), 2 * step_slots);
         return {};
+    }
+
+    int next_moe_layer(int after) const {
+        for (int l = after + 1; l < config.num_layers; ++l) {
+            if (config.is_moe(l)) {
+                return l;
+            }
+        }
+        return -1;
+    }
+
+    Glm5NextExpertProduct expert_product(int slot) const {
+        const Address base = store->pool().gpu_address(slot);
+        return {
+            .gate = base + expert_offsets[0],
+            .gate_scales = base + expert_offsets[1],
+            .up = base + expert_offsets[2],
+            .up_scales = base + expert_offsets[3],
+            .down = base + expert_offsets[4],
+            .down_scales = base + expert_offsets[5],
+        };
+    }
+
+    double take_launch_seconds(const std::vector<metal::GpuTiming>& timings) {
+        double launch = 0;
+        for (const metal::GpuTiming& timing : timings) {
+            const auto it = std::ranges::find(allowed_submits, timing.value,
+                                              &std::pair<std::uint64_t, double>::first);
+            if (it != allowed_submits.end()) {
+                launch += std::max(0.0, timing.gpu_start_s - it->second);
+            }
+        }
+        if (!timings.empty()) {
+            std::erase_if(allowed_submits, [&](const auto& allowed) {
+                return allowed.first <= timings.back().value;
+            });
+        }
+        return launch;
+    }
+
+    void observe_memory(double seconds, double launch, bool in_prompt) {
+        if (!cache_watch) {
+            return;
+        }
+        cache_watch->observe(seconds, launch, position, in_prompt,
+                             [&]() -> std::optional<experts::CacheWatch::Freed> {
+                                 auto freed =
+                                     store->shrink(queue->completed_value(), min_cache_slots);
+                                 if (!freed) {
+                                     return std::nullopt;
+                                 }
+                                 return experts::CacheWatch::Freed{
+                                     .bytes = *freed, .cache_bytes = store->pool().live_bytes()};
+                             });
+    }
+
+    void embed_tokens(std::span<const std::int32_t> tokens, float* dst) const {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t hc = sz(config.hc_mult);
+        const std::size_t width = sz(config.stream_size());
+        const auto& embed = model_store->weights().embed;
+        for (std::size_t t = 0; t < tokens.size(); ++t) {
+            const std::uint8_t* src =
+                embed.bytes.data() + static_cast<std::size_t>(tokens[t]) * hidden * 2;
+            float* row = dst + t * width;
+            for (std::size_t i = 0; i < hidden; ++i) {
+                std::uint16_t raw = 0;
+                std::memcpy(&raw, src + i * 2, 2);
+                const float value = bf16_to_float(raw);
+                for (std::size_t s = 0; s < hc; ++s) {
+                    row[s * hidden + i] = value;
+                }
+            }
+        }
     }
 
     Result<std::span<const float>> decode(std::int32_t token) {
@@ -895,20 +1081,9 @@ struct GpuRunner::Impl {
         }
 
         const auto wall_start = std::chrono::steady_clock::now();
-        // Embed token and broadcast across hc_mult streams.
         const std::size_t hidden = sz(config.hidden_size);
         const std::size_t hc = sz(config.hc_mult);
-        const auto& embed = model_store->weights().embed;
-        const std::uint8_t* src = embed.bytes.data() + static_cast<std::size_t>(token) * hidden * 2;
-        float* dst = static_cast<float*>(streams_a->contents());
-        for (std::size_t i = 0; i < hidden; ++i) {
-            std::uint16_t raw = 0;
-            std::memcpy(&raw, src + i * 2, 2);
-            const float value = bf16_to_float(raw);
-            for (std::size_t s = 0; s < hc; ++s) {
-                dst[s * hidden + i] = value;
-            }
-        }
+        embed_tokens(std::span(&token, 1), static_cast<float*>(streams_a->contents()));
 
         MTL::Buffer* cur = streams_a;
         MTL::Buffer* next = streams_b;
@@ -919,36 +1094,41 @@ struct GpuRunner::Impl {
             return forward_error(list);
         }
         Encoder* enc = list->compute();
+        double launch_seconds = 0;
 
         for (int l = 0; l < config.num_layers; ++l) {
             const GpuLayer& g = layers[sz(l)];
 
             // Attention block
-            encode_hc_pre(enc, g.attn_hc, cur);
+            encode_hc_pre(enc, g.attn_hc, addr(cur), addr(collapsed), addr(hc_post_buf),
+                          addr(hc_comb_buf));
             rms_norm(enc, addr(collapsed), g.input_layernorm, addr(normed), hidden,
                      config.rms_norm_eps);
             if (config.attention_kind(l) == AttentionKind::Kda) {
-                encode_kda(enc, g);
+                encode_kda(enc, g, position, addr(normed), addr(block_out));
             } else {
-                encode_dsa(enc, g);
+                encode_dsa(enc, g, position, addr(normed), addr(block_out));
             }
-            encode_hc_post(enc, block_out, cur, next);
+            encode_hc_post(enc, addr(block_out), addr(cur), addr(hc_post_buf), addr(hc_comb_buf),
+                           addr(next));
             std::swap(cur, next);
 
             // Feed-forward block
-            encode_hc_pre(enc, g.ffn_hc, cur);
+            encode_hc_pre(enc, g.ffn_hc, addr(cur), addr(collapsed), addr(hc_post_buf),
+                          addr(hc_comb_buf));
             rms_norm(enc, addr(collapsed), g.post_attention_layernorm, addr(normed), hidden,
                      config.rms_norm_eps);
 
             if (!config.is_moe(l)) {
                 encode_fp8_mlp(enc, g.dense_gate, g.dense_up, g.dense_down, addr(normed),
                                addr(block_out));
-                encode_hc_post(enc, block_out, cur, next);
+                encode_hc_post(enc, addr(block_out), addr(cur), addr(hc_post_buf),
+                               addr(hc_comb_buf), addr(next));
                 std::swap(cur, next);
                 continue;
             }
 
-            // MoE: shared expert + router
+            // MoE: shared expert + router (+ optional guess router for the next MoE layer).
             encode_fp8_mlp(enc, g.shared_gate, g.shared_up, g.shared_down, addr(normed),
                            addr(shared_y));
             matvec(enc, g.router, addr(normed), addr(scratch[1]));
@@ -965,8 +1145,19 @@ struct GpuRunner::Impl {
                   param(rp)},
                  1, MACINFER_GLM5_NEXT_ROUTER_THREADS);
 
+            const int next_moe = use_prefetch ? next_moe_layer(l) : -1;
+            if (next_moe >= 0) {
+                const GpuLayer& ng = layers[sz(next_moe)];
+                matvec(enc, ng.router, addr(normed), addr(scratch[1]));
+                step(enc, "glm5_next_router",
+                     {addr(scratch[1]), ng.router_bias, addr(guessed_picked), addr(guessed_weights),
+                      param(rp)},
+                     1, MACINFER_GLM5_NEXT_ROUTER_THREADS);
+            }
+
             // Submit up to router and wait for picked experts.
             const std::uint64_t router_val = queue->submit(*list);
+            allowed_submits.emplace_back(router_val, metal::host_time_seconds());
             profile.submits += 1;
             const auto wait_start = std::chrono::steady_clock::now();
             if (!queue->wait(router_val, kWaitTimeout)) {
@@ -975,35 +1166,46 @@ struct GpuRunner::Impl {
             profile.gpu_wait_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start)
                     .count();
-            (void)queue->drain_timings_through(router_val);
+            launch_seconds += take_launch_seconds(queue->drain_timings_through(router_val));
 
             const auto* picked_u32 = static_cast<const std::uint32_t*>(experts_picked->contents());
             for (std::size_t k = 0; k < picked.size(); ++k) {
                 picked[k] = static_cast<int>(picked_u32[k]);
             }
+            guesses.clear();
+            if (next_moe >= 0) {
+                const auto* g_u32 = static_cast<const std::uint32_t*>(guessed_picked->contents());
+                const int gcount = options.prefetch_guesses > 0 ? std::min(options.prefetch_guesses,
+                                                                           config.experts_per_token)
+                                                                : config.experts_per_token;
+                guesses.assign(g_u32, g_u32 + gcount);
+            }
 
             const std::uint64_t next_submit = queue->last_submitted_value() + 1;
             experts::AcquireInfo acq_info;
-            auto slots = store->acquire(g.expert_layer_idx, picked, next_submit,
-                                        queue->completed_value(), &acq_info);
-            if (!slots) {
-                return forward_error(slots);
+            auto acquisition = store->begin_acquire(g.expert_layer_idx, picked, next_submit,
+                                                    queue->completed_value(), &acq_info);
+            if (!acquisition) {
+                return forward_error(acquisition);
             }
-            profile.expert_wait_seconds += acq_info.wait_seconds;
+            // Start reading next MoE layer's guesses behind this layer's real reads.
+            if (next_moe >= 0 && !guesses.empty()) {
+                store->prefetch(layers[sz(next_moe)].expert_layer_idx, guesses,
+                                queue->completed_value());
+            }
+            while (!acquisition->done()) {
+                double waited = 0;
+                if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
+                    return forward_error(ready);
+                }
+                profile.expert_wait_seconds += waited;
+            }
             profile.expert_hits += static_cast<std::uint64_t>(acq_info.hits);
             profile.expert_misses += static_cast<std::uint64_t>(acq_info.misses);
 
             auto* prods = static_cast<Glm5NextExpertProduct*>(products_buf->contents());
-            for (std::size_t k = 0; k < slots->size(); ++k) {
-                const Address base = store->pool().gpu_address((*slots)[k]);
-                prods[k] = {
-                    .gate = base + expert_offsets[0],
-                    .gate_scales = base + expert_offsets[1],
-                    .up = base + expert_offsets[2],
-                    .up_scales = base + expert_offsets[3],
-                    .down = base + expert_offsets[4],
-                    .down_scales = base + expert_offsets[5],
-                };
+            for (std::size_t k = 0; k < acquisition->slots.size(); ++k) {
+                prods[k] = expert_product(acquisition->slots[k]);
             }
 
             params->reset();
@@ -1033,7 +1235,8 @@ struct GpuRunner::Impl {
                  {addr(scratch[0]), addr(expert_weights), addr(shared_y), addr(block_out),
                   addr(products_buf), param(ep)},
                  groups_of(hidden, kRowsPerGroup), kThreads);
-            encode_hc_post(enc, block_out, cur, next);
+            encode_hc_post(enc, addr(block_out), addr(cur), addr(hc_post_buf), addr(hc_comb_buf),
+                           addr(next));
             std::swap(cur, next);
         }
 
@@ -1044,6 +1247,7 @@ struct GpuRunner::Impl {
         matvec(enc, lm_head, addr(normed), addr(logits));
 
         const std::uint64_t done_val = queue->submit(*list);
+        allowed_submits.emplace_back(done_val, metal::host_time_seconds());
         profile.submits += 1;
         const auto wait_start = std::chrono::steady_clock::now();
         if (!queue->wait(done_val, kWaitTimeout)) {
@@ -1051,10 +1255,308 @@ struct GpuRunner::Impl {
         }
         profile.gpu_wait_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
-        (void)queue->drain_timings_through(done_val);
+        launch_seconds += take_launch_seconds(queue->drain_timings_through(done_val));
 
+        store->end_token();
         position += 1;
         profile.tokens += 1;
+        const double token_wall =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
+        profile.wall_seconds += token_wall;
+        observe_memory(token_wall, launch_seconds, false);
+        return std::span<const float>(static_cast<const float*>(logits->contents()),
+                                      sz(config.vocab_size));
+    }
+
+    Result<std::span<const float>> run_pass(std::span<const std::int32_t> tokens) {
+        const std::size_t T = tokens.size();
+        for (const std::int32_t token : tokens) {
+            if (token < 0 || token >= config.vocab_size) {
+                return fail(ErrorCode::InvalidArgument, "token {} is out of range [0, {})", token,
+                            config.vocab_size);
+            }
+        }
+        if (position + static_cast<std::int64_t>(T) > options.max_context) {
+            return fail(ErrorCode::InvalidArgument, "positions {} to {} reach past max_context {}",
+                        position, position + static_cast<std::int64_t>(T) - 1, options.max_context);
+        }
+
+        const auto wall_start = std::chrono::steady_clock::now();
+        const std::int64_t base_pos = position;
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t hc = sz(config.hc_mult);
+        const std::size_t width = sz(config.stream_size());
+        const std::size_t k_count = sz(config.experts_per_token);
+        const std::size_t inter = sz(config.moe_intermediate_size);
+
+        embed_tokens(tokens, static_cast<float*>(pass_streams_a->contents()));
+
+        MTL::Buffer* cur = pass_streams_a;
+        MTL::Buffer* next = pass_streams_b;
+        std::vector<std::int32_t> ids_i32(T * k_count);
+        std::vector<int> wanted;
+        std::vector<int> next_wanted;
+
+        const Glm5NextRouterParams rp{
+            .experts = u32(config.num_experts),
+            .top_k = u32(config.experts_per_token),
+            .n_group = u32(config.n_group),
+            .topk_group = u32(config.topk_group),
+            .norm_topk_prob = config.norm_topk_prob ? 1u : 0u,
+            .routed_scaling_factor = config.routed_scaling_factor,
+        };
+        const Glm5NextHcPostParams hp{.dim = u32(hidden), .hc = u32(hc)};
+
+        for (int l = 0; l < config.num_layers; ++l) {
+            const auto layer_start = std::chrono::steady_clock::now();
+            double layer_launch = 0;
+            const GpuLayer& g = layers[sz(l)];
+            const bool last_layer = l + 1 == config.num_layers;
+
+            params->reset();
+            auto list = queue->begin("glm5_next prompt layer");
+            if (!list) {
+                return forward_error(list);
+            }
+            Encoder* enc = list->compute();
+
+            for (std::size_t t = 0; t < T; ++t) {
+                const std::int64_t pos = base_pos + static_cast<std::int64_t>(t);
+                const Address cur_t = addr(cur, t * width);
+                const Address next_t = addr(next, t * width);
+                const Address normed_t = addr(pass_normed, t * hidden);
+                const Address post_t = addr(pass_hc_post, t * hc);
+                const Address comb_t = addr(pass_hc_comb, t * hc * hc);
+
+                // Attention block: cur_t -> next_t
+                encode_hc_pre(enc, g.attn_hc, cur_t, addr(collapsed), addr(hc_post_buf),
+                              addr(hc_comb_buf));
+                rms_norm(enc, addr(collapsed), g.input_layernorm, normed_t, hidden,
+                         config.rms_norm_eps);
+                if (config.attention_kind(l) == AttentionKind::Kda) {
+                    encode_kda(enc, g, pos, normed_t, addr(block_out));
+                } else {
+                    encode_dsa(enc, g, pos, normed_t, addr(block_out));
+                }
+                encode_hc_post(enc, addr(block_out), cur_t, addr(hc_post_buf), addr(hc_comb_buf),
+                               next_t);
+
+                // FFN pre-step: next_t -> normed_t, saving hc_post and hc_comb for this token.
+                encode_hc_pre(enc, g.ffn_hc, next_t, addr(collapsed), post_t, comb_t);
+                rms_norm(enc, addr(collapsed), g.post_attention_layernorm, normed_t, hidden,
+                         config.rms_norm_eps);
+
+                if (!config.is_moe(l)) {
+                    encode_fp8_mlp(enc, g.dense_gate, g.dense_up, g.dense_down, normed_t,
+                                   addr(block_out));
+                    encode_hc_post(enc, addr(block_out), next_t, post_t, comb_t, cur_t);
+                } else {
+                    encode_fp8_mlp(enc, g.shared_gate, g.shared_up, g.shared_down, normed_t,
+                                   addr(pass_shared_y, t * hidden));
+                    matvec(enc, g.router, normed_t, addr(scratch[1]));
+                    const Address ids_t =
+                        pass_ids->gpuAddress() + t * k_count * sizeof(std::uint32_t);
+                    const Address wts_t = addr(pass_weights, t * k_count);
+                    step(enc, "glm5_next_router",
+                         {addr(scratch[1]), g.router_bias, ids_t, wts_t, param(rp)}, 1,
+                         MACINFER_GLM5_NEXT_ROUTER_THREADS);
+                }
+            }
+
+            if (last_layer && !config.is_moe(l)) {
+                const Address last_cur = addr(cur, (T - 1) * width);
+                elementwise(enc, "glm5_next_hc_head", {last_cur, addr(collapsed), param(hp)},
+                            hidden);
+                rms_norm(enc, addr(collapsed), final_norm, addr(normed), hidden,
+                         config.rms_norm_eps);
+                matvec(enc, lm_head, addr(normed), addr(logits));
+            }
+
+            const std::uint64_t layer_val = queue->submit(*list);
+            allowed_submits.emplace_back(layer_val, metal::host_time_seconds());
+            profile.submits += 1;
+            const auto wait_start = std::chrono::steady_clock::now();
+            if (!queue->wait(layer_val, kWaitTimeout)) {
+                return fail(ErrorCode::Timeout, "GPU timed out at prompt layer {}", l);
+            }
+            profile.gpu_wait_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start)
+                    .count();
+            layer_launch += take_launch_seconds(queue->drain_timings_through(layer_val));
+
+            if (!config.is_moe(l)) {
+                continue;
+            }
+
+            // Group all T * k routed expert assignments by unique expert ID.
+            const auto* raw_ids = static_cast<const std::uint32_t*>(pass_ids->contents());
+            for (std::size_t i = 0; i < T * k_count; ++i) {
+                ids_i32[i] = static_cast<std::int32_t>(raw_ids[i]);
+            }
+            auto grouped = experts::group_tokens(ids_i32, k_count, config.num_experts);
+            if (!grouped) {
+                return forward_error(grouped, std::format("prompt layer {} experts", l));
+            }
+            auto* erow_dst = static_cast<std::uint32_t*>(pass_erow->contents());
+            std::ranges::copy(grouped->rows, erow_dst);
+
+            const auto& groups = grouped->groups;
+            const std::size_t live = store->pool().live_slots();
+            const std::size_t per_chunk = std::max<std::size_t>(1, live / 3);
+            const auto chunk_end = [&](std::size_t first) {
+                std::size_t end = first + 1;
+                while (end < groups.size() && end - first < per_chunk &&
+                       groups[end].first + groups[end].count - groups[first].first <=
+                           pass_scratch_rows) {
+                    ++end;
+                }
+                return end;
+            };
+
+            for (std::size_t first = 0, end = 0; first < groups.size(); first = end) {
+                end = chunk_end(first);
+                const bool last_chunk = end == groups.size();
+                wanted.clear();
+                for (std::size_t i = first; i < end; ++i) {
+                    wanted.push_back(groups[i].expert);
+                }
+
+                const std::uint64_t next_submit = queue->last_submitted_value() + 1;
+                experts::AcquireInfo acq_info;
+                auto acquisition = store->begin_acquire(g.expert_layer_idx, wanted, next_submit,
+                                                        queue->completed_value(), &acq_info, false);
+                if (!acquisition) {
+                    return forward_error(acquisition, std::format("prompt layer {} experts", l));
+                }
+
+                // Queue the next chunk's reads behind this chunk while we wait.
+                if (!last_chunk) {
+                    const std::size_t next_end = chunk_end(end);
+                    next_wanted.clear();
+                    for (std::size_t i = end; i < next_end; ++i) {
+                        next_wanted.push_back(groups[i].expert);
+                    }
+                    store->prefetch(g.expert_layer_idx, next_wanted, queue->completed_value());
+                }
+
+                while (!acquisition->done()) {
+                    double waited = 0;
+                    if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
+                        return forward_error(ready);
+                    }
+                    profile.expert_wait_seconds += waited;
+                }
+                profile.expert_hits += static_cast<std::uint64_t>(acq_info.hits);
+                profile.expert_misses += static_cast<std::uint64_t>(acq_info.misses);
+
+                auto* prods = static_cast<Glm5NextExpertProduct*>(pass_products->contents());
+                for (std::size_t i = 0; i < acquisition->slots.size(); ++i) {
+                    prods[i] = expert_product(acquisition->slots[i]);
+                }
+
+                const std::size_t row0 = groups[first].first;
+                const std::size_t chunk_rows = groups[end - 1].first + groups[end - 1].count - row0;
+                auto* rows_dst = static_cast<Glm5NextPassRow*>(pass_rows->contents());
+                for (std::size_t i = first; i < end; ++i) {
+                    const std::uint32_t prod_idx = u32(i - first);
+                    for (std::size_t r = 0; r < groups[i].count; ++r) {
+                        const std::size_t global_r = groups[i].first + r;
+                        rows_dst[global_r - row0] = {
+                            .token = grouped->tokens[global_r],
+                            .product = prod_idx,
+                        };
+                    }
+                }
+
+                params->reset();
+                auto chunk_list = queue->begin("glm5_next prompt experts");
+                if (!chunk_list) {
+                    return forward_error(chunk_list);
+                }
+                Encoder* cenc = chunk_list->compute();
+
+                const std::size_t gu_groups = groups_of(inter, kRowsPerGroup);
+                const Glm5NextPassExpertParams gu_p{
+                    .hidden = u32(hidden),
+                    .inter = u32(inter),
+                    .rows = u32(chunk_rows),
+                    .groups_per_row = u32(gu_groups),
+                    .block_rows = u32(kFp8Block),
+                    .block_cols = u32(kFp8Block),
+                    .limit = config.swiglu_limit,
+                    .pad = 0,
+                };
+                step(cenc, "glm5_next_expert_gate_up_pass",
+                     {addr(pass_normed), addr(pass_eh), pass_products->gpuAddress(),
+                      pass_rows->gpuAddress(), param(gu_p)},
+                     chunk_rows * gu_groups, kThreads);
+
+                const std::size_t dn_groups = groups_of(hidden, kRowsPerGroup);
+                const Glm5NextPassExpertParams dn_p{
+                    .hidden = u32(hidden),
+                    .inter = u32(inter),
+                    .rows = u32(chunk_rows),
+                    .groups_per_row = u32(dn_groups),
+                    .block_rows = u32(kFp8Block),
+                    .block_cols = u32(kFp8Block),
+                    .limit = config.swiglu_limit,
+                    .pad = 0,
+                };
+                step(cenc, "glm5_next_expert_down_pass",
+                     {addr(pass_eh), addr(pass_ed), pass_products->gpuAddress(),
+                      pass_rows->gpuAddress(), param(dn_p)},
+                     chunk_rows * dn_groups, kThreads);
+
+                const Glm5NextPassSumParams sum_p{
+                    .tokens = u32(T),
+                    .hidden = u32(hidden),
+                    .k = u32(k_count),
+                    .row0 = u32(row0),
+                    .rows = u32(chunk_rows),
+                    .pad = 0,
+                };
+                elementwise(cenc, "glm5_next_expert_sum_pass",
+                            {pass_erow->gpuAddress(), addr(pass_weights), addr(pass_ed),
+                             addr(pass_shared_y), addr(pass_block_out), param(sum_p)},
+                            T * hidden);
+
+                if (last_chunk) {
+                    for (std::size_t t = 0; t < T; ++t) {
+                        encode_hc_post(cenc, addr(pass_block_out, t * hidden),
+                                       addr(next, t * width), addr(pass_hc_post, t * hc),
+                                       addr(pass_hc_comb, t * hc * hc), addr(cur, t * width));
+                    }
+                    if (last_layer) {
+                        const Address last_cur = addr(cur, (T - 1) * width);
+                        elementwise(cenc, "glm5_next_hc_head",
+                                    {last_cur, addr(collapsed), param(hp)}, hidden);
+                        rms_norm(cenc, addr(collapsed), final_norm, addr(normed), hidden,
+                                 config.rms_norm_eps);
+                        matvec(cenc, lm_head, addr(normed), addr(logits));
+                    }
+                }
+
+                const std::uint64_t chunk_val = queue->submit(*chunk_list);
+                allowed_submits.emplace_back(chunk_val, metal::host_time_seconds());
+                profile.submits += 1;
+                const auto cwait = std::chrono::steady_clock::now();
+                if (!queue->wait(chunk_val, kWaitTimeout)) {
+                    return fail(ErrorCode::Timeout, "GPU timed out at prompt layer {} experts", l);
+                }
+                profile.gpu_wait_seconds +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - cwait).count();
+                layer_launch += take_launch_seconds(queue->drain_timings_through(chunk_val));
+            }
+
+            const double layer_wall =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - layer_start)
+                    .count();
+            observe_memory(layer_wall, layer_launch, true);
+        }
+
+        store->end_token();
+        position = base_pos + static_cast<std::int64_t>(T);
+        profile.tokens += T;
         profile.wall_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
         return std::span<const float>(static_cast<const float*>(logits->contents()),
@@ -1065,9 +1567,22 @@ struct GpuRunner::Impl {
         if (tokens.empty()) {
             return fail(ErrorCode::InvalidArgument, "prompt requires at least one token");
         }
+        if (tokens.size() == 1 || max_pass_tokens <= 1) {
+            std::span<const float> last;
+            for (const std::int32_t token : tokens) {
+                auto step_out = decode(token);
+                if (!step_out) {
+                    return forward_error(step_out);
+                }
+                last = *step_out;
+            }
+            return last;
+        }
         std::span<const float> last;
-        for (const std::int32_t token : tokens) {
-            auto step_out = decode(token);
+        for (std::size_t off = 0; off < tokens.size(); off += max_pass_tokens) {
+            const std::size_t chunk_len = std::min(max_pass_tokens, tokens.size() - off);
+            auto chunk = tokens.subspan(off, chunk_len);
+            auto step_out = chunk_len == 1 ? decode(chunk[0]) : run_pass(chunk);
             if (!step_out) {
                 return forward_error(step_out);
             }

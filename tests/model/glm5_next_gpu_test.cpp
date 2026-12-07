@@ -165,5 +165,46 @@ TEST_F(Glm5NextGpu, SmallExpertCacheGivesTheSameLogits) {
     EXPECT_GT((*streaming)->store_stats().evictions, 0U);
 }
 
+TEST_F(Glm5NextGpu, PromptPassMatchesTokenByTokenDecode) {
+    const test::Glm5NextFixture run("small_run");
+    const auto tokens = run.ints("tokens");
+    ASSERT_GE(tokens.size(), 16U);
+    const std::size_t vocab = static_cast<std::size_t>(runner_->config().vocab_size);
+
+    // Reference: token-by-token decode of the first 15 tokens, then token 15.
+    std::vector<float> expected_prefix;
+    for (std::size_t t = 0; t < 15; ++t) {
+        auto logits = runner_->decode(tokens[t]);
+        ASSERT_TRUE(logits) << logits.error().describe();
+        if (t == 14) {
+            expected_prefix.assign(logits->begin(), logits->end());
+        }
+    }
+    auto expected_next = runner_->decode(tokens[15]);
+    ASSERT_TRUE(expected_next) << expected_next.error().describe();
+    const std::vector<float> expected_follow(expected_next->begin(), expected_next->end());
+
+    // Batched prompt pass with chunk size 7 (chunks of 7, 7, and 1) and small cache eviction.
+    auto index = experts::read_expert_index(dir_.path() / "macinfer" / "experts.json");
+    ASSERT_TRUE(index);
+    auto batched = GpuRunner::open(dir_.path(), {
+                                                    .cache_bytes = 9 * index->slot_size(),
+                                                    .metallib = MACINFER_METALLIB_PATH,
+                                                    .prompt_pass_tokens = 7,
+                                                });
+    ASSERT_TRUE(batched) << batched.error().describe();
+
+    auto got_prefix = (*batched)->prompt(std::span(tokens).first(15));
+    ASSERT_TRUE(got_prefix) << got_prefix.error().describe();
+    EXPECT_EQ((*batched)->position(), 15);
+    const std::vector<float> actual_prefix(got_prefix->begin(), got_prefix->end());
+    test::expect_close_rows(actual_prefix, expected_prefix, vocab, 2e-5f, "prompt prefix");
+
+    auto got_next = (*batched)->decode(tokens[15]);
+    ASSERT_TRUE(got_next) << got_next.error().describe();
+    const std::vector<float> actual_follow(got_next->begin(), got_next->end());
+    test::expect_close_rows(actual_follow, expected_follow, vocab, 2e-5f, "post-prompt decode");
+}
+
 } // namespace
 } // namespace macinfer::glm5_next

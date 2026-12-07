@@ -59,6 +59,9 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     gpu.cache_bytes = options.cache_bytes;
     gpu.max_context = options.max_context;
     gpu.shrink_cache = options.shrink_cache;
+    gpu.prefetch = options.prefetch;
+    gpu.prefetch_guesses = options.prefetch_guesses;
+    gpu.prompt_pass_tokens = options.prompt_pass_tokens;
     gpu.rolling_copies = options.rolling_copies;
     gpu.host_bytes = options.host_bytes;
     auto runner = GpuRunner::open(model_dir, gpu);
@@ -94,10 +97,11 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
         .stats =
             [owned] {
                 const auto s = owned->runner->store_stats();
-                return std::format("expert cache {:.2f} GB; experts: {} hits, {} misses, {:.2f} "
-                                   "GB read from the SSD",
-                                   static_cast<double>(owned->runner->cache_bytes()) / 1e9, s.hits,
-                                   s.misses, static_cast<double>(s.reader.bytes) / 1e9);
+                return std::format(
+                    "expert cache {:.2f} GB; experts: {} hits ({} prefetch), {} misses, {:.2f} "
+                    "GB read from the SSD",
+                    static_cast<double>(owned->runner->cache_bytes()) / 1e9, s.hits,
+                    s.prefetch_hits, s.misses, static_cast<double>(s.reader.bytes) / 1e9);
             },
         .cache_notes =
             [owned] {

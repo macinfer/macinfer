@@ -143,5 +143,34 @@ TEST(Glm5NextServerFormat, ForcesToolCallOpeningWhenToolChoiceNamesFunction) {
     EXPECT_TRUE((*parser)->instead_of('y').empty()) << "forced opening fires once";
 }
 
+// The request's tool schemas reach the output parser: a string argument that holds JSON text
+// goes back to the client as a string.
+TEST(Glm5NextServerFormat, ToolSchemasKeepStringArgumentsAsText) {
+    test::TempDir dir;
+    const tokenizer::BpeTokenizer tokenizer = test::glm5_next_byte_tokenizer(dir);
+    auto request = parse(R"({"max_tokens": 64, "thinking": {"type": "disabled"},
+      "tools": [{"name": "Write", "description": "Writes a file",
+                 "input_schema": {"type": "object", "properties": {
+                   "content": {"type": "string"}, "lines": {"type": "integer"}}}}],
+      "messages": [{"role": "user", "content": "Write it"}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    auto parser = format().parser(*request, tokenizer);
+    ASSERT_TRUE(parser) << parser.error().describe();
+
+    const auto generated = *tokenizer.encode(
+        "<tool_call>Write<arg_key>content</arg_key><arg_value>{\"a\": 1}</arg_value>"
+        "<arg_key>lines</arg_key><arg_value>1</arg_value></tool_call><|observation|>",
+        true);
+    for (const std::int32_t id : generated) {
+        auto step = (*parser)->push(id);
+        ASSERT_TRUE(step) << step.error().describe();
+        if (step->done) {
+            break;
+        }
+    }
+    ASSERT_EQ((*parser)->tool_calls().size(), 1u);
+    EXPECT_EQ((*parser)->tool_calls()[0].arguments, R"({"content":"{\"a\": 1}","lines":1})");
+}
+
 } // namespace
 } // namespace macinfer::server::shared

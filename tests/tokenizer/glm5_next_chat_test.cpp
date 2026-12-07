@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -120,6 +122,80 @@ TEST(Glm5NextParser, ParsesToolCallBody) {
 
     EXPECT_FALSE(parse_glm5_next_tool_call(""));
     EXPECT_FALSE(parse_glm5_next_tool_call("broken<arg_key>a</arg_key>"));
+}
+
+TEST(Glm5NextParser, ReadsStringArgumentsFromToolSchemas) {
+    const std::vector<std::string> tools = {
+        // An OpenAI tool, as Chat Completions sends it.
+        R"({"type":"function","function":{"name":"Write","parameters":{"type":"object",
+            "properties":{"file_path":{"type":"string"},"content":{"type":"string"},
+                          "mode":{"type":["string","null"]},"lines":{"type":"integer"}}}}})",
+        // A bare function, as the Messages API and the Responses API give it.
+        R"({"name":"Bash","parameters":{"type":"object","properties":{
+            "command":{"type":"string"},"timeout":{"type":"number"},
+            "either":{"type":["string","integer"]}}}})",
+        R"({"name":"NoSchema"})",
+        "not json",
+    };
+    const Glm5NextStringArguments strings = glm5_next_string_arguments(tools);
+    ASSERT_EQ(strings.size(), 2U);
+    EXPECT_EQ(strings.at("Write"),
+              (std::set<std::string, std::less<>>{"content", "file_path", "mode"}));
+    // A type list with another non-null type is no string type, so JSON stays possible.
+    EXPECT_EQ(strings.at("Bash"), (std::set<std::string, std::less<>>{"command"}));
+}
+
+TEST(Glm5NextParser, KeepsStringArgumentsAsWritten) {
+    const Glm5NextStringArguments strings = {
+        {"Write", {"file_path", "content"}},
+        {"Bash", {"command"}},
+    };
+    // A JSON document, a number and a word in string arguments stay text. The other argument
+    // of the same call becomes a number.
+    auto write = parse_glm5_next_tool_call(
+        "Write<arg_key>file_path</arg_key><arg_value>package.json</arg_value>"
+        "<arg_key>content</arg_key><arg_value>{\"name\": \"app\"}</arg_value>"
+        "<arg_key>lines</arg_key><arg_value>3</arg_value>",
+        strings);
+    ASSERT_TRUE(write);
+    EXPECT_EQ(write->arguments,
+              R"({"file_path":"package.json","content":"{\"name\": \"app\"}","lines":3})");
+
+    auto bash =
+        parse_glm5_next_tool_call("Bash<arg_key>command</arg_key><arg_value>true</arg_value>"
+                                  "<arg_key>timeout</arg_key><arg_value>42</arg_value>",
+                                  strings);
+    ASSERT_TRUE(bash);
+    EXPECT_EQ(bash->arguments, R"({"command":"true","timeout":42})");
+
+    // Without a schema for the tool, a value that parses as JSON stays JSON.
+    auto unknown = parse_glm5_next_tool_call(
+        "Other<arg_key>command</arg_key><arg_value>true</arg_value>", strings);
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(unknown->arguments, R"({"command":true})");
+}
+
+TEST(Glm5NextChat, ToolsBlockTagsAreControlTokens) {
+    test::TempDir dir;
+    const BpeTokenizer tokenizer = test::glm5_next_byte_tokenizer(dir);
+    // The tag in the tool description comes from the client and stays text. The tags of the
+    // format example are the template's own text, so they become the added tokens.
+    const std::string tool =
+        R"({"type":"function","function":{"name":"echo","description":"Writes <tool_call> back",)"
+        R"("parameters":{"type":"object","properties":{}}}})";
+    const std::vector<ChatMessage> messages = {{.role = Role::User, .content = "Hi"}};
+    auto rendered = render_glm5_next_turns(messages, {.tools = {tool}});
+    ASSERT_TRUE(rendered) << rendered.error().describe();
+    auto ids = encode_glm5_next_prompt(tokenizer, rendered->pieces);
+    ASSERT_TRUE(ids) << ids.error().describe();
+    EXPECT_EQ(std::ranges::count(*ids, test::kGlm5NextToolCallOpenId), 1);
+    EXPECT_EQ(std::ranges::count(*ids, test::kGlm5NextToolCallCloseId), 1);
+
+    // The text is the same as before: only the control flags of the pieces changed.
+    auto text = render_glm5_next(messages, {.tools = {tool}});
+    ASSERT_TRUE(text) << text.error().describe();
+    EXPECT_NE(text->find("<tools>\n{\"name\": \"echo\""), std::string::npos);
+    EXPECT_NE(text->find("}\n</tools>\n\nFor each function call"), std::string::npos);
 }
 
 TEST(Glm5NextParser, StreamsReasoningAnswerToolCallAndStopToken) {

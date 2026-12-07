@@ -34,9 +34,70 @@ std::size_t suffix_prefix_overlap(std::string_view text, std::string_view needle
     return 0;
 }
 
+// True when a JSON schema types its value as a string: "type" is "string", or a list of
+// "string" and "null".
+bool is_string_schema(const Json& schema) {
+    const auto type = schema.is_object() ? schema.find("type") : schema.end();
+    if (!schema.is_object() || type == schema.end()) {
+        return false;
+    }
+    if (type->is_string()) {
+        return type->get_ref<const std::string&>() == "string";
+    }
+    if (!type->is_array()) {
+        return false;
+    }
+    bool has_string = false;
+    for (const Json& entry : *type) {
+        if (!entry.is_string()) {
+            return false;
+        }
+        const std::string& name = entry.get_ref<const std::string&>();
+        if (name == "string") {
+            has_string = true;
+        } else if (name != "null") {
+            return false;
+        }
+    }
+    return has_string;
+}
+
 } // namespace
 
-std::optional<ToolCall> parse_glm5_next_tool_call(std::string_view text) {
+Glm5NextStringArguments glm5_next_string_arguments(std::span<const std::string> tools) {
+    Glm5NextStringArguments out;
+    for (const std::string& raw : tools) {
+        const Json tool = Json::parse(raw, nullptr, false);
+        if (!tool.is_object()) {
+            continue;
+        }
+        const auto wrapped = tool.find("function");
+        const Json& function = wrapped != tool.end() && wrapped->is_object() ? *wrapped : tool;
+        const auto name = function.find("name");
+        const auto parameters = function.find("parameters");
+        if (name == function.end() || !name->is_string() || parameters == function.end() ||
+            !parameters->is_object()) {
+            continue;
+        }
+        const auto properties = parameters->find("properties");
+        if (properties == parameters->end() || !properties->is_object()) {
+            continue;
+        }
+        std::set<std::string, std::less<>> strings;
+        for (const auto& [key, schema] : properties->items()) {
+            if (is_string_schema(schema)) {
+                strings.insert(key);
+            }
+        }
+        if (!strings.empty()) {
+            out[name->get<std::string>()] = std::move(strings);
+        }
+    }
+    return out;
+}
+
+std::optional<ToolCall> parse_glm5_next_tool_call(std::string_view text,
+                                                  const Glm5NextStringArguments& string_arguments) {
     const std::string_view trimmed = trim(text);
     if (trimmed.empty()) {
         return std::nullopt;
@@ -51,6 +112,7 @@ std::optional<ToolCall> parse_glm5_next_tool_call(std::string_view text) {
     if (name.empty()) {
         return std::nullopt;
     }
+    const auto strings = string_arguments.find(name);
     Json args = Json::object();
     std::size_t pos = first_key;
     while (pos != std::string_view::npos && pos < trimmed.size()) {
@@ -81,8 +143,11 @@ std::optional<ToolCall> parse_glm5_next_tool_call(std::string_view text) {
             return std::nullopt;
         }
         const std::string_view raw_val = trimmed.substr(pos, val_end - pos);
-        const Json parsed = Json::parse(raw_val, nullptr, false);
-        if (!parsed.is_discarded()) {
+        // The template writes a string value without quotes, so "42", "true" or a JSON document
+        // in a string argument must stay text.
+        const bool is_string = strings != string_arguments.end() && strings->second.contains(key);
+        const Json parsed = is_string ? Json() : Json::parse(raw_val, nullptr, false);
+        if (!is_string && !parsed.is_discarded()) {
             args[key] = parsed;
         } else {
             args[key] = std::string(raw_val);
@@ -193,7 +258,7 @@ void Glm5NextParser::flush_stop_hold(Step& step) {
 }
 
 void Glm5NextParser::finish_call(Step& step) {
-    auto parsed = parse_glm5_next_tool_call(call_text_);
+    auto parsed = parse_glm5_next_tool_call(call_text_, options_.string_arguments);
     call_text_.clear();
     if (parsed) {
         tool_calls_.push_back(*parsed);

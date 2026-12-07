@@ -277,8 +277,11 @@ public:
         if (!effort) {
             return fail(ErrorCode::InvalidArgument, "{}", effort.error().message);
         }
-        auto parser = Glm5NextParser::create(tokenizer, {.starts_in_reasoning = effort->thinking,
-                                                         .stop_sequences = request.stop_sequences});
+        // The tool schemas tell a string argument such as "42" from the number 42.
+        auto parser = Glm5NextParser::create(
+            tokenizer, {.starts_in_reasoning = effort->thinking,
+                        .stop_sequences = request.stop_sequences,
+                        .string_arguments = tokenizer::glm5_next_string_arguments(request.tools)});
         if (!parser) {
             return forward_error(parser);
         }

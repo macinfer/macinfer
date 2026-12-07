@@ -8,7 +8,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,9 +24,23 @@
 
 namespace macinfer::tokenizer {
 
+// For each tool name, the names of the arguments that the tool's JSON schema types as strings.
+// The template writes a string value as it is and every other value as JSON, so only the schema
+// tells "42" the string from 42 the number.
+using Glm5NextStringArguments =
+    std::map<std::string, std::set<std::string, std::less<>>, std::less<>>;
+
+// Reads the string arguments of tool definitions. A definition is an OpenAI tool
+// ({"type": "function", "function": {...}}) or a bare function with "parameters". An argument
+// counts as a string when its "type" is "string", or a list of "string" and "null".
+Glm5NextStringArguments glm5_next_string_arguments(std::span<const std::string> tools);
+
 struct Glm5NextParseOptions {
     bool starts_in_reasoning = true;
     std::vector<std::string> stop_sequences{};
+    // The string arguments of the request's tools. Empty: every value that parses as JSON
+    // becomes that JSON value.
+    Glm5NextStringArguments string_arguments{};
 };
 
 class Glm5NextParser {
@@ -90,7 +108,11 @@ private:
 
 // Parses the inside of <tool_call>...</tool_call>:
 //   "{name}<arg_key>{k1}</arg_key><arg_value>{v1}</arg_value>..."
-// Returns std::nullopt if the body is malformed.
-std::optional<ToolCall> parse_glm5_next_tool_call(std::string_view text);
+// A value of a string argument (string_arguments) stays the text as written. Another value
+// becomes JSON when it parses as JSON, else it stays text. Returns std::nullopt if the body is
+// malformed.
+std::optional<ToolCall>
+parse_glm5_next_tool_call(std::string_view text,
+                          const Glm5NextStringArguments& string_arguments = {});
 
 } // namespace macinfer::tokenizer

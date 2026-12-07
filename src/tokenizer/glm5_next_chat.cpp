@@ -130,14 +130,19 @@ Result<Glm5NextRendered> render_glm5_next_turns(std::span<const ChatMessage> mes
                true);
     push_piece(out.pieces, "Reasoning Effort: " + effort_label(options.reasoning_effort), false);
 
-    // Optional tools system turn.
+    // Optional tools system turn. The text of the template is control text: the tokenizer of the
+    // release has added tokens for <tool_call>, <arg_key> and the other tags of the format
+    // example, and Hugging Face cuts them out of the whole prompt. Only the tool specs, which
+    // come from the client, are data. Each spec keeps its "\n", so the piece boundaries fall
+    // where the pre-tokenizer splits the whole prompt.
     if (!options.tools.empty()) {
         out.pieces.push_back({.text = std::string(kGlm5NextSystem), .control = true});
-        std::string tools_body =
-            "\n# Tools\n\n"
-            "You may call one or more functions to assist with the user query.\n\n"
-            "You are provided with function signatures within <tools></tools> XML tags:\n"
-            "<tools>\n";
+        push_piece(out.pieces,
+                   "\n# Tools\n\n"
+                   "You may call one or more functions to assist with the user query.\n\n"
+                   "You are provided with function signatures within <tools></tools> XML tags:\n"
+                   "<tools>\n",
+                   true);
         for (const std::string& raw : options.tools) {
             const Json parsed = Json::parse(raw, nullptr, false);
             if (parsed.is_discarded() || !parsed.is_object()) {
@@ -150,16 +155,16 @@ Result<Glm5NextRendered> render_glm5_next_turns(std::span<const ChatMessage> mes
             if (!spec) {
                 return fail(ErrorCode::InvalidArgument, "tool definition is not a JSON object");
             }
-            tools_body += *spec + "\n";
+            push_piece(out.pieces, *spec + "\n", false);
         }
-        tools_body +=
-            "</tools>\n\n"
-            "For each function call, output the function name and arguments within the following "
-            "XML format:\n"
-            "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key>"
-            "<arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key>"
-            "<arg_value>{arg-value-2}</arg_value>...</tool_call>";
-        push_piece(out.pieces, std::move(tools_body), false);
+        push_piece(out.pieces,
+                   "</tools>\n\n"
+                   "For each function call, output the function name and arguments within the "
+                   "following XML format:\n"
+                   "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key>"
+                   "<arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key>"
+                   "<arg_value>{arg-value-2}</arg_value>...</tool_call>",
+                   true);
     }
 
     const ChatMessage* last_assistant = nullptr;

@@ -80,11 +80,13 @@ inline constexpr std::string_view kChatNotes =
     "  Inkling-2-Mini  none, minimal, low, medium, high (the default), xhigh,\n"
     "                  max, or a number from 0 to 0.99\n"
     "  Qwen 4          off, low, high (the default), xhigh\n"
+    "  GLM-5.3-Flash   off, none, low, high, max (the default)\n"
     "\n"
     "Default sampling:\n"
     "  DeepSeek-V4 and Inkling-2-Mini  temperature 1, top-p 1\n"
     "  Qwen 4                          temperature 1, top-p 0.95, top-k 20\n"
-    "  Qwen 4 with --effort off        temperature 0.7, top-p 0.8, top-k 20\n";
+    "  Qwen 4 with --effort off        temperature 0.7, top-p 0.8, top-k 20\n"
+    "  GLM-5.3-Flash                   temperature 1, top-p 0.95\n";
 
 inline constexpr auto kPullOptions = std::to_array<OptionHelp>({
     {"--dir", "<dir>", kDirText},
@@ -110,8 +112,8 @@ inline constexpr auto kChatOptions = std::to_array<OptionHelp>({
     {"--cache-gb", "<GB>", kCacheGbText},
     {"--fixed-cache", "", kFixedCacheText},
     {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
-    {"--no-prefetch", "", kNoPrefetchText, kDeepseekV4 | kInkling2},
-    {"--prefetch-guesses", "<N>", kGuessesText, kDeepseekV4 | kInkling2},
+    {"--no-prefetch", "", kNoPrefetchText, kDeepseekV4 | kInkling2 | kGlm5Next},
+    {"--prefetch-guesses", "<N>", kGuessesText, kDeepseekV4 | kInkling2 | kGlm5Next},
     {"--prefill-chunk", "<N>", "The most prompt tokens in one pass (default 2048)"},
     {"--trace", "<file>", kTraceText, kDeepseekV4},
 });
@@ -140,7 +142,7 @@ inline constexpr auto kServeOptions = std::to_array<OptionHelp>({
     {"--fixed-cache", "", kFixedCacheText},
     {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
     {"--no-prefetch", "", kNoPrefetchText},
-    {"--prefetch-guesses", "<N>", kGuessesText, kDeepseekV4 | kInkling2},
+    {"--prefetch-guesses", "<N>", kGuessesText, kDeepseekV4 | kInkling2 | kGlm5Next},
     {"--prefill-chunk", "<N>", "The most prompt tokens in one pass (default 2048)"},
     {"--trace", "<file>", kTraceText, kDeepseekV4},
 });
@@ -174,10 +176,10 @@ inline constexpr auto kGenerateOptions = std::to_array<OptionHelp>({
     {"--show-reasoning", "", "Print the reasoning of a thinking model on stderr"},
     {"--raw", "", "Send the prompt as it is, without the chat format", kGptOss | kDeepseekV4},
     {"--cache-gb", "<GB>", kCacheGbText},
-    {"--fixed-cache", "", kFixedCacheText, kDeepseekV4 | kInkling2 | kQwen4},
+    {"--fixed-cache", "", kFixedCacheText, kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next},
     {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
-    {"--no-prefetch", "", kNoPrefetchText, kGptOss | kDeepseekV4 | kInkling2},
-    {"--prefetch-guesses", "<N>", kGuessesText, kGptOss | kDeepseekV4 | kInkling2},
+    {"--no-prefetch", "", kNoPrefetchText, kGptOss | kDeepseekV4 | kInkling2 | kGlm5Next},
+    {"--prefetch-guesses", "<N>", kGuessesText, kGptOss | kDeepseekV4 | kInkling2 | kGlm5Next},
     {"--prefill-chunk", "<N>", "The most prompt tokens in one pass (default 2048, 512 with --cpu)"},
     {"--trace", "<file>", kTraceText, kGptOss | kDeepseekV4},
     {"--cpu", "", "Run the model on the CPU instead of the GPU", kGptOss},
@@ -235,14 +237,14 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "  HF_TOKEN     A Hugging Face token, for a repo that needs one\n"
      "  HF_ENDPOINT  The address of a Hugging Face mirror\n"},
     {"chat", kGetStarted, "Chat with a model in the terminal", "chat <model_dir> [options]",
-     kDeepseekV4 | kInkling2 | kQwen4,
-     "Starts a conversation in the terminal with a DeepSeek-V4, Inkling-2-Mini or Qwen 4 "
-     "model folder. Each turn reads only its new tokens.\n"
+     kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next,
+     "Starts a conversation in the terminal with a DeepSeek-V4, Inkling-2-Mini, Qwen 4 or "
+     "GLM-5.3-Flash model folder. Each turn reads only its new tokens.\n"
      "In the chat, /reset starts a new conversation, /stats shows the expert cache, /help "
      "lists these commands, and /exit quits. For gpt-oss, use generate.",
      kChatOptions, kChatNotes},
     {"serve", kGetStarted, "Start a local server for coding agents and other apps",
-     "serve [<model_dir>] [options]", kDeepseekV4 | kInkling2 | kQwen4,
+     "serve [<model_dir>] [options]", kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next,
      "Starts a server on 127.0.0.1, so only this Mac can connect to it. It answers three "
      "APIs:\n"
      "  Anthropic Messages        POST /v1/messages\n"
@@ -256,6 +258,7 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "Default sampling, when a request gives none:\n"
      "  DeepSeek-V4 and Inkling-2-Mini  temperature 1, top-p 1\n"
      "  Qwen 4                          temperature 1, top-p 0.95, top-k 20\n"
+     "  GLM-5.3-Flash                   temperature 1, top-p 0.95\n"
      "\n"
      "Setup for coding agents:\n"
      "  https://github.com/macinfer/macinfer/blob/main/docs/coding-agents.md\n"},
@@ -266,7 +269,7 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "the size of each.",
      kModelsOptions, std::string_view{}},
     {"info", kManageModels, "Show what a model folder holds and what it still needs",
-     "info <model_dir> [options]", kGptOss | kDeepseekV4 | kInkling2 | kQwen4,
+     "info <model_dir> [options]", kGptOss | kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next,
      "Prints the family of a model folder, its longest context, its size on the SSD, where "
      "macinfer pull got it, its repack, and its state. If the folder still needs a step, such "
      "as a repack, info prints the command for it.\n"
@@ -279,7 +282,7 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "Hugging Face repo id. rm asks before it deletes.",
      kRmOptions, std::string_view{}},
     {"bench", kYourMac, "Measure the speed of a model on this Mac", "bench <model_dir> [options]",
-     kGptOss | kDeepseekV4 | kInkling2 | kQwen4,
+     kGptOss | kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next,
      "Reads a fixed prompt and writes 256 tokens with greedy sampling, which always takes the "
      "most likely token. Every Mac does the same work, so the results compare. bench prints "
      "the speeds and one summary line to post.",
@@ -294,7 +297,8 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      {},
      std::string_view{}},
     {"generate", kDeveloperTools, "Write one answer to one prompt",
-     "generate <model_dir> <prompt> [options]", kGptOss | kDeepseekV4 | kInkling2 | kQwen4,
+     "generate <model_dir> <prompt> [options]",
+     kGptOss | kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next,
      "Writes one answer to one prompt, then stops. The answer goes to stdout, and the "
      "statistics go to stderr. generate runs every family, and it is the command for gpt-oss.",
      kGenerateOptions,
@@ -304,11 +308,13 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "  Inkling-2-Mini  none, minimal, low, medium, high (the default), xhigh,\n"
      "                  max, or a number from 0 to 0.99\n"
      "  Qwen 4          off, low, high (the default), xhigh\n"
+     "  GLM-5.3-Flash   off, none, low, high, max (the default)\n"
      "\n"
      "Default sampling:\n"
      "  gpt-oss, DeepSeek-V4, Inkling-2-Mini  temperature 1, top-p 1\n"
      "  Qwen 4                                temperature 1, top-p 0.95, top-k 20\n"
-     "  Qwen 4 with --effort off              temperature 0.7, top-p 0.8, top-k 20\n"},
+     "  Qwen 4 with --effort off              temperature 0.7, top-p 0.8, top-k 20\n"
+     "  GLM-5.3-Flash                         temperature 1, top-p 0.95\n"},
     {"chat-prompt", kDeveloperTools, "Print the chat prompt of one message",
      "chat-prompt <model_dir> <message> [options]", 0,
      "Prints the prompt that chat builds for one user message, in the chat format of the "
@@ -415,11 +421,12 @@ inline std::string wrap(std::string_view given, std::size_t width, std::size_t i
 
 // "DeepSeek-V4", "gpt-oss and DeepSeek-V4", "gpt-oss, DeepSeek-V4 and Inkling-2-Mini".
 inline std::string family_names(unsigned families) {
-    static constexpr std::array<std::pair<unsigned, std::string_view>, 4> kNames = {{
+    static constexpr std::array<std::pair<unsigned, std::string_view>, 5> kNames = {{
         {kGptOss, "gpt-oss"},
         {kDeepseekV4, "DeepSeek-V4"},
         {kInkling2, "Inkling-2-Mini"},
         {kQwen4, "Qwen 4"},
+        {kGlm5Next, "GLM-5.3-Flash"},
     }};
     std::vector<std::string_view> names;
     for (const auto& [bit, name] : kNames) {

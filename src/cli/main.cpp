@@ -1607,10 +1607,6 @@ struct Glm5NextSetup {
     std::uint64_t seed = 0;
 };
 
-constexpr std::array<std::string_view, 10> kGlm5NextWithValue = {
-    "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
-    "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
-
 std::optional<Glm5NextSetup> glm5_next_setup(const std::vector<std::string>& args,
                                              const std::filesystem::path& dir,
                                              double default_context, double default_max_tokens) {
@@ -1652,11 +1648,8 @@ std::optional<Glm5NextSetup> glm5_next_setup(const std::vector<std::string>& arg
 
 int cmd_generate_glm5_next(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    std::vector<std::string_view> with_value(kGlm5NextWithValue.begin(), kGlm5NextWithValue.end());
-    with_value.push_back("--prompt-file");
-    static constexpr std::array<std::string_view, 3> kAlone = {"--show-reasoning", "--fixed-cache",
-                                                               "--no-prefetch"};
-    const auto positional = positional_args(args, with_value, kAlone);
+    const auto positional =
+        positional_args(args, kGenerateGlm5NextWithValue, kGenerateGlm5NextAlone);
     if (!positional) {
         return 2;
     }
@@ -1721,9 +1714,7 @@ int cmd_generate_glm5_next(const std::vector<std::string>& args) {
 
 int cmd_chat_glm5_next(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 3> kAlone = {"--hide-reasoning", "--fixed-cache",
-                                                               "--no-prefetch"};
-    const auto positional = positional_args(args, kGlm5NextWithValue, kAlone);
+    const auto positional = positional_args(args, kGlm5NextWithValue, kChatGlm5NextAlone);
     if (!positional) {
         return 2;
     }
@@ -2826,13 +2817,7 @@ int cmd_serve_qwen4(const std::vector<std::string>& args) {
 // (server/shared/serve.hpp) and the GLM-5.3-Flash format (server/glm5_next/format.hpp).
 int cmd_serve_glm5_next(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 13> kWithValue = {
-        "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
-        "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
-        "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
-    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--fixed-cache",
-                                                               "--exit-with-stdin"};
-    const auto positional = positional_args(args, kWithValue, kAlone);
+    const auto positional = positional_args(args, kServeGlm5NextWithValue, kServeAlone);
     if (!positional) {
         return 2;
     }
@@ -3356,6 +3341,7 @@ int cmd_bench(const std::vector<std::string>& args) {
         glm5_next::RunnerOptions options;
         options.max_context = profile::kBenchContext;
         options.cache_bytes = cache_bytes;
+        options.prefetch = true;
         options.shrink_cache = true;
         auto model = glm5_next::open_runner(dir, options);
         if (!model) {

@@ -31,6 +31,15 @@ Result<Glm5NextConversation> Glm5NextConversation::create(const tokenizer::BpeTo
                     "a conversation must stop at {}, or a turn never ends",
                     tokenizer::kGlm5NextEndOfText);
     }
+    // The parser also ends a turn at <|user|> and <|observation|>. If generation goes on past
+    // them, the next token reaches a finished parser and breaks the conversation. So they are
+    // stop tokens even when generation_config.json leaves them out.
+    for (const std::string_view tag : {tokenizer::kGlm5NextUser, tokenizer::kGlm5NextObservation}) {
+        if (const auto id = tokenizer.token_id(tag);
+            id && !std::ranges::contains(options.generate.stop_tokens, *id)) {
+            options.generate.stop_tokens.push_back(*id);
+        }
+    }
     if (options.generate.max_new_tokens < 1) {
         return fail(ErrorCode::InvalidArgument, "a turn needs at least one new token");
     }
@@ -152,10 +161,11 @@ Result<Glm5NextTurn> Glm5NextConversation::say(std::string_view text, const Sess
     const std::size_t keep_count = ended_on_stop ? generated.size() - 1 : generated.size();
     context_.insert(context_.end(), generated.begin(),
                     generated.begin() + static_cast<std::ptrdiff_t>(keep_count));
-    if (!ended_on_stop) {
-        const auto closing = parser->closing_tokens(*tokenizer_);
-        context_.insert(context_.end(), closing.begin(), closing.end());
-    }
+    // A turn can end on a stop token inside <think> or <tool_call>. The closing tags then go
+    // into the context as well, as the server's answer body does, so the context matches the
+    // closed turn that messages_ renders.
+    const auto closing = parser->closing_tokens(*tokenizer_);
+    context_.insert(context_.end(), closing.begin(), closing.end());
 
     messages_ = std::move(after);
     messages_.push_back({.role = ChatMessage::Role::Assistant,

@@ -165,6 +165,40 @@ TEST_F(Glm5NextConversationTest, CutTurnClosesReasoningBeforeNextTurn) {
     EXPECT_EQ(turn->answer, "y");
 }
 
+// A stop token inside <think> also closes the reasoning before the next turn, as the server's
+// answer body does.
+TEST_F(Glm5NextConversationTest, StopTokenInsideThinkingClosesIt) {
+    auto model = scripted({"Thin<|user|>", reply("y", "o")});
+    auto chat = open(model);
+
+    auto turn = chat.say("q1", {});
+    ASSERT_TRUE(turn) << turn.error().describe();
+    EXPECT_EQ(turn->generation.stop, StopReason::StopToken);
+    EXPECT_EQ(turn->reasoning, "Thin");
+
+    turn = chat.say("q2", {});
+    ASSERT_TRUE(turn) << turn.error().describe();
+    EXPECT_EQ(turn->fed, ids("</think><|user|>q2<|assistant|><think>"));
+    EXPECT_EQ(turn->answer, "y");
+}
+
+// The parser ends a turn at <|user|> and <|observation|>, so generation stops there even when
+// the stop tokens of generation_config.json name only <|endoftext|>.
+TEST_F(Glm5NextConversationTest, TurnEndTagsStopEvenWithoutConfiguredStopTokens) {
+    options_.generate.stop_tokens = {test::kGlm5NextEndOfTextId};
+    auto model = scripted({"o</think>Hi<|user|>", reply("Ok", "t")});
+    auto chat = open(model);
+
+    auto turn = chat.say("q1", {});
+    ASSERT_TRUE(turn) << turn.error().describe();
+    EXPECT_EQ(turn->generation.stop, StopReason::StopToken);
+    EXPECT_EQ(turn->answer, "Hi");
+
+    turn = chat.say("q2", {});
+    ASSERT_TRUE(turn) << turn.error().describe();
+    EXPECT_EQ(turn->answer, "Ok");
+}
+
 TEST_F(Glm5NextConversationTest, TurnRespectsMaxContextLimit) {
     const auto prompt = rendered({{.role = Role::User, .content = "q1"}}, true);
     options_.max_context = static_cast<std::int64_t>(prompt.size()) + 5 + 2;

@@ -223,7 +223,7 @@ const REGIMES = {
     facts: [
       { k: "Trigger", v: "Fires when macOS swaps and GPU memory waits exceed 30%" },
       { k: "Reclaim step", v: "Releases 1.1 to 1.4 GB blocks back to macOS, down to a 2-block floor" },
-      { k: "Measured", v: "Inkling-2-Mini with the usual apps open: 20.4 to 23.0 tok/s with the watch, 6.7 to 18.2 tok/s without (ADR-072)" }
+      { k: "Measured", v: "Inkling-2-Mini with the usual apps open: 20.4 to 23.0 tok/s with the watch, 6.7 to 18.2 tok/s without" }
     ],
     caption:
       "When GPU launch waits take over 30% of the time while macOS reads from swap, the memory watch gives expert cache blocks back to macOS one at a time, down to a two-block floor."
@@ -292,7 +292,7 @@ const BENCHMARKS = {
     groups: [
       {
         title: "When models fit in RAM: gpt-oss-20b decode",
-        sub: "Same harness, medians of 5 runs (ADR-035, 2026-11-21). On the official BF16 dense weights, MacInfer is 2.4% slower than Ollama and MLX. The llama.cpp build stores dense weights as Q8_0 and reads 31% fewer bytes per token.",
+        sub: "Same harness, medians of 5 runs (2026-11-21). On the official BF16 dense weights, MacInfer is 2.4% slower than Ollama and MLX. The llama.cpp build stores dense weights as Q8_0 and reads 31% fewer bytes per token.",
         bars: [
           { name: "MacInfer (official BF16 dense weights)", val: "63.9 tok/s", pct: 69.9, cls: "is-blue" },
           { name: "Ollama (official BF16 dense weights)", val: "65.6 tok/s", pct: 71.8, cls: "is-grey" },

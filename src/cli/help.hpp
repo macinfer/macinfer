@@ -114,7 +114,8 @@ inline constexpr auto kChatOptions = std::to_array<OptionHelp>({
     {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
     {"--no-prefetch", "", kNoPrefetchText, kDeepseekV4 | kInkling2 | kGlm5Next},
     {"--prefetch-guesses", "<N>", kGuessesText, kDeepseekV4 | kInkling2 | kGlm5Next},
-    {"--prefill-chunk", "<N>", "The most prompt tokens in one pass (default 2048)"},
+    {"--prefill-chunk", "<N>",
+     "The most prompt tokens in one pass (default 2048, 128 for GLM-5.3-Flash)"},
     {"--trace", "<file>", kTraceText, kDeepseekV4},
 });
 
@@ -143,7 +144,8 @@ inline constexpr auto kServeOptions = std::to_array<OptionHelp>({
     {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
     {"--no-prefetch", "", kNoPrefetchText},
     {"--prefetch-guesses", "<N>", kGuessesText, kDeepseekV4 | kInkling2 | kGlm5Next},
-    {"--prefill-chunk", "<N>", "The most prompt tokens in one pass (default 2048)"},
+    {"--prefill-chunk", "<N>",
+     "The most prompt tokens in one pass (default 2048, 128 for GLM-5.3-Flash)"},
     {"--trace", "<file>", kTraceText, kDeepseekV4},
 });
 
@@ -180,7 +182,8 @@ inline constexpr auto kGenerateOptions = std::to_array<OptionHelp>({
     {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
     {"--no-prefetch", "", kNoPrefetchText, kGptOss | kDeepseekV4 | kInkling2 | kGlm5Next},
     {"--prefetch-guesses", "<N>", kGuessesText, kGptOss | kDeepseekV4 | kInkling2 | kGlm5Next},
-    {"--prefill-chunk", "<N>", "The most prompt tokens in one pass (default 2048, 512 with --cpu)"},
+    {"--prefill-chunk", "<N>",
+     "The most prompt tokens in one pass (default 2048, 128 for GLM-5.3-Flash, 512 with --cpu)"},
     {"--trace", "<file>", kTraceText, kGptOss | kDeepseekV4},
     {"--cpu", "", "Run the model on the CPU instead of the GPU", kGptOss},
     {"--profile", "<file>", "Write the time of each step to a JSONL file for profile-report",

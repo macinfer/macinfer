@@ -438,14 +438,18 @@ dd {
   background: var(--surface);
 }
 
-.why-table td:first-child {
-  font-weight: 600;
-  color: var(--text);
+/* The API table sits above the server example, so it needs a gap. */
+.table-wrap:has(.api-table) {
+  margin-bottom: 1rem;
+}
+
+.api-table td code {
   white-space: nowrap;
 }
 
-/* An ADR name must not break at its hyphen. */
-.why-table td:last-child a {
+.why-table td:first-child {
+  font-weight: 600;
+  color: var(--text);
   white-space: nowrap;
 }
 
@@ -480,62 +484,6 @@ dd {
   background: var(--text);
   color: var(--bg);
   border-color: var(--text);
-}
-
-/* Architecture schematic */
-.arch-box {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg);
-  overflow: hidden;
-}
-
-.arch-svg-wrap {
-  padding: 1.35rem 1.25rem 1.1rem;
-  background: var(--surface);
-  overflow-x: auto;
-}
-
-.arch-svg-wrap svg {
-  display: block;
-  width: 100%;
-  min-width: 620px;
-  height: auto;
-}
-
-.arch-facts {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-top: 1px solid var(--border);
-}
-
-.arch-fact {
-  padding: 0.9rem 1.1rem;
-  border-right: 1px solid var(--border);
-}
-
-.arch-fact:last-child {
-  border-right: 0;
-}
-
-.arch-fact-k {
-  display: block;
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-  color: var(--text-muted);
-  margin-bottom: 0.25rem;
-}
-
-.arch-fact-v {
-  display: block;
-  font-size: 0.94rem;
-  color: var(--text);
-}
-
-.regime-note {
-  margin: 0.95rem 0 0;
-  font-size: 0.96rem;
-  color: var(--text-secondary);
 }
 
 /* Calculator */
@@ -861,18 +809,8 @@ select {
     display: inline-flex;
   }
 
-  .proof-strip,
-  .arch-facts {
+  .proof-strip {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .arch-fact {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .arch-fact:last-child {
-    border-bottom: 0;
   }
 
   .kv-strip {

@@ -17,8 +17,7 @@
 
       <nav class="nav" id="primary-nav" aria-label="Primary navigation">
         <a href="#quickstart">Quick Start</a>
-        <a href="#server">Anthropic API</a>
-        <a href="#architecture">How it works</a>
+        <a href="#server">APIs</a>
         <a href="#calculator">Calculator</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#models">Models</a>
@@ -34,8 +33,7 @@
     <nav class="mobile-nav" id="mobile-nav" hidden aria-label="Mobile navigation">
       <div class="container mobile-nav-inner">
         <a href="#quickstart">Quick Start</a>
-        <a href="#server">Anthropic API</a>
-        <a href="#architecture">How it works</a>
+        <a href="#server">APIs</a>
         <a href="#calculator">Calculator</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#models">Models</a>
@@ -71,7 +69,7 @@
           <div class="proof-desc">Official 4-bit and 8-bit checkpoints compared byte for byte</div>
         </div>
         <div class="proof-item">
-          <div class="proof-val">Drop-in Anthropic API</div>
+          <div class="proof-val">Anthropic and OpenAI APIs</div>
           <div class="proof-desc">Local <code>127.0.0.1:8740</code> backend for coding agents and SDKs</div>
         </div>
       </div>
@@ -110,8 +108,37 @@
 
     <section class="section" id="server">
       <div class="section-head">
-        <h2>Drop-in local backend for coding agents and AI SDKs</h2>
-        <p><code>macinfer serve</code> exposes the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs on <code>127.0.0.1:8740</code> with tool use, thinking effort levels, prompt-state reuse across turns, and <code>/macinfer/v1/</code> control routes. It rejects browser <code>Origin</code> headers and non-localhost <code>Host</code> headers to stop DNS rebinding.</p>
+        <h2>Local APIs for coding agents and apps</h2>
+        <p><code>macinfer serve</code> starts a server on <code>127.0.0.1:8740</code> that only this Mac can reach. It supports three APIs:</p>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table api-table">
+          <thead>
+            <tr>
+              <th>API</th>
+              <th>Route</th>
+              <th>Used by</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Anthropic Messages</td>
+              <td><code>POST /v1/messages</code></td>
+              <td>Claude Code, OpenCode, Pi, Zed</td>
+            </tr>
+            <tr>
+              <td>OpenAI Chat Completions</td>
+              <td><code>POST /v1/chat/completions</code></td>
+              <td>Apps built on the OpenAI SDK</td>
+            </tr>
+            <tr>
+              <td>OpenAI Responses</td>
+              <td><code>POST /v1/responses</code></td>
+              <td>Codex</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <div class="code-block">
@@ -144,58 +171,32 @@ curl http://127.0.0.1:8740/v1/messages \
             <tr>
               <th>Capability</th>
               <th>MacInfer</th>
-              <th>Measured in</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td>Larger-than-RAM MoE models</td>
               <td><span class="o-ok">Streams cold experts from NVMe SSD with lookahead prefetch. DeepSeek-V4-Flash (156 GB) decodes at 7.7 tok/s on 24 GB.</span></td>
-              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-049-v4-expert-prefetch.md" data-repo-path="blob/main/docs/adr/ADR-049-v4-expert-prefetch.md" target="_blank" rel="noopener">ADR-049</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-056-v4-cache-gives-memory-back.md" data-repo-path="blob/main/docs/adr/ADR-056-v4-cache-gives-memory-back.md" target="_blank" rel="noopener">ADR-056</a></td>
             </tr>
             <tr>
               <td>Official checkpoint weights</td>
               <td><span class="o-ok">Runs MXFP4, NVFP4, MXFP8, FP8, and BF16 untouched. The repack never changes a value.</span></td>
-              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-046-v4-expert-repack.md" data-repo-path="blob/main/docs/adr/ADR-046-v4-expert-repack.md" target="_blank" rel="noopener">ADR-046</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-068-inkling-2-mini-expert-repack.md" data-repo-path="blob/main/docs/adr/ADR-068-inkling-2-mini-expert-repack.md" target="_blank" rel="noopener">ADR-068</a></td>
             </tr>
             <tr>
               <td>Your data stays on your Mac</td>
               <td><span class="o-ok">No account and no telemetry. The local server accepts connections only from this Mac, and only the model download uses the network.</span></td>
-              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-062-macinfer-serve.md" data-repo-path="blob/main/docs/adr/ADR-062-macinfer-serve.md" target="_blank" rel="noopener">ADR-062</a></td>
             </tr>
             <tr>
               <td>Busy Mac under memory pressure</td>
               <td><span class="o-ok">Memory watch returns 1.1 to 1.4 GB cache blocks to macOS</span></td>
-              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-056-v4-cache-gives-memory-back.md" data-repo-path="blob/main/docs/adr/ADR-056-v4-cache-gives-memory-back.md" target="_blank" rel="noopener">ADR-056</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-072-inkling-2-mini-cache-gives-memory-back.md" data-repo-path="blob/main/docs/adr/ADR-072-inkling-2-mini-cache-gives-memory-back.md" target="_blank" rel="noopener">ADR-072</a></td>
             </tr>
             <tr>
               <td>Agent workflow integration</td>
               <td><span class="o-ok">Local Anthropic and OpenAI APIs with RAM + SSD prompt reuse</span></td>
-              <td><a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-061-v4-prompt-reuse-between-requests.md" data-repo-path="blob/main/docs/adr/ADR-061-v4-prompt-reuse-between-requests.md" target="_blank" rel="noopener">ADR-061</a>, <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/adr/ADR-077-inkling-2-mini-serve.md" data-repo-path="blob/main/docs/adr/ADR-077-inkling-2-mini-serve.md" target="_blank" rel="noopener">ADR-077</a></td>
             </tr>
           </tbody>
         </table>
       </div>
-    </section>
-
-    <section class="section" id="architecture">
-      <div class="section-head">
-        <h2>How it works</h2>
-        <p>A mixture-of-experts layer activates only a few specialist subnetworks per token. MacInfer overlaps NVMe expert reads with Metal 4 GPU compute.</p>
-      </div>
-
-      <div class="seg-tabs" role="tablist" aria-label="Execution mode">
-        <button class="seg-btn active" role="tab" aria-selected="true" data-regime="streaming">SSD streaming</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-regime="resident">Resident fast path</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-regime="watch">Memory watch</button>
-      </div>
-
-      <div class="arch-box">
-        <div class="arch-svg-wrap" id="arch-svg" role="img" aria-label="MacInfer execution schematic"></div>
-        <div class="arch-facts" id="arch-facts"></div>
-      </div>
-
-      <p class="regime-note" id="arch-caption"></p>
     </section>
 
     <section class="section" id="calculator">
@@ -276,9 +277,6 @@ curl http://127.0.0.1:8740/v1/messages \
             <code id="calc-cmd"></code>
             <button type="button" class="copy-btn" id="copy-calc-cmd">Copy</button>
           </div>
-          <p class="footnote">
-            Uses Metal's typical working set (about 75% of RAM) minus each family's fixed weights, state buffers, and safety margin (1 GiB for gpt-oss, 2 GiB for DeepSeek-V4, Inkling-2-Mini and Qwen 4).
-          </p>
         </div>
       </div>
     </section>
@@ -362,7 +360,6 @@ curl http://127.0.0.1:8740/v1/messages \
         <a href="https://github.com/macinfer/macinfer" data-repo-path="" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/macinfer/macinfer/blob/main/README.md" data-repo-path="blob/main/README.md" target="_blank" rel="noopener">README</a>
         <a href="https://github.com/macinfer/macinfer/blob/main/docs/design.md" data-repo-path="blob/main/docs/design.md" target="_blank" rel="noopener">Design</a>
-        <a href="https://github.com/macinfer/macinfer/tree/main/docs/adr" data-repo-path="tree/main/docs/adr" target="_blank" rel="noopener">ADRs</a>
         <a href="https://github.com/macinfer/macinfer/blob/main/CONTRIBUTING.md" data-repo-path="blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
         <a href="https://github.com/macinfer/macinfer/blob/main/SECURITY.md" data-repo-path="blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
         <a href="https://github.com/macinfer/macinfer/blob/main/THIRD_PARTY_NOTICES.md" data-repo-path="blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">Notices</a>

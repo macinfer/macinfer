@@ -79,7 +79,7 @@ const HERO_DEMOS = {
     cmd: "macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key",
     output: [
       '<span class="o-strong">Serving Inkling-2-Mini on http://127.0.0.1:8740</span>',
-      "routes: POST /v1/messages · GET /v1/models · /macinfer/v1/*",
+      "routes: POST /v1/messages · POST /v1/chat/completions · POST /v1/responses",
       '<span class="o-ok">POST /v1/messages 200 OK · reused 11,842 prompt tokens · first token in 0.6 s</span>'
     ].join("\n")
   },
@@ -90,143 +90,6 @@ const HERO_DEMOS = {
       "writing models/inkling-2-mini/macinfer/experts.bin       (15.70 GB)",
       '<span class="o-ok">OK: 3,072 records match source safetensors shards byte for byte (30 s)</span>'
     ].join("\n")
-  }
-};
-
-const REGIMES = {
-  streaming: {
-    svg: `
-      <svg viewBox="0 0 860 248" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, SF Pro Text, Segoe UI, sans-serif">
-        <defs>
-          <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1d4ed8"/>
-          </marker>
-          <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#525252"/>
-          </marker>
-        </defs>
-
-        <!-- Time axis -->
-        <text x="152" y="20" font-size="13" fill="#737373">Timeline (one token decode)</text>
-        <line x1="152" y1="30" x2="844" y2="30" stroke="#d4d4d4" stroke-width="1.2" marker-end="url(#arr-dark)"/>
-
-        <!-- Lane 1: Metal 4 GPU -->
-        <text x="6" y="72" font-size="15" font-weight="600" fill="#111111">Metal 4 GPU</text>
-        <text x="6" y="93" font-size="13" fill="#737373">287.8 GB/s RAM</text>
-
-        <rect x="152" y="46" width="212" height="62" rx="8" fill="#ffffff" stroke="#111111" stroke-width="1.25"/>
-        <text x="168" y="72" font-size="15" font-weight="600" fill="#111111">Layer L</text>
-        <text x="168" y="94" font-size="13" fill="#525252">Attention + hot experts</text>
-
-        <line x1="364" y1="77" x2="398" y2="77" stroke="#525252" stroke-width="1.4" marker-end="url(#arr-dark)"/>
-
-        <rect x="404" y="46" width="212" height="62" rx="8" fill="#ffffff" stroke="#111111" stroke-width="1.25"/>
-        <text x="420" y="72" font-size="15" font-weight="600" fill="#111111">Layer L + 1</text>
-        <text x="420" y="94" font-size="13" fill="#525252">Attention + loaded experts</text>
-
-        <line x1="616" y1="77" x2="650" y2="77" stroke="#525252" stroke-width="1.4" marker-end="url(#arr-dark)"/>
-
-        <rect x="656" y="46" width="190" height="62" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25" stroke-dasharray="4 3"/>
-        <text x="672" y="72" font-size="15" font-weight="600" fill="#525252">Layer L + 2</text>
-        <text x="672" y="94" font-size="13" fill="#737373">Encoded ahead on gate</text>
-
-        <!-- Lane 2: NVMe SSD -->
-        <text x="6" y="156" font-size="15" font-weight="600" fill="#111111">NVMe SSD</text>
-        <text x="6" y="177" font-size="13" fill="#737373">F_NOCACHE</text>
-
-        <rect x="152" y="130" width="212" height="62" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="168" y="156" font-size="15" font-weight="600" fill="#1d4ed8">Prefetch L + 1 experts</text>
-        <text x="168" y="178" font-size="13" fill="#525252">Demand first, then guesses</text>
-
-        <rect x="404" y="130" width="212" height="62" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="420" y="156" font-size="15" font-weight="600" fill="#1d4ed8">Prefetch L + 2 experts</text>
-        <text x="420" y="178" font-size="13" fill="#525252">10.9 to 11.5 GB/s into slots</text>
-
-        <!-- Hand-off connectors showing overlap -->
-        <path d="M 364 161 L 384 161 L 384 94 L 399 94" fill="none" stroke="#1d4ed8" stroke-width="1.6" marker-end="url(#arr-blue)"/>
-        <path d="M 616 161 L 636 161 L 636 94 L 651 94" fill="none" stroke="#1d4ed8" stroke-width="1.6" marker-end="url(#arr-blue)"/>
-
-        <!-- Overlap callout -->
-        <line x1="152" y1="210" x2="364" y2="210" stroke="#d4d4d4" stroke-width="1.2"/>
-        <line x1="152" y1="204" x2="152" y2="216" stroke="#d4d4d4" stroke-width="1.2"/>
-        <line x1="364" y1="204" x2="364" y2="216" stroke="#d4d4d4" stroke-width="1.2"/>
-        <text x="258" y="233" text-anchor="middle" font-size="13" fill="#525252">NVMe reads overlap with GPU math</text>
-      </svg>`,
-    facts: [
-      { k: "NVMe SSD", v: "Page-aligned records read with F_NOCACHE (10.9 to 11.5 GB/s)" },
-      { k: "Unified RAM", v: "Fixed weights, KV cache, and hot expert slots pinned in Metal buffers" },
-      { k: "Metal 4 GPU", v: "Register-decoded FP4/FP8 kernels and 2,048-token TensorOps prefill" }
-    ],
-    caption:
-      "While the GPU runs layer L, priority reader threads load missing experts first and then prefetch likely experts for layer L + 1 with a lookahead router or DeepSeek-V4's optional 84 MB ridge predictor."
-  },
-  resident: {
-    svg: `
-      <svg viewBox="0 0 860 218" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, SF Pro Text, Segoe UI, sans-serif">
-        <!-- Lane 1: Metal 4 GPU -->
-        <text x="6" y="64" font-size="15" font-weight="600" fill="#111111">Metal 4 GPU</text>
-        <text x="6" y="85" font-size="13" fill="#737373">Single buffer</text>
-
-        <rect x="152" y="34" width="694" height="66" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="172" y="62" font-size="15" font-weight="600" fill="#15803d">Layer 0  ·  Layer 1  ·  ...  ·  Layer N  (one unbroken command buffer)</text>
-        <text x="172" y="85" font-size="13" fill="#525252">GPU builds expert tables on-device · zero CPU hand-offs · 66.8 tok/s on gpt-oss-20b (86% ceiling)</text>
-
-        <!-- Lane 2: NVMe SSD idle -->
-        <text x="6" y="152" font-size="15" font-weight="600" fill="#737373">NVMe SSD</text>
-        <text x="6" y="173" font-size="13" fill="#a3a3a3">Idle</text>
-
-        <rect x="152" y="124" width="694" height="58" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25" stroke-dasharray="5 4"/>
-        <text x="499" y="158" text-anchor="middle" font-size="14" fill="#737373">0 GB read per token after warm-up · 100% of experts resident in unified RAM</text>
-      </svg>`,
-    facts: [
-      { k: "NVMe SSD", v: "0 GB read per token after the initial warm load" },
-      { k: "Unified RAM", v: "100% of fixed weights and routed experts pinned in RAM" },
-      { k: "Metal 4 GPU", v: "66.8 tok/s on gpt-oss-20b in one command buffer per token" }
-    ],
-    caption:
-      "When every expert fits in RAM for gpt-oss, the GPU builds expert tables itself and runs each decode token in one command buffer with zero CPU hand-offs and zero SSD reads."
-  },
-  watch: {
-    svg: `
-      <svg viewBox="0 0 860 184" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, SF Pro Text, Segoe UI, sans-serif">
-        <defs>
-          <marker id="arr-w-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#525252"/>
-          </marker>
-        </defs>
-
-        <!-- Step 1 -->
-        <rect x="8" y="24" width="248" height="132" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="26" y="52" font-size="13" fill="#737373">1. Pressure signal</text>
-        <text x="26" y="78" font-size="15" font-weight="600" fill="#111111">Other apps allocate RAM</text>
-        <text x="26" y="106" font-size="13.5" fill="#525252">macOS starts swapping</text>
-        <text x="26" y="130" font-size="13.5" fill="#525252">GPU memory waits &gt; 30%</text>
-
-        <line x1="256" y1="90" x2="298" y2="90" stroke="#525252" stroke-width="1.5" marker-end="url(#arr-w-dark)"/>
-
-        <!-- Step 2 -->
-        <rect x="304" y="24" width="252" height="132" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="322" y="52" font-size="13" fill="#737373">2. Memory watch acts</text>
-        <text x="322" y="78" font-size="15" font-weight="600" fill="#1d4ed8">Returns one cache block</text>
-        <text x="322" y="106" font-size="13.5" fill="#525252">1.4 GB (DeepSeek-V4)</text>
-        <text x="322" y="130" font-size="13.5" fill="#525252">1.1 GB (Inkling-2-Mini)</text>
-
-        <line x1="556" y1="90" x2="598" y2="90" stroke="#525252" stroke-width="1.5" marker-end="url(#arr-w-dark)"/>
-
-        <!-- Step 3 -->
-        <rect x="604" y="24" width="248" height="132" rx="8" fill="#ffffff" stroke="#d4d4d4" stroke-width="1.25"/>
-        <text x="622" y="52" font-size="13" fill="#737373">3. Inkling-2-Mini, usual apps</text>
-        <text x="622" y="78" font-size="15" font-weight="600" fill="#15803d">Speed holds</text>
-        <text x="622" y="106" font-size="13.5" fill="#525252">22.3 tok/s with the watch</text>
-        <text x="622" y="130" font-size="13.5" fill="#737373">vs 13.3 tok/s without (medians)</text>
-      </svg>`,
-    facts: [
-      { k: "Trigger", v: "Fires when macOS swaps and GPU memory waits exceed 30%" },
-      { k: "Reclaim step", v: "Releases 1.1 to 1.4 GB blocks back to macOS, down to a 2-block floor" },
-      { k: "Measured", v: "Inkling-2-Mini with the usual apps open: 20.4 to 23.0 tok/s with the watch, 6.7 to 18.2 tok/s without (ADR-072)" }
-    ],
-    caption:
-      "When GPU launch waits take over 30% of the time while macOS reads from swap, the memory watch gives expert cache blocks back to macOS one at a time, down to a two-block floor."
   }
 };
 
@@ -292,7 +155,7 @@ const BENCHMARKS = {
     groups: [
       {
         title: "When models fit in RAM: gpt-oss-20b decode",
-        sub: "Same harness, medians of 5 runs (ADR-035, 2026-11-21). On the official BF16 dense weights, MacInfer is 2.4% slower than Ollama and MLX. The llama.cpp build stores dense weights as Q8_0 and reads 31% fewer bytes per token.",
+        sub: "Same harness, medians of 5 runs (2026-11-21). On the official BF16 dense weights, MacInfer is 2.4% slower than Ollama and MLX. The llama.cpp build stores dense weights as Q8_0 and reads 31% fewer bytes per token.",
         bars: [
           { name: "MacInfer (official BF16 dense weights)", val: "63.9 tok/s", pct: 69.9, cls: "is-blue" },
           { name: "Ollama (official BF16 dense weights)", val: "65.6 tok/s", pct: 71.8, cls: "is-grey" },
@@ -416,27 +279,6 @@ function renderHeroDemo(key) {
   document.getElementById("hero-output").innerHTML = demo.output;
   document.querySelectorAll(".cmd-tab").forEach((btn) => {
     const active = btn.dataset.demo === key;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-selected", String(active));
-  });
-}
-
-function renderRegime(key) {
-  const r = REGIMES[key];
-  document.getElementById("arch-svg").innerHTML = r.svg;
-  document.getElementById("arch-facts").innerHTML = r.facts
-    .map(
-      (f) => `
-      <div class="arch-fact">
-        <span class="arch-fact-k">${f.k}</span>
-        <span class="arch-fact-v">${f.v}</span>
-      </div>`
-    )
-    .join("");
-  document.getElementById("arch-caption").textContent = r.caption;
-
-  document.querySelectorAll("[data-regime]").forEach((btn) => {
-    const active = btn.dataset.regime === key;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   });
@@ -572,7 +414,6 @@ function renderQuickStart(key) {
 function init() {
   wireRepoLinks();
   renderHeroDemo("chat");
-  renderRegime("streaming");
   updateCalculator();
   renderBenchmarks("models");
   renderQuickStart("qwen");
@@ -598,10 +439,6 @@ function init() {
   });
   document.getElementById("copy-hero-cmd").addEventListener("click", (event) => {
     copyText(HERO_DEMOS[currentDemo].cmd, event.currentTarget);
-  });
-
-  document.querySelectorAll("[data-regime]").forEach((btn) => {
-    btn.addEventListener("click", () => renderRegime(btn.dataset.regime));
   });
 
   document.getElementById("calc-chip").addEventListener("change", (event) => {

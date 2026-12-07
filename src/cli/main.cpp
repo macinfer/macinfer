@@ -1,22 +1,5 @@
-// The macinfer command-line program (design doc: Repository layout, cli/).
-//
-//   macinfer device                                 GPU name, memory limits, Metal 4 support
-//   macinfer info <model_dir> [--bandwidth GB/s]    config, decode byte budget, repack status
-//   macinfer tokenize <model_dir> <text> [--no-special]
-//   macinfer detokenize <model_dir> <id>...
-//   macinfer chat-prompt <model_dir> <user text> [--system <text>] [--effort <effort>]
-//   macinfer plan <model_dir> [--bandwidth GB/s] [--context N] [--chunk N] [--no-prefetch]
-//                 [--steps]                       the forward pass of one token, step by step
-//   macinfer profile-report <profile.jsonl>         each term of a token against its limit
-//   macinfer generate <model_dir> <prompt> [options] text for one prompt (options: see usage)
-//   macinfer chat <model_dir> [options]             a conversation with DeepSeek-V4, Inkling
-//                                                   or Qwen 4
-//   macinfer serve [<model_dir>] [options]          the Anthropic Messages API for DeepSeek-V4,
-//                                                   Inkling or Qwen 4
-//   macinfer models [--dir <models_dir>] [--json]   the model families and the model folders
-//   macinfer pull [<model>] [options]               a model from Hugging Face, checked and repacked
-//   macinfer rm <model> [options]                   a model folder, deleted after a question
-//   macinfer bench <model_dir> [--json]             the same fixed run on every Mac (ADR-086)
+// The macinfer command-line program (design doc: Repository layout, cli/). cli/help.hpp lists
+// its commands and their options, and cli/flags.hpp holds the options that each parser accepts.
 //
 // generate runs the whole text path: the chat prompt, sampling, the streamed answer, the
 // statistics and the profile. The model folder's config.json picks the model: gpt-oss with
@@ -58,6 +41,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "cli/flags.hpp"
+#include "cli/help.hpp"
 #include "core/chip_specs.hpp"
 #include "core/file_io.hpp"
 #include "core/memory_stats.hpp"
@@ -106,6 +91,7 @@ extern char** environ;
 namespace {
 
 using namespace macinfer;
+using namespace macinfer::cli;
 
 constexpr double kGB = 1e9;
 
@@ -114,110 +100,9 @@ double gb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / kGB;
 }
 
-void print_usage() {
-    std::println(stderr,
-                 "MacInfer {}\n"
-                 "usage:\n"
-                 "  macinfer device\n"
-                 "  macinfer info <model_dir> [--bandwidth <GB/s>]\n"
-                 "  macinfer tokenize <model_dir> <text> [--no-special]\n"
-                 "  macinfer detokenize <model_dir> <id>...\n"
-                 "  macinfer chat-prompt <model_dir> <user text> [--system <text>] "
-                 "[--effort <effort>]\n"
-                 "  macinfer plan <model_dir> [--bandwidth <GB/s>] [--context <N>] "
-                 "[--chunk <N>] [--no-prefetch] [--steps]\n"
-                 "  macinfer profile-report <profile.jsonl>\n"
-                 "  macinfer generate <model_dir> <prompt> [--prompt-file <file>] [--raw] "
-                 "[--system <text>]\n"
-                 "        [--effort low|medium|high] [--max-tokens <N>] [--temperature <T>] "
-                 "[--top-p <P>] [--seed <N>]\n"
-                 "        [--show-reasoning] [--profile <out.jsonl>] [--context <N>] "
-                 "[--cache-gb <GB>] [--bandwidth <GB/s>]\n"
-                 "        [--ssd <GB/s>] [--cpu] [--no-prefetch] [--prefetch-guesses <N>] "
-                 "[--trace <out.jsonl>]\n"
-                 "        [--prefill-chunk <N>] [--date <YYYY-MM-DD>]\n"
-                 "  macinfer chat <model_dir> [--system <text>] [--effort none|low|high|max] "
-                 "[--max-tokens <N>]\n"
-                 "        [--temperature <T>] [--top-p <P>] [--seed <N>] [--hide-reasoning] "
-                 "[--context <N>] [--cache-gb <GB>]\n"
-                 "        [--no-prefetch] [--prefetch-guesses <N>] [--prefill-chunk <N>] "
-                 "[--fixed-cache] [--trace <out.jsonl>]\n"
-                 "        [--cache-bonus <B>]\n"
-                 "  macinfer serve [<model_dir>] [--port <N>] [--api-key-file <file>] "
-                 "[--exit-with-stdin] [--context <N>]\n"
-                 "        [--cache-gb <GB>] [--cache-bonus <B>] [--checkpoints <N>] "
-                 "[--park-mb <MB>] [--slot-gb <GB>] [--slot-dir <dir>]\n"
-                 "        [--temperature <T>] [--top-p <P>] [--seed <N>] [--no-prefetch] "
-                 "[--prefetch-guesses <N>] [--prefill-chunk <N>]\n"
-                 "        [--fixed-cache] [--trace <out.jsonl>]\n"
-                 "  macinfer models [--dir <models_dir>] [--json]\n"
-                 "  macinfer pull [<model>] [--dir <models_dir>] [--no-repack] [--verify] "
-                 "[--jobs <N>]\n"
-                 "  macinfer rm <model> [--dir <models_dir>] [--yes]\n"
-                 "  macinfer bench <model_dir> [--json] [--cache-gb <GB>] [--cache-bonus <B>]\n"
-                 "serve listens on 127.0.0.1 (port 8740 by default) and answers POST /v1/messages "
-                 "of the Anthropic API\nand POST /v1/chat/completions and POST /v1/responses of "
-                 "the OpenAI API.\n"
-                 "Its control API under /macinfer/v1/ gives the status (GET status, GET events) "
-                 "and what it runs\n(GET capabilities), cancels a request (POST cancel), and "
-                 "loads or unloads the model (POST or\nDELETE model). GET /v1/models lists the "
-                 "loaded model. Without <model_dir> it starts with no model.\n"
-                 "With --exit-with-stdin it stops when its input ends, for an app that starts it.\n"
-                 "--checkpoints N (4 by default) keeps N copies of the model's rolling state, so "
-                 "a retry or a changed\nmessage does not read the whole prompt again. Each copy "
-                 "takes about 18 MB for DeepSeek-V4-Flash.\n"
-                 "--park-mb MB (1024 by default) is the RAM for one parked conversation: a "
-                 "request of another\nconversation, such as a title request, parks the live one, "
-                 "and a later request brings it back\nwithout reading. 0 parks none.\n"
-                 "--slot-gb GB (8 by default) is the SSD room for saved conversations: one that "
-                 "leaves RAM, and every\nconversation when the server stops, goes into a slot "
-                 "in --slot-dir (~/Library/Caches/macinfer/slots\nby default). A request that a "
-                 "slot serves loads it instead of reading the prompt. 0 saves none.\n"
-                 "For DeepSeek-V4, --effort none is chat mode (the default), and low, high or max "
-                 "is thinking mode.\n"
-                 "For Inkling-2-Mini, --effort is none, minimal, low, medium, high (the default), "
-                 "xhigh, max or a number\nfrom 0 to 0.99. chat, generate and chat-prompt run it.\n"
-                 "For Qwen 4, --effort is xhigh, high (the default), low or off. chat, generate "
-                 "and chat-prompt run it.\nIt samples with temperature 1, top-p 0.95 and --top-k "
-                 "20, or temperature 0.7 and top-p 0.8 with\n--effort off, as its model card "
-                 "says. It reads a prompt in passes of up to 2048\ntokens; --prefill-chunk 1 "
-                 "reads it token by token.\n"
-                 "When RAM is short, the expert cache of DeepSeek-V4, Inkling-2-Mini and Qwen 4 "
-                 "gives memory back to\nother apps; --fixed-cache keeps its size.\n"
-                 "--cache-bonus B (DeepSeek-V4) prefers experts in the cache when the router's "
-                 "scores are within B: faster, but the answers change and differ from run to "
-                 "run. The default is 0.32; --cache-bonus 0 gives the exact model.\n"
-                 "serve <folder> of Inkling-2-Mini serves it with --context 65536, --checkpoints 3 "
-                 "and --park-mb 2048 by\ndefault. A checkpoint takes about 172 MB, and the "
-                 "automatic cache leaves that RAM free. It has no\n--cache-bonus or --trace.\n"
-                 "serve <folder> of Qwen 4 serves it with --context 65536 by default. A "
-                 "checkpoint takes about 66 MB.\nIt samples with temperature 1, top-p 0.95 and "
-                 "--top-k 20 unless a request gives its own values.\nIt has no --cache-bonus or "
-                 "--trace. One server runs one model family: the folder picks it, and\nwithout a "
-                 "folder the server is DeepSeek-V4's.\n"
-                 "models lists the model families that serve runs, whether each thinks by "
-                 "default, its efforts and\ndefault context, and the model folders in --dir (or "
-                 "$MACINFER_MODELS_DIR, or ~/.macinfer/models): the\nfamily of each, whether "
-                 "serve runs it, whether it is repacked, and its longest context.\n"
-                 "pull downloads a model from Hugging Face into --dir (or $MACINFER_MODELS_DIR, "
-                 "or ~/.macinfer/models),\nchecks the checksum of every file and runs "
-                 "macinfer-repack. <model> is a name that `macinfer pull` lists,\nor a repo id "
-                 "owner/name[@revision]. A break leaves .part files, and the next pull "
-                 "continues them.\n--verify reads every file again. HF_TOKEN is a token for "
-                 "gated repos, and HF_ENDPOINT a mirror of\nHugging Face.\n"
-                 "--json prints one JSON object, for an app.\n"
-                 "bench reads a fixed prompt of 1,024 gpt-oss tokens and writes 256 tokens with "
-                 "greedy sampling, the same\non every Mac, then prints the speeds and one summary "
-                 "line to post. --json prints one JSON object instead.\n"
-                 "generate takes the same DeepSeek-V4 options, with --prompt-file, --raw and "
-                 "--show-reasoning.\n"
-                 "--bandwidth is the RAM bandwidth for the time estimates. Without it, Apple's "
-                 "figure for this Mac's chip is used.\n"
-                 "--date is the date in the harmony prompt. Without it, today's date is used, so "
-                 "the answer can change from day to day.\n"
-                 "--prefill-chunk is the most prompt tokens per pass: 2048 by default, 512 with "
-                 "--cpu.",
-                 version());
+// `macinfer --help` on stdout, or the same text on stderr after a call without a command.
+void print_usage(std::FILE* stream) {
+    std::print(stream, "{}", top_help(version()));
 }
 
 int report(const Error& error) {
@@ -828,12 +713,6 @@ std::optional<DeepseekSetup> deepseek_setup(const std::vector<std::string>& args
     return setup;
 }
 
-// The options that `generate` and `chat` share for DeepSeek-V4.
-constexpr std::array<std::string_view, 12> kDeepseekWithValue = {
-    "--system",   "--effort",     "--max-tokens", "--temperature",      "--top-p",
-    "--seed",     "--context",    "--trace",      "--prefetch-guesses", "--prefill-chunk",
-    "--cache-gb", "--cache-bonus"};
-
 // Prints the reasoning dim on stderr and the answer on stdout, as `generate` does for gpt-oss.
 struct ReasoningPrinter {
     bool show = true;
@@ -881,11 +760,8 @@ const char* stop_text(generate::StopReason stop) {
 // `generate` for DeepSeek-V4: one prompt in, the answer out.
 int cmd_generate_deepseek(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    std::vector<std::string_view> with_value(kDeepseekWithValue.begin(), kDeepseekWithValue.end());
-    with_value.push_back("--prompt-file");
-    static constexpr std::array<std::string_view, 4> kAlone = {"--raw", "--show-reasoning",
-                                                               "--no-prefetch", "--fixed-cache"};
-    const auto positional = positional_args(args, with_value, kAlone);
+    const auto positional =
+        positional_args(args, kGenerateDeepseekWithValue, kGenerateDeepseekAlone);
     if (!positional) {
         return 2;
     }
@@ -1052,9 +928,7 @@ int cmd_chat(const std::vector<std::string>& args) {
                      dir.string());
         return 2;
     }
-    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--hide-reasoning",
-                                                               "--fixed-cache"};
-    const auto positional = positional_args(args, kDeepseekWithValue, kAlone);
+    const auto positional = positional_args(args, kDeepseekWithValue, kChatDeepseekAlone);
     if (!positional) {
         return 2;
     }
@@ -1161,10 +1035,6 @@ struct Inkling2Setup {
     std::uint64_t seed = 0;
 };
 
-constexpr std::array<std::string_view, 10> kInkling2WithValue = {
-    "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
-    "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
-
 std::optional<Inkling2Setup> inkling2_setup(const std::vector<std::string>& args,
                                             const std::filesystem::path& dir,
                                             double default_context, double default_max_tokens) {
@@ -1211,11 +1081,8 @@ std::optional<Inkling2Setup> inkling2_setup(const std::vector<std::string>& args
 // turn (generate/inkling2_conversation.hpp).
 int cmd_generate_inkling2(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    std::vector<std::string_view> with_value(kInkling2WithValue.begin(), kInkling2WithValue.end());
-    with_value.push_back("--prompt-file");
-    static constexpr std::array<std::string_view, 3> kAlone = {"--show-reasoning", "--fixed-cache",
-                                                               "--no-prefetch"};
-    const auto positional = positional_args(args, with_value, kAlone);
+    const auto positional =
+        positional_args(args, kGenerateInkling2WithValue, kGenerateInkling2Alone);
     if (!positional) {
         return 2;
     }
@@ -1294,9 +1161,7 @@ std::string chat_limit_note(int limit, int asked) {
 // each turn reads only its new tokens (generate/inkling2_conversation.hpp).
 int cmd_chat_inkling2(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 3> kAlone = {"--hide-reasoning", "--fixed-cache",
-                                                               "--no-prefetch"};
-    const auto positional = positional_args(args, kInkling2WithValue, kAlone);
+    const auto positional = positional_args(args, kInkling2WithValue, kChatInkling2Alone);
     if (!positional) {
         return 2;
     }
@@ -1409,10 +1274,6 @@ struct Qwen4Setup {
     std::uint64_t seed = 0;
 };
 
-constexpr std::array<std::string_view, 10> kQwen4WithValue = {
-    "--system", "--effort", "--max-tokens", "--temperature", "--top-p",
-    "--top-k",  "--seed",   "--context",    "--cache-gb",    "--prefill-chunk"};
-
 std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
                                       const std::filesystem::path& dir, double default_context,
                                       double default_max_tokens) {
@@ -1466,10 +1327,7 @@ std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
 // (generate/qwen4_conversation.hpp).
 int cmd_generate_qwen4(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    std::vector<std::string_view> with_value(kQwen4WithValue.begin(), kQwen4WithValue.end());
-    with_value.push_back("--prompt-file");
-    static constexpr std::array<std::string_view, 2> kAlone = {"--show-reasoning", "--fixed-cache"};
-    const auto positional = positional_args(args, with_value, kAlone);
+    const auto positional = positional_args(args, kGenerateQwen4WithValue, kGenerateQwen4Alone);
     if (!positional) {
         return 2;
     }
@@ -1533,8 +1391,7 @@ int cmd_generate_qwen4(const std::vector<std::string>& args) {
 // reads only its new tokens (generate/qwen4_conversation.hpp).
 int cmd_chat_qwen4(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 2> kAlone = {"--hide-reasoning", "--fixed-cache"};
-    const auto positional = positional_args(args, kQwen4WithValue, kAlone);
+    const auto positional = positional_args(args, kQwen4WithValue, kChatQwen4Alone);
     if (!positional) {
         return 2;
     }
@@ -1695,12 +1552,10 @@ std::filesystem::path models_dir(const std::vector<std::string>& args) {
 // its three places names a folder that exists, the list of folders is empty. --json prints one
 // JSON object, and without it a table.
 int cmd_models(const std::vector<std::string>& args) {
-    static constexpr std::array<std::string_view, 1> kWithValue = {"--dir"};
-    static constexpr std::array<std::string_view, 1> kAlone = {"--json"};
     // positional_args() starts after a model folder, and models has none.
     std::vector<std::string> checked = {std::string()};
     checked.insert(checked.end(), args.begin(), args.end());
-    const auto positional = positional_args(checked, kWithValue, kAlone);
+    const auto positional = positional_args(checked, kModelsWithValue, kModelsAlone);
     if (!positional) {
         return 2;
     }
@@ -1813,12 +1668,10 @@ int cmd_models(const std::vector<std::string>& args) {
 // shows, a short name of pull or a Hugging Face repo id. rm asks before it deletes, unless
 // --yes. When stdin is not a terminal, nobody can answer, so rm then needs --yes.
 int cmd_rm(const std::vector<std::string>& args) {
-    static constexpr std::array<std::string_view, 1> kWithValue = {"--dir"};
-    static constexpr std::array<std::string_view, 1> kAlone = {"--yes"};
     // positional_args() starts after a model folder, and the model of rm is a name.
     std::vector<std::string> checked = {std::string()};
     checked.insert(checked.end(), args.begin(), args.end());
-    const auto positional = positional_args(checked, kWithValue, kAlone);
+    const auto positional = positional_args(checked, kRmWithValue, kRmAlone);
     if (!positional) {
         return 2;
     }
@@ -2022,11 +1875,9 @@ int run_repack(const std::filesystem::path& folder) {
 int cmd_pull(const std::vector<std::string>& args) {
     // An app reads the lines through a pipe, so each line must go out when it is printed.
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    static constexpr std::array<std::string_view, 2> kWithValue = {"--dir", "--jobs"};
-    static constexpr std::array<std::string_view, 2> kAlone = {"--no-repack", "--verify"};
     std::vector<std::string> checked = {std::string()};
     checked.insert(checked.end(), args.begin(), args.end());
-    const auto positional = positional_args(checked, kWithValue, kAlone);
+    const auto positional = positional_args(checked, kPullWithValue, kPullAlone);
     if (!positional) {
         return 2;
     }
@@ -2132,13 +1983,7 @@ int cmd_serve(const std::vector<std::string>& given) {
                      dir.string());
         return 2;
     }
-    static constexpr std::array<std::string_view, 15> kWithValue = {
-        "--port",        "--api-key-file", "--temperature",      "--top-p",         "--seed",
-        "--context",     "--trace",        "--prefetch-guesses", "--prefill-chunk", "--cache-gb",
-        "--cache-bonus", "--checkpoints",  "--park-mb",          "--slot-gb",       "--slot-dir"};
-    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--fixed-cache",
-                                                               "--exit-with-stdin"};
-    const auto positional = positional_args(args, kWithValue, kAlone);
+    const auto positional = positional_args(args, kServeDeepseekWithValue, kServeAlone);
     if (!positional) {
         return 2;
     }
@@ -2307,13 +2152,7 @@ std::string inkling2_slot_key(const std::filesystem::path& dir) {
 // which the expert cache gives up too.
 int cmd_serve_inkling2(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 13> kWithValue = {
-        "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
-        "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
-        "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
-    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--fixed-cache",
-                                                               "--exit-with-stdin"};
-    const auto positional = positional_args(args, kWithValue, kAlone);
+    const auto positional = positional_args(args, kServeInkling2WithValue, kServeAlone);
     if (!positional) {
         return 2;
     }
@@ -2500,13 +2339,7 @@ std::string repack_slot_key(const std::filesystem::path& dir, std::string_view f
 // the checkpoints and the parked conversation, as for Inkling-2-Mini (ADR-077).
 int cmd_serve_qwen4(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
-    static constexpr std::array<std::string_view, 13> kWithValue = {
-        "--port",    "--api-key-file", "--temperature",  "--top-p",       "--top-k",
-        "--seed",    "--context",      "--cache-gb",     "--checkpoints", "--park-mb",
-        "--slot-gb", "--slot-dir",     "--prefill-chunk"};
-    static constexpr std::array<std::string_view, 3> kAlone = {"--no-prefetch", "--fixed-cache",
-                                                               "--exit-with-stdin"};
-    const auto positional = positional_args(args, kWithValue, kAlone);
+    const auto positional = positional_args(args, kServeQwen4WithValue, kServeAlone);
     if (!positional) {
         return 2;
     }
@@ -2670,24 +2503,17 @@ int cmd_generate(const std::vector<std::string>& args) {
     }
     // Options that take a value, and options that stand alone. Anything else that starts
     // with "--" is a typo, and a typo must not pass silently.
-    static constexpr std::array<std::string_view, 16> kWithValue = {
-        "--prompt-file",      "--system",   "--effort",        "--max-tokens",
-        "--temperature",      "--top-p",    "--seed",          "--profile",
-        "--context",          "--cache-gb", "--bandwidth",     "--ssd",
-        "--prefetch-guesses", "--trace",    "--prefill-chunk", "--date"};
-    static constexpr std::array<std::string_view, 4> kAlone = {"--raw", "--show-reasoning",
-                                                               "--no-prefetch", "--cpu"};
     std::vector<std::string> positional;
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view arg = args[i];
-        if (std::ranges::contains(kWithValue, arg)) {
+        if (std::ranges::contains(kGenerateGptOssWithValue, arg)) {
             if (i + 1 == args.size()) {
                 // flag_value() would find nothing and the default would apply in silence.
                 std::println(stderr, "error: {} needs a value", arg);
                 return 2;
             }
             ++i; // skip the value
-        } else if (std::ranges::contains(kAlone, arg)) {
+        } else if (std::ranges::contains(kGenerateGptOssAlone, arg)) {
             continue;
         } else if (arg.starts_with("--")) {
             std::println(stderr, "error: unknown option {}", arg);
@@ -2954,9 +2780,7 @@ int run_bench(const BenchRunner& runner, const tokenizer::BpeTokenizer& tokenize
 // `generate` gives them by default, with the context of profile::kBenchContext.
 int cmd_bench(const std::vector<std::string>& args) {
     const std::filesystem::path dir = std::filesystem::path(args[0]).lexically_normal();
-    static constexpr std::array<std::string_view, 2> kWithValue = {"--cache-gb", "--cache-bonus"};
-    static constexpr std::array<std::string_view, 1> kAlone = {"--json"};
-    const auto positional = positional_args(args, kWithValue, kAlone);
+    const auto positional = positional_args(args, kBenchWithValue, kBenchAlone);
     if (!positional) {
         return 2;
     }
@@ -3054,14 +2878,36 @@ int cmd_bench(const std::vector<std::string>& args) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
-    if (args.empty() || args[0] == "--help" || args[0] == "-h") {
-        print_usage();
-        return args.empty() ? 2 : 0;
+    if (args.empty()) {
+        // A call without a command is a mistake, so the list goes to stderr with exit code 2.
+        print_usage(stderr);
+        return 2;
     }
     const std::string command = args[0];
     args.erase(args.begin());
+    if (command == "--help" || command == "-h" || (command == "help" && args.empty())) {
+        // Help that a person asks for goes to stdout, so `macinfer --help | less` works.
+        print_usage(stdout);
+        return 0;
+    }
     if (command == "--version") {
         std::println("MacInfer {}", version());
+        return 0;
+    }
+    // `macinfer help <command>` is the same as `macinfer <command> --help`.
+    const std::string& name = command == "help" ? args.front() : command;
+    const CommandHelp* help = find_command(name);
+    if (help == nullptr) {
+        std::println(stderr,
+                     "error: unknown command \"{}\"\nRun \"macinfer --help\" to list the "
+                     "commands.",
+                     name);
+        return 2;
+    }
+    // --help or -h after a command prints its help before the command reads any argument, so a
+    // command never takes "--help" for a model folder or an unknown option.
+    if (command == "help" || asks_for_help(args)) {
+        std::print("{}", command_help(*help));
         return 0;
     }
     if (command == "device") {
@@ -3106,6 +2952,7 @@ int main(int argc, char** argv) {
     if (command == "bench" && !args.empty()) {
         return cmd_bench(args);
     }
-    print_usage();
+    // The command is known, but its arguments are too few.
+    std::println(stderr, "{}", usage_error(*help));
     return 2;
 }

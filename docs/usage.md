@@ -49,7 +49,7 @@ macinfer models
 macinfer rm gpt-oss-20b
 ```
 
-`macinfer rm` asks before it deletes. In a script, add `--yes`. It deletes only folders inside the models folder, and only folders that hold a model ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)). Release 0.2.0 does not have `macinfer rm` or these columns of `macinfer models`. Builds from the `main` branch have them.
+`macinfer rm` asks before it deletes. In a script, add `--yes`. It deletes only folders inside the models folder, and only folders that hold a model ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)).
 
 To see one folder in detail, run `macinfer info` with the path of the folder. It shows the family, the longest context, the size, the source, the repack and the state of the folder. If the folder needs a step, such as a repack, `info` prints the command for it:
 

@@ -575,7 +575,7 @@ function init() {
   renderRegime("streaming");
   updateCalculator();
   renderBenchmarks("models");
-  renderQuickStart("inkling");
+  renderQuickStart("qwen");
 
   const menuBtn = document.getElementById("menu-toggle");
   const mobileNav = document.getElementById("mobile-nav");

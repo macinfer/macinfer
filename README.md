@@ -1,5 +1,13 @@
 <h1 align="center"><img src="site/brand/macinfer-logo-white.svg" alt="MacInfer" width="420"></h1>
 
+<p align="center">
+  <a href="https://github.com/macinfer/macinfer/actions/workflows/ci.yml"><img src="https://github.com/macinfer/macinfer/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/macinfer/macinfer/releases/latest"><img src="https://img.shields.io/github/v/release/macinfer/macinfer" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
+  <img src="https://img.shields.io/badge/Apple%20silicon-M2%20or%20later-black?logo=apple" alt="Apple silicon M2 or later">
+  <a href="https://github.com/sponsors/JonathanBerhe"><img src="https://img.shields.io/badge/sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors" alt="Sponsor"></a>
+</p>
+
 MacInfer runs large open language models on your Mac. It needs no cloud service and no account, and your prompts stay on your computer.
 
 MacInfer is made for mixture-of-experts models. Such a model splits its knowledge into many small parts, called experts. For each token (a word or a part of a word), it uses only a few experts. MacInfer keeps the experts that the model uses most in RAM. If the model needs another expert, MacInfer reads it from the SSD. So your Mac can run a model that is much larger than its memory.
@@ -7,6 +15,30 @@ MacInfer is made for mixture-of-experts models. Such a model splits its knowledg
 https://github.com/user-attachments/assets/bb7dbb70-cd47-4b22-a742-ffbb1593cef9
 
 Qwen4-35B-A3B explains mixture-of-experts models, then rewrites its NumPy code in PyTorch. It runs in real time on a Mac with an M5 Pro and 24 GB of RAM. The first answer starts with an empty expert cache at 10 tokens per second, and the second reaches 17.
+
+## Get started
+
+You need a Mac with Apple silicon, M2 or later, and macOS 27.2 or later.
+
+1. Install MacInfer with Homebrew:
+
+   ```bash
+   brew install macinfer/tap/macinfer
+   ```
+
+2. Download Qwen4-35B-A3B. The command checks each file and prepares the model for MacInfer. You need about 120 GB of free SSD space:
+
+   ```bash
+   macinfer pull qwen4-35b-a3b-fp8
+   ```
+
+3. Start a chat:
+
+   ```bash
+   macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
+   ```
+
+To try another model, change the name. For example, `macinfer pull inkling-2-mini` gets a smaller model of about 20 GB. To list the model names, run `macinfer pull` without a name.
 
 ## Why MacInfer
 
@@ -22,7 +54,7 @@ You pay nothing per token, and your prompts never leave your computer.
 
 MacInfer runs four model families today:
 
-- Inkling-2-Mini from Thinking Machines, about 20 GB. Start with this model: it is small and quick, and it works for chat and with coding agents.
+- Inkling-2-Mini from Thinking Machines, about 20 GB. It is small and quick, and it is the practical model for coding agents on a 24 GB Mac.
 - Qwen4-35B-A3B from Qwen, 58.5 GB in its official FP8 release. It needs about 120 GB of free SSD space for the download and the repack. A Mac with an M5 Pro and 24 GB of RAM decodes it at about 30 tokens per second.
 - DeepSeek-V4-Flash from DeepSeek, 284 billion parameters in 156 GB. It is larger than the RAM of most Macs, and it needs about 330 GB of free SSD space for the download and the repack.
 - gpt-oss-20b from OpenAI, about 14 GB. It fits in RAM and answers single prompts fast.
@@ -46,30 +78,6 @@ MacInfer is a native C++ and Metal 4 inference engine built only for Apple silic
 
 If you want exact official weights on a 16 GB or 24 GB Mac, choose MacInfer. You can run a 156 GB model such as `DeepSeek-V4-Flash-0731` with no re-quantization and no wait for third-party GGUF files.
 
-## Get started
-
-You need a Mac with Apple silicon, M2 or later, and macOS 27.2 or later.
-
-1. Install MacInfer with Homebrew:
-
-   ```bash
-   brew install macinfer/tap/macinfer
-   ```
-
-2. Download Inkling-2-Mini. The command checks each file and prepares the model for MacInfer:
-
-   ```bash
-   macinfer pull inkling-2-mini
-   ```
-
-3. Start a chat:
-
-   ```bash
-   macinfer chat ~/.macinfer/models/inkling-2-mini
-   ```
-
-To try another model, change the name, for example `macinfer pull deepseek-v4-flash-0731`. To list the model names, run `macinfer pull` without a name.
-
 ## Use MacInfer from other apps
 
 `macinfer serve` starts a local server that speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs. Apps on your Mac can then use the local model in place of a cloud model.
@@ -79,7 +87,7 @@ The server can ask apps for an API key. The key is a password that you choose. M
 ```bash
 openssl rand -hex 32 > ~/.macinfer-key
 chmod 600 ~/.macinfer-key
-macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key
+macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8 --api-key-file ~/.macinfer-key
 ```
 
 Give the same key to your app. If you start the server without `--api-key-file`, it accepts any key. The server listens only on `127.0.0.1`, so other computers cannot connect to it.
@@ -91,7 +99,7 @@ curl http://127.0.0.1:8740/v1/messages \
   -H "content-type: application/json" \
   -H "x-api-key: $(head -n 1 ~/.macinfer-key)" \
   -d '{
-    "model": "inkling-2-mini",
+    "model": "qwen4-35b-a3b-fp8",
     "max_tokens": 1024,
     "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'
@@ -104,7 +112,7 @@ curl http://127.0.0.1:8740/v1/chat/completions \
   -H "content-type: application/json" \
   -H "authorization: Bearer $(head -n 1 ~/.macinfer-key)" \
   -d '{
-    "model": "inkling-2-mini",
+    "model": "qwen4-35b-a3b-fp8",
     "max_completion_tokens": 1024,
     "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
   }'
@@ -121,6 +129,8 @@ MacInfer is open source, and help is welcome. Here are good places to start:
 - Try MacInfer with your coding agent, and report what works and what does not.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. If you use AI tools, also read the [AI usage policy](AI_POLICY.md).
+
+If MacInfer is useful to you, you can support its development on [GitHub Sponsors](https://github.com/sponsors/JonathanBerhe).
 
 ## Learn more
 

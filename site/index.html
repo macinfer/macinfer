@@ -17,8 +17,7 @@
 
       <nav class="nav" id="primary-nav" aria-label="Primary navigation">
         <a href="#quickstart">Quick Start</a>
-        <a href="#server">Anthropic API</a>
-        <a href="#architecture">How it works</a>
+        <a href="#server">APIs</a>
         <a href="#calculator">Calculator</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#models">Models</a>
@@ -34,8 +33,7 @@
     <nav class="mobile-nav" id="mobile-nav" hidden aria-label="Mobile navigation">
       <div class="container mobile-nav-inner">
         <a href="#quickstart">Quick Start</a>
-        <a href="#server">Anthropic API</a>
-        <a href="#architecture">How it works</a>
+        <a href="#server">APIs</a>
         <a href="#calculator">Calculator</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#models">Models</a>
@@ -71,7 +69,7 @@
           <div class="proof-desc">Official 4-bit and 8-bit checkpoints compared byte for byte</div>
         </div>
         <div class="proof-item">
-          <div class="proof-val">Drop-in Anthropic API</div>
+          <div class="proof-val">Anthropic and OpenAI APIs</div>
           <div class="proof-desc">Local <code>127.0.0.1:8740</code> backend for coding agents and SDKs</div>
         </div>
       </div>
@@ -110,8 +108,37 @@
 
     <section class="section" id="server">
       <div class="section-head">
-        <h2>Drop-in local backend for coding agents and AI SDKs</h2>
-        <p><code>macinfer serve</code> exposes the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs on <code>127.0.0.1:8740</code> with tool use, thinking effort levels, prompt-state reuse across turns, and <code>/macinfer/v1/</code> control routes. It rejects browser <code>Origin</code> headers and non-localhost <code>Host</code> headers to stop DNS rebinding.</p>
+        <h2>Local APIs for coding agents and apps</h2>
+        <p><code>macinfer serve</code> starts a server on <code>127.0.0.1:8740</code> that only this Mac can reach. It supports three APIs:</p>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table api-table">
+          <thead>
+            <tr>
+              <th>API</th>
+              <th>Route</th>
+              <th>Used by</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Anthropic Messages</td>
+              <td><code>POST /v1/messages</code></td>
+              <td>Claude Code, OpenCode, Pi, Zed</td>
+            </tr>
+            <tr>
+              <td>OpenAI Chat Completions</td>
+              <td><code>POST /v1/chat/completions</code></td>
+              <td>Apps built on the OpenAI SDK</td>
+            </tr>
+            <tr>
+              <td>OpenAI Responses</td>
+              <td><code>POST /v1/responses</code></td>
+              <td>Codex</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <div class="code-block">
@@ -170,26 +197,6 @@ curl http://127.0.0.1:8740/v1/messages \
           </tbody>
         </table>
       </div>
-    </section>
-
-    <section class="section" id="architecture">
-      <div class="section-head">
-        <h2>How it works</h2>
-        <p>A mixture-of-experts layer activates only a few specialist subnetworks per token. MacInfer overlaps NVMe expert reads with Metal 4 GPU compute.</p>
-      </div>
-
-      <div class="seg-tabs" role="tablist" aria-label="Execution mode">
-        <button class="seg-btn active" role="tab" aria-selected="true" data-regime="streaming">SSD streaming</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-regime="resident">Resident fast path</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-regime="watch">Memory watch</button>
-      </div>
-
-      <div class="arch-box">
-        <div class="arch-svg-wrap" id="arch-svg" role="img" aria-label="MacInfer execution schematic"></div>
-        <div class="arch-facts" id="arch-facts"></div>
-      </div>
-
-      <p class="regime-note" id="arch-caption"></p>
     </section>
 
     <section class="section" id="calculator">
@@ -270,9 +277,6 @@ curl http://127.0.0.1:8740/v1/messages \
             <code id="calc-cmd"></code>
             <button type="button" class="copy-btn" id="copy-calc-cmd">Copy</button>
           </div>
-          <p class="footnote">
-            Uses Metal's typical working set (about 75% of RAM) minus each family's fixed weights, state buffers, and safety margin (1 GiB for gpt-oss, 2 GiB for DeepSeek-V4, Inkling-2-Mini and Qwen 4).
-          </p>
         </div>
       </div>
     </section>

@@ -38,6 +38,7 @@ add_executable(macinfer_tests
   tokenizer/inkling2_tokenizer_test.cpp
   tokenizer/qwen4_tokenizer_test.cpp
   tokenizer/qwen4_parser_test.cpp
+  tokenizer/glm5_next_chat_test.cpp
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp
@@ -50,6 +51,7 @@ add_executable(macinfer_tests
   server/qwen4_server_test.cpp
   server/qwen4_control_test.cpp
   server/qwen4_chat_completions_test.cpp
+  server/glm5_next_format_test.cpp
   server/responses_test.cpp
   server/inkling2_responses_test.cpp
   hub/hub_test.cpp
@@ -61,6 +63,7 @@ add_executable(macinfer_tests
   generate/conversation_test.cpp
   generate/inkling2_conversation_test.cpp
   generate/qwen4_conversation_test.cpp
+  generate/glm5_next_conversation_test.cpp
   generate/greedy_gate_test.cpp
   generate/prefix_state_test.cpp
   generate/state_slots_test.cpp

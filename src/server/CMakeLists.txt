@@ -19,4 +19,5 @@ target_sources(macinfer_engine PRIVATE
   deepseek_v4/format.cpp
   inkling2/format.cpp
   qwen4/format.cpp
+  glm5_next/format.cpp
 )

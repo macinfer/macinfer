@@ -3,12 +3,14 @@
 //
 // generate runs the whole text path: the chat prompt, sampling, the streamed answer, the
 // statistics and the profile. The model folder's config.json picks the model: gpt-oss with
-// the harmony format, DeepSeek-V4, Inkling-2-Mini or Qwen 4 with its own format. Each runner first
-// lists what a run still needs, such as the repacked weights or the Metal kernels.
+// the harmony format, DeepSeek-V4, Inkling-2-Mini, Qwen 4 or GLM-5.3-Flash with its own format.
+// Each runner first lists what a run still needs, such as the repacked weights or the Metal
+// kernels.
 //
 // chat keeps the model's state between turns, so each turn reads only its new tokens
 // (generate/conversation.hpp for DeepSeek-V4, generate/inkling2_conversation.hpp for
-// Inkling-2-Mini, generate/qwen4_conversation.hpp for Qwen 4). It runs these three models only.
+// Inkling-2-Mini, generate/qwen4_conversation.hpp for Qwen 4,
+// generate/glm5_next_conversation.hpp for GLM-5.3-Flash).
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -54,6 +56,7 @@
 #include "experts/repack.hpp"
 #include "generate/conversation.hpp"
 #include "generate/generation_config.hpp"
+#include "generate/glm5_next_conversation.hpp"
 #include "generate/inkling2_conversation.hpp"
 #include "generate/qwen4_conversation.hpp"
 #include "generate/session.hpp"
@@ -65,6 +68,7 @@
 #include "metal/foundation.hpp"
 #include "model/deepseek_v4/runner.hpp"
 #include "model/family.hpp"
+#include "model/glm5_next/runner.hpp"
 #include "model/gpt_oss/config.hpp"
 #include "model/gpt_oss/plan.hpp"
 #include "model/gpt_oss/runner.hpp"
@@ -76,12 +80,14 @@
 #include "profile/profile.hpp"
 #include "server/catalog.hpp"
 #include "server/deepseek_v4/format.hpp"
+#include "server/glm5_next/format.hpp"
 #include "server/inkling2/format.hpp"
 #include "server/qwen4/format.hpp"
 #include "server/shared/serve.hpp"
 #include "tokenizer/bpe.hpp"
 #include "tokenizer/chat_format.hpp"
 #include "tokenizer/deepseek_chat.hpp"
+#include "tokenizer/glm5_next_chat.hpp"
 #include "tokenizer/inkling2_chat.hpp"
 #include "tokenizer/qwen4_chat.hpp"
 
@@ -258,6 +264,26 @@ std::optional<std::string> qwen4_effort(const std::vector<std::string>& args) {
         return value;
     }
     std::println(stderr, "error: --effort for Qwen 4 is xhigh, high, low or off, got \"{}\"",
+                 value);
+    return std::nullopt;
+}
+
+// GLM-5.3-Flash's --effort: max (the default), high, low, or off/none (glm5_next_chat.hpp).
+struct Glm5NextMode {
+    bool thinking = true;
+    std::string effort = "max";
+};
+
+std::optional<Glm5NextMode> glm5_next_mode(const std::vector<std::string>& args) {
+    const auto value = flag_value(args, "--effort").value_or("max");
+    if (value == "off" || value == "none") {
+        return Glm5NextMode{.thinking = false, .effort = "max"};
+    }
+    if (tokenizer::is_glm5_next_effort(value)) {
+        return Glm5NextMode{.thinking = true, .effort = value};
+    }
+    std::println(stderr,
+                 "error: --effort for GLM-5.3-Flash is max, high, low, off or none, got \"{}\"",
                  value);
     return std::nullopt;
 }
@@ -490,6 +516,29 @@ int cmd_chat_prompt(const std::vector<std::string>& args) {
         std::println("{}", text);
         if (auto tokenizer = tokenizer::BpeTokenizer::load(qwen4::tokenizer_path(args[0]))) {
             if (auto ids = tokenizer::encode_qwen4_prompt(*tokenizer, *pieces)) {
+                std::println(stderr, "{} tokens", ids->size());
+            }
+        }
+        return 0;
+    }
+    if (model_family(args[0]) == Family::Glm5Next) {
+        const auto mode = glm5_next_mode(args);
+        if (!mode) {
+            return 2;
+        }
+        auto pieces = tokenizer::render_glm5_next_pieces(
+            messages, {.reasoning_effort = mode->effort, .thinking = mode->thinking});
+        if (!pieces) {
+            return report(pieces.error());
+        }
+        std::string text;
+        for (const tokenizer::Glm5NextPiece& piece : *pieces) {
+            text += piece.text;
+        }
+        std::println("{}", text);
+        if (auto tokenizer =
+                tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tokenizer.json")) {
+            if (auto ids = tokenizer::encode_glm5_next_prompt(*tokenizer, *pieces)) {
                 std::println(stderr, "{} tokens", ids->size());
             }
         }
@@ -963,6 +1012,7 @@ constexpr std::string_view kChatHelp =
 // turn reads only its new tokens (generate/conversation.hpp).
 int cmd_chat_inkling2(const std::vector<std::string>& args);
 int cmd_chat_qwen4(const std::vector<std::string>& args);
+int cmd_chat_glm5_next(const std::vector<std::string>& args);
 
 int cmd_chat(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
@@ -972,10 +1022,13 @@ int cmd_chat(const std::vector<std::string>& args) {
     if (model_family(dir) == Family::Qwen4) {
         return cmd_chat_qwen4(args);
     }
+    if (model_family(dir) == Family::Glm5Next) {
+        return cmd_chat_glm5_next(args);
+    }
     if (model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
-                     "error: chat runs DeepSeek-V4, Inkling-2-Mini and Qwen 4 only; {} is none "
-                     "of them. Use generate for gpt-oss.",
+                     "error: chat runs DeepSeek-V4, Inkling-2-Mini, Qwen 4 and GLM-5.3-Flash only; "
+                     "{} is none of them. Use generate for gpt-oss.",
                      dir.string());
         return 2;
     }
@@ -1545,6 +1598,225 @@ int cmd_chat_qwen4(const std::vector<std::string>& args) {
     return 0;
 }
 
+// ----- GLM-5.3-Flash (issue #26) -----
+
+struct Glm5NextSetup {
+    glm5_next::RunnerOptions runner;
+    generate::GenerateOptions generate;
+    Glm5NextMode mode;
+    std::uint64_t seed = 0;
+};
+
+constexpr std::array<std::string_view, 8> kGlm5NextWithValue = {
+    "--system", "--effort", "--max-tokens", "--temperature",
+    "--top-p",  "--seed",   "--context",    "--cache-gb"};
+
+std::optional<Glm5NextSetup> glm5_next_setup(const std::vector<std::string>& args,
+                                             const std::filesystem::path& dir,
+                                             double default_context, double default_max_tokens) {
+    const auto mode = glm5_next_mode(args);
+    const auto max_tokens = number_flag(args, "--max-tokens", default_max_tokens, 1, true);
+    // zai-org/GLM-5.3-Flash generation_config.json sets temperature 1.0 and top_p 0.95.
+    const auto temperature = number_flag(args, "--temperature", 1.0, 0, true);
+    const auto top_p = number_flag(args, "--top-p", 0.95);
+    const auto context = number_flag(args, "--context", default_context, 1, true);
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto seed = seed_flag(args);
+    if (!mode || !max_tokens || !temperature || !top_p || !context || !cache_gb || !seed) {
+        return std::nullopt;
+    }
+    auto generation_config = generate::load_generation_config(dir / "generation_config.json");
+    if (!generation_config) {
+        report(generation_config.error());
+        return std::nullopt;
+    }
+    Glm5NextSetup setup;
+    setup.mode = *mode;
+    setup.seed = *seed;
+    setup.runner.max_context = static_cast<std::int64_t>(*context);
+    setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    setup.runner.shrink_cache = !has_flag(args, "--fixed-cache");
+    setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
+    setup.generate.stop_tokens = generation_config->stop_tokens;
+    setup.generate.sampling = {.temperature = static_cast<float>(*temperature),
+                               .top_p = static_cast<float>(*top_p),
+                               .seed = *seed};
+    return setup;
+}
+
+int cmd_generate_glm5_next(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    std::vector<std::string_view> with_value(kGlm5NextWithValue.begin(), kGlm5NextWithValue.end());
+    with_value.push_back("--prompt-file");
+    static constexpr std::array<std::string_view, 2> kAlone = {"--show-reasoning", "--fixed-cache"};
+    const auto positional = positional_args(args, with_value, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    std::string prompt;
+    if (auto file = flag_value(args, "--prompt-file")) {
+        auto text = read_text_file(*file);
+        if (!text) {
+            return report(text.error());
+        }
+        prompt = std::move(*text);
+    } else if (positional->size() == 1) {
+        prompt = positional->front();
+    } else {
+        std::println(stderr, "error: give one prompt, as text or with --prompt-file <file>");
+        return 2;
+    }
+    const auto setup = glm5_next_setup(args, dir, 8192, 2048);
+    if (!setup) {
+        return 2;
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    auto model = glm5_next::open_runner(dir, setup->runner);
+    if (!model) {
+        return report(model.error());
+    }
+    std::println(stderr, "{}", model->description);
+    auto conversation =
+        generate::Glm5NextConversation::create(*tokenizer, model->step, model->reset,
+                                               {.system = flag_value(args, "--system").value_or(""),
+                                                .reasoning_effort = setup->mode.effort,
+                                                .thinking = setup->mode.thinking,
+                                                .generate = setup->generate});
+    if (!conversation) {
+        return report(conversation.error());
+    }
+    ReasoningPrinter printer{.show = has_flag(args, "--show-reasoning")};
+    auto turn = conversation->say(prompt, printer.output());
+    printer.end();
+    std::println("");
+    std::fflush(stdout);
+    if (!turn) {
+        return report(turn.error());
+    }
+    const auto& stats = turn->generation.stats;
+    std::println(stderr,
+                 "prompt:  {} tokens in {:.3f} s ({:.1f} tokens/s), GLM-5.3-Flash chat format, {}",
+                 turn->fed.size(), stats.prefill_seconds, stats.prefill_tokens_per_second(),
+                 setup->mode.thinking ? std::format("effort {}", setup->mode.effort)
+                                      : std::string("thinking off"));
+    std::println(stderr, "decode:  {} new tokens, {:.1f} tokens/s, stopped at {}, seed {}",
+                 stats.new_tokens, stats.decode_tokens_per_second(),
+                 stop_text(turn->generation.stop), setup->seed);
+    for (const std::string& note : model->cache_notes()) {
+        std::println(stderr, "{}", note);
+    }
+    std::println(stderr, "{}", model->stats());
+    return 0;
+}
+
+int cmd_chat_glm5_next(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    static constexpr std::array<std::string_view, 2> kAlone = {"--hide-reasoning", "--fixed-cache"};
+    const auto positional = positional_args(args, kGlm5NextWithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: chat reads its messages from the input, not from \"{}\"",
+                     positional->front());
+        return 2;
+    }
+    auto setup = glm5_next_setup(args, dir, 16384, 4096);
+    if (!setup) {
+        return 2;
+    }
+    if (!flag_value(args, "--max-tokens")) {
+        setup->generate.max_new_tokens = static_cast<int>(setup->runner.max_context);
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    std::println(stderr, "Loading the model into memory...");
+    auto model = glm5_next::open_runner(dir, setup->runner);
+    if (!model) {
+        return report(model.error());
+    }
+    std::println(stderr, "{}", model->description);
+    auto conversation =
+        generate::Glm5NextConversation::create(*tokenizer, model->step, model->reset,
+                                               {.system = flag_value(args, "--system").value_or(""),
+                                                .reasoning_effort = setup->mode.effort,
+                                                .thinking = setup->mode.thinking,
+                                                .generate = setup->generate,
+                                                .max_context = model->max_context});
+    if (!conversation) {
+        return report(conversation.error());
+    }
+    const bool terminal = isatty(STDIN_FILENO) != 0;
+    const bool color = isatty(STDERR_FILENO) != 0;
+    std::println(stderr, "GLM-5.3-Flash, {}. /help lists the commands.",
+                 setup->mode.thinking ? std::format("effort {}", setup->mode.effort)
+                                      : std::string("thinking off"));
+    while (auto message = read_message(terminal)) {
+        if (message->empty()) {
+            continue;
+        }
+        if (terminal) {
+            add_history(message->c_str());
+        }
+        if (*message == "/exit" || *message == "/quit") {
+            break;
+        }
+        if (*message == "/help") {
+            std::println(stderr, "{}", kChatHelp);
+            continue;
+        }
+        if (*message == "/stats") {
+            std::println(stderr, "{}; {} of {} positions used", model->stats(),
+                         conversation->context_tokens(), model->max_context);
+            continue;
+        }
+        if (*message == "/reset") {
+            conversation->reset();
+            std::println(stderr, "new conversation");
+            continue;
+        }
+        ReasoningPrinter printer{.show = !has_flag(args, "--hide-reasoning"), .color = color};
+        auto turn = [&] {
+            const InterruptScope interrupt;
+            return conversation->say(*message, printer.output(),
+                                     [] { return g_interrupted.load(); });
+        }();
+        printer.end();
+        std::println("");
+        std::fflush(stdout);
+        if (!turn) {
+            report(turn.error());
+            std::println(stderr,
+                         "/reset starts a new conversation. A conversation longer than {} "
+                         "positions needs a larger --context.",
+                         model->max_context);
+            continue;
+        }
+        const auto& stats = turn->generation.stats;
+        std::println(stderr,
+                     "{}[{} tokens read in {:.1f} s, {} written at {:.1f} tokens/s, "
+                     "stopped at {}; {} of {} positions]{}",
+                     color ? "\x1b[2m" : "", turn->fed.size(), stats.prefill_seconds,
+                     stats.new_tokens, stats.decode_tokens_per_second(),
+                     stop_text(turn->generation.stop), conversation->context_tokens(),
+                     model->max_context, color ? "\x1b[0m" : "");
+        if (turn->generation.stop == generate::StopReason::MaxTokens) {
+            std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "",
+                         chat_limit_note(turn->max_new_tokens, setup->generate.max_new_tokens),
+                         color ? "\x1b[0m" : "");
+        }
+        for (const std::string& note : model->cache_notes()) {
+            std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "", note, color ? "\x1b[0m" : "");
+        }
+    }
+    return 0;
+}
+
 // The first line of a file, without the space around it. For the API key of `serve`.
 std::optional<std::string> first_line(const std::filesystem::path& path) {
     std::ifstream in(path);
@@ -2014,6 +2286,7 @@ int cmd_pull(const std::vector<std::string>& args) {
 // context.
 int cmd_serve_inkling2(const std::vector<std::string>& args);
 int cmd_serve_qwen4(const std::vector<std::string>& args);
+int cmd_serve_glm5_next(const std::vector<std::string>& args);
 
 int cmd_serve(const std::vector<std::string>& given) {
     std::vector<std::string> args = given;
@@ -2027,10 +2300,13 @@ int cmd_serve(const std::vector<std::string>& given) {
     if (!dir.empty() && model_family(dir) == Family::Qwen4) {
         return cmd_serve_qwen4(args);
     }
+    if (!dir.empty() && model_family(dir) == Family::Glm5Next) {
+        return cmd_serve_glm5_next(args);
+    }
     if (!dir.empty() && model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
-                     "error: serve runs DeepSeek-V4, Inkling-2-Mini and Qwen 4; {} is a folder of "
-                     "none of them",
+                     "error: serve runs DeepSeek-V4, Inkling-2-Mini, Qwen 4 and GLM-5.3-Flash; "
+                     "{} is a folder of none of them",
                      dir.string());
         return 2;
     }
@@ -2538,8 +2814,155 @@ int cmd_serve_qwen4(const std::vector<std::string>& args) {
     return 0;
 }
 
+// `macinfer serve` for GLM-5.3-Flash on 127.0.0.1, using the shared server
+// (server/shared/serve.hpp) and the GLM-5.3-Flash format (server/glm5_next/format.hpp).
+int cmd_serve_glm5_next(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    static constexpr std::array<std::string_view, 11> kWithValue = {
+        "--port",     "--api-key-file", "--temperature", "--top-p",   "--seed",    "--context",
+        "--cache-gb", "--checkpoints",  "--park-mb",     "--slot-gb", "--slot-dir"};
+    static constexpr std::array<std::string_view, 2> kAlone = {"--fixed-cache",
+                                                               "--exit-with-stdin"};
+    const auto positional = positional_args(args, kWithValue, kAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: serve takes one model folder first, and no text; got \"{}\"",
+                     positional->front());
+        return 2;
+    }
+    const auto temperature = number_flag(args, "--temperature", 1.0, 0, true);
+    const auto top_p = number_flag(args, "--top-p", 0.95);
+    const auto seed = seed_flag(args);
+    const auto context = number_flag(args, "--context", serve_context(Family::Glm5Next), 1, true);
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto port = number_flag(args, "--port", 8740, 1, true);
+    const auto checkpoints = number_flag(args, "--checkpoints", 4, 0, true);
+    const auto park_mb = number_flag(args, "--park-mb", 1024, 0, true);
+    const auto slot_gb = number_flag(args, "--slot-gb", 8, 0, true);
+    if (!temperature || !top_p || !seed || !context || !cache_gb || !port || *port > 65535 ||
+        !checkpoints || !park_mb || !slot_gb) {
+        if (port && *port > 65535) {
+            std::println(stderr, "error: --port is at most 65535");
+        }
+        return 2;
+    }
+    glm5_next::RunnerOptions runner_flags;
+    runner_flags.max_context = static_cast<std::int64_t>(*context);
+    runner_flags.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    runner_flags.shrink_cache = !has_flag(args, "--fixed-cache");
+    runner_flags.rolling_copies = static_cast<std::size_t>(*checkpoints) + 1;
+    runner_flags.host_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
+
+    server::shared::ServeOptions options;
+    options.http.port = static_cast<int>(*port);
+    options.http.family = "glm5-next";
+    options.http.model_name = "glm-5.3-flash";
+    options.http.sampling = {.temperature = static_cast<float>(*temperature),
+                             .top_p = static_cast<float>(*top_p),
+                             .seed = *seed};
+    options.exit_with_stdin = has_flag(args, "--exit-with-stdin");
+    if (auto key_file = flag_value(args, "--api-key-file")) {
+        auto key = first_line(*key_file);
+        if (!key || key->empty()) {
+            std::println(stderr, "error: --api-key-file: no key in {}", *key_file);
+            return 2;
+        }
+        options.http.api_key = *key;
+    }
+
+    server::shared::EngineOptions engine;
+    engine.max_checkpoints = static_cast<std::size_t>(*checkpoints);
+    engine.max_park_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
+    engine.max_slot_bytes = static_cast<std::uint64_t>(*slot_gb * 1e9);
+    engine.note = [](std::string_view line) { std::println(stderr, "{}", line); };
+    std::filesystem::path slot_root;
+    if (auto chosen = flag_value(args, "--slot-dir")) {
+        slot_root = *chosen;
+    } else if (const char* home = std::getenv("HOME"); home != nullptr) {
+        slot_root = std::filesystem::path(home) / "Library" / "Caches" / "macinfer" / "slots";
+    }
+    const auto format = server::glm5_next::glm5_next_format();
+
+    const auto open_model =
+        [runner_flags, engine, slot_root, format](
+            const server::shared::ModelRequest& request) -> Result<server::shared::LoadedModel> {
+        const std::filesystem::path model_dir = request.path;
+        if (model_family(model_dir) != Family::Glm5Next) {
+            return fail(ErrorCode::Unsupported,
+                        "this server runs GLM-5.3-Flash; {} is not a GLM-5.3-Flash folder. Start "
+                        "another server for another model family",
+                        model_dir.string());
+        }
+        glm5_next::RunnerOptions runner = runner_flags;
+        if (request.cache_gb) {
+            runner.cache_bytes = static_cast<std::uint64_t>(*request.cache_gb * kGB);
+        }
+        if (request.context) {
+            runner.max_context = *request.context;
+        }
+        auto tokenizer = tokenizer::BpeTokenizer::load(model_dir / "tokenizer.json");
+        if (!tokenizer) {
+            return forward_error(tokenizer);
+        }
+        std::println(stderr, "Loading {} into memory...", model_dir.string());
+        auto model = glm5_next::open_runner(model_dir, runner);
+        if (!model) {
+            return forward_error(model);
+        }
+        std::println(stderr, "{}", model->description);
+        server::shared::LoadedModel loaded;
+        loaded.model = {.decode = model->step,
+                        .state = model->state,
+                        .reset = model->reset,
+                        .max_context = model->max_context,
+                        .cache = [use = model->cache_use] {
+                            const glm5_next::CacheUse now = use();
+                            return server::CacheCounters{
+                                .bytes = now.bytes, .hits = now.hits, .misses = now.misses};
+                        }};
+        loaded.engine = engine;
+        if (engine.max_slot_bytes > 0 && !slot_root.empty()) {
+            static constexpr std::array<const char*, 3> kRepackFiles = {
+                "experts.bin", "experts.json", "fixed.safetensors"};
+            loaded.engine.slot_folder =
+                slot_root / repack_slot_key(model_dir, "glm5-next", kRepackFiles);
+        }
+        loaded.tokenizer = std::make_shared<const tokenizer::BpeTokenizer>(std::move(*tokenizer));
+        loaded.format = format;
+        std::error_code error;
+        loaded.path = std::filesystem::absolute(model_dir, error).lexically_normal();
+        loaded.name = loaded.path.filename().empty() ? loaded.path.parent_path().filename()
+                                                     : loaded.path.filename();
+        return loaded;
+    };
+    server::shared::Loader loader = [open_model](const server::shared::ModelRequest& request) {
+        auto loaded = open_model(request);
+        if (!loaded) {
+            std::println(stderr, "error: the model did not load: {}", loaded.error().describe());
+        }
+        return loaded;
+    };
+
+    const server::shared::ModelRequest first{.path = dir};
+    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
+        std::println(stderr,
+                     "Serving GLM-5.3-Flash on http://127.0.0.1:{}: POST /v1/messages, POST "
+                     "/v1/chat/completions, POST /v1/responses, and the control API under "
+                     "/macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
+                     bound, options.http.api_key.empty() ? "no API key" : "an API key");
+    });
+    if (!served) {
+        return report(served.error());
+    }
+    std::println(stderr, "Stopped.");
+    return 0;
+}
+
 int cmd_generate_inkling2(const std::vector<std::string>& args);
 int cmd_generate_qwen4(const std::vector<std::string>& args);
+int cmd_generate_glm5_next(const std::vector<std::string>& args);
 
 int cmd_generate(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
@@ -2551,6 +2974,9 @@ int cmd_generate(const std::vector<std::string>& args) {
     }
     if (model_family(dir) == Family::Qwen4) {
         return cmd_generate_qwen4(args);
+    }
+    if (model_family(dir) == Family::Glm5Next) {
+        return cmd_generate_glm5_next(args);
     }
     // Options that take a value, and options that stand alone. Anything else that starts
     // with "--" is a typo, and a typo must not pass silently.
@@ -2903,6 +3329,21 @@ int cmd_bench(const std::vector<std::string>& args) {
         options.prefetch = true;
         options.shrink_cache = true;
         auto model = inkling2::open_runner(dir, options);
+        if (!model) {
+            return report(model.error());
+        }
+        return run_bench({.step = &model->step,
+                          .description = model->description,
+                          .stats = model->stats,
+                          .cache_bytes = [&] { return model->cache_use().bytes; }},
+                         *tokenizer, result, json);
+    }
+    if (family == Family::Glm5Next) {
+        glm5_next::RunnerOptions options;
+        options.max_context = profile::kBenchContext;
+        options.cache_bytes = cache_bytes;
+        options.shrink_cache = true;
+        auto model = glm5_next::open_runner(dir, options);
         if (!model) {
             return report(model.error());
         }

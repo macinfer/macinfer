@@ -22,7 +22,10 @@ constexpr std::array<std::string_view, 4> kInkling2Efforts = {"low", "medium", "
 // the list leaves "medium" out, as DeepSeek-V4's does.
 constexpr std::array<std::string_view, 3> kQwen4Efforts = {"low", "high", "max"};
 
-constexpr std::array<ServedFamily, 3> kServedFamilies = {{
+// GLM-5.3-Flash supports low, high and max reasoning efforts (glm5_next_chat.hpp).
+constexpr std::array<std::string_view, 3> kGlm5NextEfforts = {"low", "high", "max"};
+
+constexpr std::array<ServedFamily, 4> kServedFamilies = {{
     {.family = ModelFamily::DeepseekV4,
      .id = "deepseek-v4",
      .default_thinking = false,
@@ -43,6 +46,14 @@ constexpr std::array<ServedFamily, 3> kServedFamilies = {{
      .efforts = kQwen4Efforts,
      .default_effort = "high",
      // Only 10 of its 40 layers keep keys and values: 65,536 positions take about 1.3 GB.
+     .default_context = 65536},
+    {.family = ModelFamily::Glm5Next,
+     .id = "glm5-next",
+     .default_thinking = true,
+     .efforts = kGlm5NextEfforts,
+     .default_effort = "max",
+     // Only 11 of its 45 layers are DSA with 512-dim latent KV cache: 65,536 positions take 1.48
+     // GB.
      .default_context = 65536},
 }};
 

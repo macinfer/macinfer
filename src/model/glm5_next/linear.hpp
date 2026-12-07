@@ -17,7 +17,9 @@ struct Bf16Matrix {
     std::size_t cols = 0;
 };
 
-// An FP8 E4M3 matrix with float32 block scales (128 x 128 in the release).
+// An FP8 E4M3 matrix with a float32 scale for each block of 128 x 128 values. A size that is no
+// multiple of 128 ends in a smaller block, so scale_rows is rows / 128 rounded up (scale_cols
+// the same for cols).
 struct Fp8Matrix {
     std::span<const std::uint8_t> codes; // [rows][cols] E4M3
     std::span<const float> scales;       // [scale_rows][scale_cols]

@@ -133,6 +133,12 @@ Result<Glm5NextConfig> Glm5NextConfig::parse(std::string_view text) {
     if (out.index_kpool < 1 || out.index_topk % out.index_kpool != 0) {
         return fail(ErrorCode::Format, "config.json: index_topk must be a multiple of index_kpool");
     }
+    // The CPU and GPU indexers always score one pooled key per group of index_kpool tokens.
+    // Per-token keys are another computation, so a config that turns pooling off must fail.
+    if (!optional_bool(cfg, "index_kpool_compress", true)) {
+        return fail(ErrorCode::Unsupported,
+                    "config.json: glm5_next expects pooled indexer keys (index_kpool_compress)");
+    }
 
     out.num_experts = *experts;
     out.num_shared_experts = optional_int(cfg, "n_shared_experts", 1);

@@ -31,6 +31,29 @@ TEST(Glm5NextLinearTest, MultiBlockFp8DecodeAppliesPerBlockScales) {
     EXPECT_FLOAT_EQ(decoded[128 * kCols + 128], 4.0f);
 }
 
+TEST(Glm5NextLinearTest, Fp8DecodeKeepsBlocksOf128WhenTheLastBlockIsSmaller) {
+    // 320 rows = blocks of 128, 128 and 64 rows. Rows 110 and 127 belong to the first block. A
+    // block size from 320 rows / 3 scale rows gives blocks of 107 rows, which is wrong.
+    constexpr std::size_t kRows = 320;
+    constexpr std::size_t kCols = 8;
+    std::vector<std::uint8_t> codes(kRows * kCols, 0x38U);
+    const std::vector<float> scales{1.0f, 2.0f, 3.0f};
+    const Fp8Matrix w{.codes = codes,
+                      .scales = scales,
+                      .rows = kRows,
+                      .cols = kCols,
+                      .scale_rows = 3,
+                      .scale_cols = 1};
+
+    const std::vector<float> decoded = decode(w);
+    EXPECT_FLOAT_EQ(decoded[110 * kCols], 1.0f);
+    EXPECT_FLOAT_EQ(decoded[127 * kCols], 1.0f);
+    EXPECT_FLOAT_EQ(decoded[128 * kCols], 2.0f);
+    EXPECT_FLOAT_EQ(decoded[255 * kCols], 2.0f);
+    EXPECT_FLOAT_EQ(decoded[256 * kCols], 3.0f);
+    EXPECT_FLOAT_EQ(decoded[319 * kCols], 3.0f);
+}
+
 TEST(Glm5NextOpsTest, ClampedSwigluCapsGateUpperAndUpBothSides) {
     std::vector<float> gate{-20.0f, 2.0f, 25.0f};
     const std::vector<float> up{-25.0f, 3.0f, 25.0f};

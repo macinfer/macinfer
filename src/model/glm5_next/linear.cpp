@@ -15,6 +15,8 @@ namespace macinfer::glm5_next {
 namespace {
 
 constexpr std::size_t kRowBlock = 128;
+// The FP8 scale blocks are 128 x 128, as in the release, weights.cpp and the Metal kernels.
+constexpr std::size_t kFp8Block = 128;
 
 const std::array<float, 256>& e4m3_table() {
     static const auto table = [] {
@@ -68,18 +70,18 @@ void decode_rows(const Bf16Matrix& w, std::size_t first, std::size_t count, std:
 
 void decode_rows(const Fp8Matrix& w, std::size_t first, std::size_t count, std::span<float> out) {
     assert(first + count <= w.rows && out.size() == count * w.cols);
-    assert(w.scale_rows > 0 && w.scale_cols > 0);
+    // A size that is no multiple of 128 ends in a smaller block, so the block size cannot come
+    // from the scale grid: 320 rows have 3 scale rows of 128, 128 and 64 rows.
+    assert(w.scale_rows == (w.rows + kFp8Block - 1) / kFp8Block &&
+           w.scale_cols == (w.cols + kFp8Block - 1) / kFp8Block);
     const auto& table = e4m3_table();
-    // Derive block size from the scale grid (ceil division handles partial trailing blocks).
-    const std::size_t block_rows = (w.rows + w.scale_rows - 1) / w.scale_rows;
-    const std::size_t block_cols = (w.cols + w.scale_cols - 1) / w.scale_cols;
     for (std::size_t r = 0; r < count; ++r) {
         const std::size_t row = first + r;
         const std::uint8_t* codes = w.codes.data() + row * w.cols;
-        const float* scales = w.scales.data() + (row / block_rows) * w.scale_cols;
+        const float* scales = w.scales.data() + (row / kFp8Block) * w.scale_cols;
         float* dst = out.data() + r * w.cols;
         for (std::size_t c = 0; c < w.cols; ++c) {
-            dst[c] = table[codes[c]] * scales[c / block_cols];
+            dst[c] = table[codes[c]] * scales[c / kFp8Block];
         }
     }
 }

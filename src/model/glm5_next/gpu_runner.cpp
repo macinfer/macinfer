@@ -43,6 +43,8 @@ constexpr std::size_t kWideRows = 1024;
 constexpr std::size_t kFp8Block = 128;
 constexpr int kDefaultPromptPassTokens = 128;
 constexpr std::size_t kMinPassScratchRows = 512;
+// glm5_next_router scores the expert groups in thread arrays of 64 (glm5_next_ops.h).
+constexpr int kMaxRouterGroups = 64;
 constexpr std::chrono::seconds kWaitTimeout{30};
 
 std::uint32_t u32(std::size_t v) {
@@ -1771,12 +1773,14 @@ Result<std::unique_ptr<GpuRunner>> GpuRunner::open(const std::filesystem::path& 
         c.hidden_size % 4 != 0 || c.intermediate_size % 4 != 0 ||
         c.moe_intermediate_size % 4 != 0 || c.index_kpool > MACINFER_GLM5_NEXT_MAX_KPOOL ||
         c.num_experts > MACINFER_GLM5_NEXT_ROUTER_THREADS ||
-        c.experts_per_token > MACINFER_GLM5_NEXT_MAX_TOP_K) {
+        c.experts_per_token > MACINFER_GLM5_NEXT_MAX_TOP_K || c.n_group > kMaxRouterGroups ||
+        // The conv state keeps linear_conv_kernel - 1 rows, and encode_kda divides by that.
+        c.linear_conv_kernel < 2) {
         return fail(ErrorCode::Unsupported,
                     "GLM-5.3-Flash kernels cannot run this config (hc_mult={}, kda_dim={}, "
-                    "kv_lora={}, experts={}/{})",
+                    "kv_lora={}, experts={}/{}, n_group={}, conv_kernel={})",
                     c.hc_mult, c.linear_head_dim, c.kv_lora_rank, c.experts_per_token,
-                    c.num_experts);
+                    c.num_experts, c.n_group, c.linear_conv_kernel);
     }
     auto impl = std::make_unique<Impl>();
     impl->config = *config;

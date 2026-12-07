@@ -1,13 +1,15 @@
 // Tests for the GLM-5.3-Flash GPU runner (model/glm5_next/gpu_runner.hpp) on the small 6-layer
 // model: token-by-token decode matches the CPU reference within 2e-4, reset() replays identically,
 // out-of-range tokens fail, and rolling + entry state snapshots restore an earlier position with
-// matching logits.
+// matching logits. A config beyond the limits of the kernels fails before anything loads.
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <vector>
 
 #include "core/safetensors.hpp"
@@ -32,6 +34,32 @@ void make_folder(const std::filesystem::path& dir) {
     const auto config = test::small_glm5_next_config();
     auto stats = experts::repack(*checkpoint, repack_spec(config), dir / "macinfer");
     ASSERT_TRUE(stats) << stats.error().describe();
+}
+
+// open() checks the config before it needs the Metal kernels or the weights, so this test runs
+// on every build.
+TEST(Glm5NextGpuOpen, RefusesConfigsBeyondTheKernelLimits) {
+    const auto open_with = [](const auto& edit) {
+        const test::TempDir dir;
+        std::ifstream in(test::fixture("glm5_next/small_config.json"));
+        nlohmann::json config = nlohmann::json::parse(in);
+        edit(config["text_config"]);
+        std::ofstream(dir / "config.json") << config.dump();
+        return GpuRunner::open(dir.path(), {});
+    };
+    // 130 experts in 65 groups is a valid config, but the router keeps 64 group scores.
+    auto groups = open_with([](nlohmann::json& text) {
+        text["n_routed_experts"] = 130;
+        text["n_group"] = 65;
+    });
+    ASSERT_FALSE(groups);
+    EXPECT_EQ(groups.error().code, ErrorCode::Unsupported);
+
+    // A convolution of one tap keeps no state rows.
+    auto conv = open_with(
+        [](nlohmann::json& text) { text["linear_attn_config"]["short_conv_kernel_size"] = 1; });
+    ASSERT_FALSE(conv);
+    EXPECT_EQ(conv.error().code, ErrorCode::Unsupported);
 }
 
 class Glm5NextGpu : public ::testing::Test {

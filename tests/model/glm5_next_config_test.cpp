@@ -117,6 +117,19 @@ TEST(Glm5NextConfigTest, RejectsInvalidFields) {
     auto bad_topk = Glm5NextConfig::parse(bad_topk_json);
     ASSERT_FALSE(bad_topk);
     EXPECT_EQ(bad_topk.error().code, ErrorCode::Format);
+
+    // Both indexers always pool keys, so a config without pooling fails.
+    const std::string no_pool_json = R"({
+      "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 100,
+      "max_position_embeddings": 128, "intermediate_size": 64, "moe_intermediate_size": 32,
+      "num_attention_heads": 4, "q_lora_rank": 16, "kv_lora_rank": 16,
+      "qk_nope_head_dim": 16, "qk_rope_head_dim": 0, "v_head_dim": 16,
+      "index_n_heads": 2, "index_head_dim": 16, "index_kpool": 4, "index_topk": 8,
+      "index_kpool_compress": false, "n_routed_experts": 4, "num_experts_per_tok": 2
+    })";
+    auto no_pool = Glm5NextConfig::parse(no_pool_json);
+    ASSERT_FALSE(no_pool);
+    EXPECT_EQ(no_pool.error().code, ErrorCode::Unsupported);
 }
 
 } // namespace

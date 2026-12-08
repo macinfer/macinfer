@@ -71,7 +71,8 @@ void tile(device half* x, thread W& w, device const ushort* bias, device float* 
         }
     }
     op.run(x_tile, w_tile, sum);
-    if (p.has_bias != 0) {
+    const bool has_bias = MACINFER_CONST_OR(kGptOssFcHasBias, p.has_bias != 0);
+    if (has_bias) {
         // Index 0 of an element's place in the tile is its output, index 1 its token.
 #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < sum.get_capacity(); ++i) {

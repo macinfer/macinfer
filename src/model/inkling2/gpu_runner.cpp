@@ -1372,20 +1372,27 @@ void GpuRunner::encode_attention(MTL4::ComputeCommandEncoder* e, int run) {
              param(Inkling2AttentionMergeParams{.heads = heads, .chunks = chunks})},
             MTL::Size{heads, 1, 1}, 32);
     } else {
-        dispatch(e, "inkling2_attention",
-                 {work("q"), r.keys, r.values, work("rel"), g.rel_proj, work("sinks"), work("gate"),
-                  work("attn_mix"),
-                  param(Inkling2AttentionParams{.heads = heads,
-                                                .kv_heads = kv_heads,
-                                                .head_dim = head_dim,
-                                                .rel_dim = rel_dim,
-                                                .extent = extent,
-                                                .count = count,
-                                                .position = u32(position_),
-                                                .ring = ring,
-                                                .scaling = scaling,
-                                                .pad = 0})},
-                 heads);
+        const std::array attn_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_HEADS, heads),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_KV_HEADS, kv_heads),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_HEAD_DIM, head_dim),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_REL_DIM, rel_dim),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_EXTENT, extent),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_RING, ring)};
+        dispatch_specialized(e, "inkling2_attention", attn_fc,
+                             {work("q"), r.keys, r.values, work("rel"), g.rel_proj, work("sinks"),
+                              work("gate"), work("attn_mix"),
+                              param(Inkling2AttentionParams{.heads = heads,
+                                                            .kv_heads = kv_heads,
+                                                            .head_dim = head_dim,
+                                                            .rel_dim = rel_dim,
+                                                            .extent = extent,
+                                                            .count = count,
+                                                            .position = u32(position_),
+                                                            .ring = ring,
+                                                            .scaling = scaling,
+                                                            .pad = 0})},
+                             MTL::Size{heads, 1, 1}, kThreads);
     }
     metal::barrier(e);
     if (timestamps_) {

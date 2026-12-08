@@ -35,6 +35,7 @@ INKLING2_FC_UINT(kInkling2FcRing, MACINFER_INKLING2_FC_RING);
 INKLING2_FC_UINT(kInkling2FcHidden, MACINFER_INKLING2_FC_HIDDEN);
 INKLING2_FC_BOOL(kInkling2FcNormNoWeight, MACINFER_INKLING2_FC_NORM_NO_WEIGHT);
 INKLING2_FC_UINT(kInkling2FcExpertsK, MACINFER_INKLING2_FC_EXPERTS_K);
+INKLING2_FC_UINT(kInkling2FcHeadDim, MACINFER_INKLING2_FC_HEAD_DIM);
 
 // Four BF16 values to float32. A BF16 value is the upper half of a float32.
 inline float4 inkling2_bf16x4(ushort4 v) {

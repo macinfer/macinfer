@@ -317,7 +317,8 @@ kernel void qwen4_accumulate(device const float* y [[buffer(0)]],
     if (i >= p.count) {
         return;
     }
-    if (p.use_gate != 0) {
+    const bool use_gate = QWEN4_CONST_OR(kQwen4FcUseGate, p.use_gate != 0);
+    if (use_gate) {
         out[i] = qwen4_sigmoid(weights[0]) * y[i];
     } else {
         out[i] += weights[p.index] * y[i];

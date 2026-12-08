@@ -16,7 +16,7 @@
       </a>
 
       <nav class="nav" id="primary-nav" aria-label="Primary navigation">
-        <a href="#quickstart">Quick Start</a>
+        <a href="#quickstart">Quick start</a>
         <a href="#server">APIs</a>
         <a href="#calculator">Calculator</a>
         <a href="#benchmarks">Benchmarks</a>
@@ -32,7 +32,7 @@
 
     <nav class="mobile-nav" id="mobile-nav" hidden aria-label="Mobile navigation">
       <div class="container mobile-nav-inner">
-        <a href="#quickstart">Quick Start</a>
+        <a href="#quickstart">Quick start</a>
         <a href="#server">APIs</a>
         <a href="#calculator">Calculator</a>
         <a href="#benchmarks">Benchmarks</a>
@@ -44,19 +44,14 @@
 
   <main id="top" class="container">
     <section class="hero">
-      <div class="hero-identity">
-        <img src="brand/macinfer-wordmark-light.svg" alt="MacInfer" width="151" height="32">
-      </div>
-
-      <h1>Run frontier MoE models on your Mac.</h1>
+      <h1>Run frontier MoE models on your Mac</h1>
       <p class="lead">
-        Keep hot experts in unified RAM, stream the rest straight from your NVMe SSD, and run official checkpoints untouched. No cloud API, no re-quantization, and an expert cache that gives RAM back when other apps need it.
+        Keep hot experts in unified RAM, stream the rest from your NVMe SSD, and run official checkpoints untouched. No cloud API, no re-quantization, and an expert cache that gives RAM back when other apps need it.
       </p>
 
       <div class="hero-actions">
         <a class="btn btn-primary" href="#quickstart">Get started</a>
         <a class="btn btn-outline" href="#calculator">Size your Mac</a>
-        <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/docs/design.md" data-repo-path="blob/main/docs/design.md" target="_blank" rel="noopener">Design document</a>
       </div>
 
       <div class="proof-strip" aria-label="Key capabilities">
@@ -98,11 +93,10 @@
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="inkling">Inkling-2-Mini</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gptoss">gpt-oss-20b</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="deepseek">DeepSeek-V4-Flash</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-qs="glm">GLM-5.3-Flash</button>
       </div>
 
       <ol class="step-list" id="qs-steps"></ol>
-      <p class="footnote" style="margin-top: 0.9rem;">
+      <p class="footnote">
         Want to build from source instead? Follow the CMake instructions in the <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.md" data-repo-path="blob/main/README.md" target="_blank" rel="noopener">README</a>.
       </p>
     </section>
@@ -163,7 +157,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="why">
       <div class="section-head">
         <h2>Why MacInfer</h2>
-        <p>MacInfer runs large open models on your Mac. You pay nothing per token, and your prompts never leave your computer. Here is the list of current features.</p>
+        <p>MacInfer runs large open models on your Mac. You pay nothing per token, and your prompts never leave your computer.</p>
       </div>
 
       <div class="table-wrap">
@@ -177,23 +171,23 @@ curl http://127.0.0.1:8740/v1/messages \
           <tbody>
             <tr>
               <td>Larger-than-RAM MoE models</td>
-              <td><span class="o-ok">Streams cold experts from NVMe SSD with lookahead prefetch. DeepSeek-V4-Flash (156 GB) decodes at 7.7 tok/s on 24 GB.</span></td>
+              <td>Streams cold experts from NVMe SSD with lookahead prefetch. DeepSeek-V4-Flash (156 GB) decodes at 7.7 tok/s on 24 GB.</td>
             </tr>
             <tr>
               <td>Official checkpoint weights</td>
-              <td><span class="o-ok">Runs MXFP4, NVFP4, MXFP8, FP8, and BF16 untouched. The repack never changes a value.</span></td>
+              <td>Runs MXFP4, NVFP4, MXFP8, FP8, and BF16 untouched. The repack never changes a value.</td>
             </tr>
             <tr>
               <td>Your data stays on your Mac</td>
-              <td><span class="o-ok">No account and no telemetry. The local server accepts connections only from this Mac, and only the model download uses the network.</span></td>
+              <td>No account and no telemetry. The local server accepts connections only from this Mac, and only the model download uses the network.</td>
             </tr>
             <tr>
               <td>Busy Mac under memory pressure</td>
-              <td><span class="o-ok">Memory watch returns 1.1 to 1.4 GB cache blocks to macOS</span></td>
+              <td>Memory watch returns 1.1 to 1.4 GB cache blocks to macOS</td>
             </tr>
             <tr>
               <td>Agent workflow integration</td>
-              <td><span class="o-ok">Local Anthropic and OpenAI APIs with RAM + SSD prompt reuse</span></td>
+              <td>Local Anthropic and OpenAI APIs with RAM + SSD prompt reuse</td>
             </tr>
           </tbody>
         </table>
@@ -203,7 +197,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="calculator">
       <div class="section-head">
         <h2>Mac sizing calculator</h2>
-        <p>Select a chip, unified RAM size, and model to estimate the automatic expert cache and recommended command.</p>
+        <p>Select a chip, unified RAM size, and model to estimate the automatic expert cache and recommended command</p>
       </div>
 
       <div class="calc-box">
@@ -248,7 +242,6 @@ curl http://127.0.0.1:8740/v1/messages \
               <button type="button" class="pill" data-model="inkling-2-mini" aria-checked="false">Inkling-2-Mini (18.9 GB)</button>
               <button type="button" class="pill" data-model="qwen4-35b-a3b" aria-checked="false">Qwen4-35B-A3B (58.5 GB)</button>
               <button type="button" class="pill" data-model="gpt-oss-20b" aria-checked="false">gpt-oss-20b (13.8 GB)</button>
-              <button type="button" class="pill" data-model="glm-5.3-flash" aria-checked="false">GLM-5.3-Flash (319.8 GB)</button>
             </div>
           </div>
         </div>
@@ -286,13 +279,12 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="benchmarks">
       <div class="section-head">
         <h2>Benchmarks</h2>
-        <p>Measured decode and prompt speeds from release builds. Reproducible scripts live in <code>bench/</code>.</p>
+        <p>Release builds on an Apple M5 Pro with 24 GB of RAM (307 GB/s spec, 287.8 GB/s measured), macOS 27.2.1 and Xcode 27.3. Dark bars show MacInfer today. Grey bars show an older build. Reproducible scripts live in <code>bench/</code>.</p>
       </div>
 
       <div class="seg-tabs" role="tablist" aria-label="Benchmark group">
         <button class="seg-btn active" role="tab" aria-selected="true" data-bench="models">Models</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-bench="streaming">Streaming &amp; memory watch</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-bench="engines">In-RAM engine parity</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-bench="streaming">Streaming and memory watch</button>
       </div>
 
       <div class="bench-panel" id="bench-content"></div>
@@ -301,7 +293,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="models">
       <div class="section-head">
         <h2>Supported models</h2>
-        <p>Five open-weight MoE families running official checkpoints with text generation.</p>
+        <p>Four open-weight MoE families running official checkpoints with text generation</p>
       </div>
 
       <div class="table-wrap">
@@ -346,16 +338,8 @@ curl http://127.0.0.1:8740/v1/messages \
               <td class="mono">284B / 13B</td>
               <td>FP4, FP8, BF16</td>
               <td class="mono">156.0 GB</td>
-              <td class="mono">7.7 tok/s<span class="cell-sub">10.0 w/ bonus</span></td>
+              <td class="mono">7.7 tok/s<span class="cell-sub">10.0 with cache bonus</span></td>
               <td class="mono">197 tok/s<span class="cell-sub">10.4 s / 2K tokens</span></td>
-            </tr>
-            <tr>
-              <td class="col-model"><code>zai-org/GLM-5.3-Flash</code></td>
-              <td class="mono">320B / 18B</td>
-              <td>FP8, BF16</td>
-              <td class="mono">319.8 GB</td>
-              <td class="mono">0.5 tok/s<span class="cell-sub">2.2 GB cache, SSD-bound</span></td>
-              <td class="mono">3.8 tok/s<span class="cell-sub">33.3 s / 126 tokens</span></td>
             </tr>
           </tbody>
         </table>

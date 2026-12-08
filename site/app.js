@@ -62,18 +62,6 @@ const MODELS = {
     marginGb: 1.0,
     commands: "generate",
     defaultCmd: 'macinfer generate ~/.macinfer/models/gpt-oss-20b "Explain hash tables."'
-  },
-  // ADR-096: 15.23 GB fixed weights and 304.48 GB experts. The state is the KDA state of 34
-  // layers and the latent KV cache of 11 DSA layers at the chat default of 16,384 positions.
-  "glm-5.3-flash": {
-    name: "GLM-5.3-Flash",
-    fixedGb: 15.23,
-    stateGb: 0.6,
-    expertsGb: 304.48,
-    repackGb: 319.8,
-    marginGb: 2.0,
-    commands: "chat / serve",
-    defaultCmd: "macinfer chat ~/.macinfer/models/glm-5.3-flash"
   }
 };
 
@@ -105,91 +93,74 @@ const HERO_DEMOS = {
   }
 };
 
+// One pattern for every chart. The title names what is measured, and the caption gives the
+// unit and the conditions. Each bar label is "Model or build (cache, condition)", and each
+// chart scales to its own largest bar. Dark bars show MacInfer today. Grey bars show an older
+// build. Values under 100 have one decimal, larger values none. Captions are one line, and
+// footnotes are full sentences.
 const BENCHMARKS = {
   models: {
     groups: [
       {
-        title: "Decode speed on Apple M5 Pro (24 GB)",
-        sub: "Tokens per second, release build. Higher is faster.",
+        title: "Decode speed",
+        sub: "Tokens per second while the model writes its answer",
         bars: [
-          { name: "gpt-oss-20b (all experts in RAM, bench_decode)", val: "66.8 tok/s", pct: 100, cls: "" },
-          { name: "Qwen4-35B-A3B (10 GB cache)", val: "32.0 tok/s", pct: 47.9, cls: "is-violet" },
-          { name: "Qwen4-35B-A3B after a 2,400-token prompt", val: "27.1 tok/s", pct: 40.6, cls: "is-violet" },
-          { name: "Inkling-2-Mini (fixed 6 GB cache)", val: "25.0 tok/s", pct: 37.4, cls: "is-green" },
-          { name: "Inkling-2-Mini at 31.2K context (BF16 KV, 8 GB cache)", val: "21.0 tok/s", pct: 31.4, cls: "is-green" },
-          { name: "DeepSeek-V4-Flash (cache bonus 0.32, code)", val: "10.0 tok/s", pct: 15.0, cls: "is-blue" },
-          { name: "DeepSeek-V4-Flash (exact router, up to 1M context)", val: "7.7 tok/s", pct: 11.5, cls: "is-blue" },
-          { name: "GLM-5.3-Flash (320B, 2.2 GB cache, SSD-bound)", val: "0.5 tok/s", pct: 0.7, cls: "is-amber" }
+          { name: "gpt-oss-20b (all experts in RAM)", val: "66.8 tok/s", pct: 100, cls: "" },
+          { name: "Inkling-2-Mini (fixed 6 GB cache)", val: "25.0 tok/s", pct: 37.4, cls: "" },
+          { name: "Inkling-2-Mini (8 GB cache, 31.2K context)", val: "21.0 tok/s", pct: 31.4, cls: "" },
+          { name: "Qwen4-35B-A3B (10 GB cache)", val: "32.0 tok/s", pct: 47.9, cls: "" },
+          { name: "Qwen4-35B-A3B (after a 2,400-token prompt)", val: "27.1 tok/s", pct: 40.6, cls: "" },
+          { name: "DeepSeek-V4-Flash (8 GB cache, cache bonus 0.32)", val: "10.0 tok/s", pct: 15.0, cls: "" },
+          { name: "DeepSeek-V4-Flash (8 GB cache, exact router)", val: "7.7 tok/s", pct: 11.5, cls: "" }
         ]
       },
       {
-        title: "Prompt processing (prefill)",
-        sub: "Chunked 2,048-token passes on Metal 4 TensorOps.",
+        title: "Prompt speed (prefill)",
+        sub: "Tokens per second while the model reads the whole prompt",
         bars: [
-          { name: "gpt-oss-20b (2,048-token prompt, in RAM)", val: "2,804 tok/s", pct: 100, cls: "" },
-          { name: "gpt-oss-20b (1,024-token prompt, in RAM)", val: "2,784 tok/s", pct: 99.3, cls: "" },
-          { name: "gpt-oss-20b (8,192-token prompt, in RAM)", val: "2,179 tok/s", pct: 77.7, cls: "" },
-          { name: "Qwen4-35B-A3B (2,423 tokens, 6 GB cache)", val: "517 tok/s (4.7 s)", pct: 18.4, cls: "is-violet" },
-          { name: "Inkling-2-Mini (1,024 tokens, 8 GB cache)", val: "490 tok/s (2.09 s)", pct: 17.5, cls: "is-green" },
-          { name: "DeepSeek-V4-Flash (2,048 tokens, 8 GB cache)", val: "197 tok/s (10.4 s)", pct: 7.0, cls: "is-blue" },
-          { name: "GLM-5.3-Flash (126 tokens, 128-token passes, 2.7 GB cache)", val: "3.8 tok/s (33.3 s)", pct: 0.1, cls: "is-amber" }
+          { name: "gpt-oss-20b (all experts in RAM, 1,024-token prompt)", val: "2,784 tok/s", pct: 99.3, cls: "" },
+          { name: "gpt-oss-20b (all experts in RAM, 2,048-token prompt)", val: "2,804 tok/s", pct: 100, cls: "" },
+          { name: "gpt-oss-20b (all experts in RAM, 8,192-token prompt)", val: "2,179 tok/s", pct: 77.7, cls: "" },
+          { name: "Inkling-2-Mini (8 GB cache, 1,024-token prompt)", val: "490 tok/s", pct: 17.5, cls: "" },
+          { name: "Qwen4-35B-A3B (6 GB cache, 2,423-token prompt)", val: "517 tok/s", pct: 18.4, cls: "" },
+          { name: "DeepSeek-V4-Flash (8 GB cache, 2,048-token prompt)", val: "197 tok/s", pct: 7.0, cls: "" }
         ]
       }
     ],
     footnote:
-      "Test rig: Apple M5 Pro (24 GB RAM, 307 GB/s spec, 287.8 GB/s measured) · macOS 27.2.1 · Xcode 27.3."
+      "gpt-oss-20b fits in RAM. The other models stream experts from the SSD into the cache."
   },
   streaming: {
     groups: [
       {
-        title: "Larger-than-RAM streaming: DeepSeek-V4-Flash (156 GB on 24 GB RAM)",
-        sub: "Measured on the official 156 GB repack streamed from NVMe SSD.",
+        title: "DeepSeek-V4-Flash decode speed, by build",
+        sub: "Tokens per second on the official 156 GB repack, streamed from the SSD on 24 GB of RAM",
         bars: [
-          { name: "Cache-aware routing (bonus 0.32, coding)", val: "9.99 tok/s", pct: 100, cls: "is-green" },
-          { name: "Exact router + prefetch + one pool + encode-ahead", val: "7.75 tok/s", pct: 77.6, cls: "is-blue" },
-          { name: "Parallel kernels before prefetch", val: "5.76 tok/s", pct: 57.7, cls: "" },
-          { name: "First GPU streaming build (8 GB cache)", val: "4.61 tok/s", pct: 46.1, cls: "is-grey" }
+          { name: "Cache-aware routing (cache bonus 0.32, coding prompt)", val: "10.0 tok/s", pct: 100, cls: "" },
+          { name: "Exact router (prefetch, one pool, encode ahead)", val: "7.7 tok/s", pct: 77.6, cls: "" },
+          { name: "Parallel kernels (before prefetch)", val: "5.8 tok/s", pct: 57.7, cls: "is-grey" },
+          { name: "First GPU streaming build (8 GB cache)", val: "4.6 tok/s", pct: 46.1, cls: "is-grey" }
         ]
       },
       {
-        title: "Busy-Mac resilience and routing quality",
-        sub: "Active-app memory pressure runs and the 100-question quality suite.",
+        title: "Inkling-2-Mini decode speed with the usual apps open",
+        sub: "Median tokens per second of 3 rounds while other apps put pressure on RAM",
         bars: [
-          { name: "DeepSeek-V4 quality score (cache bonus 0.32)", val: "99 / 100", pct: 99, cls: "is-green" },
-          { name: "DeepSeek-V4 quality score (exact BF16 KV)", val: "99 / 100", pct: 99, cls: "" },
-          { name: "Inkling-2-Mini with usual apps, watch on (median of 3 rounds)", val: "22.3 tok/s", pct: 89.4, cls: "is-blue" },
-          { name: "Inkling-2-Mini with usual apps, watch off (median of 3 rounds)", val: "13.3 tok/s", pct: 53.0, cls: "is-grey" }
+          { name: "Inkling-2-Mini (memory watch on)", val: "22.3 tok/s", pct: 100, cls: "" },
+          { name: "Inkling-2-Mini (memory watch off)", val: "13.3 tok/s", pct: 59.6, cls: "" }
+        ]
+      },
+      {
+        title: "DeepSeek-V4-Flash routing quality",
+        sub: "Right answers out of 100 questions in the quality suite",
+        bars: [
+          { name: "DeepSeek-V4-Flash (cache bonus 0.32)", val: "99 / 100", pct: 99, cls: "" },
+          { name: "DeepSeek-V4-Flash (exact router, BF16 KV cache)", val: "99 / 100", pct: 99, cls: "" }
         ]
       }
     ],
     footnote:
       "An optional 84 MB DeepSeek-V4 guess predictor cuts SSD reads by 17 to 20% and speeds decode by 6.8 to 6.9%."
-  },
-  engines: {
-    groups: [
-      {
-        title: "When models fit in RAM: gpt-oss-20b decode",
-        sub: "Same harness, medians of 5 runs (2026-11-21). On the official BF16 dense weights, MacInfer is 2.4% slower than Ollama and MLX. The llama.cpp build stores dense weights as Q8_0 and reads 31% fewer bytes per token.",
-        bars: [
-          { name: "MacInfer (official BF16 dense weights)", val: "63.9 tok/s", pct: 69.9, cls: "is-blue" },
-          { name: "Ollama (official BF16 dense weights)", val: "65.6 tok/s", pct: 71.8, cls: "is-grey" },
-          { name: "MLX (official BF16 dense weights)", val: "65.5 tok/s", pct: 71.7, cls: "is-grey" },
-          { name: "llama.cpp (Q8_0 dense weights, smaller build)", val: "91.4 tok/s", pct: 100, cls: "is-grey" }
-        ]
-      },
-      {
-        title: "gpt-oss-20b Metal 4 TensorOps prefill",
-        sub: "32x128 MXFP4 tiles plus per-SIMD-group tiled attention on 2,048-token passes.",
-        bars: [
-          { name: "MacInfer (1,024 tokens, 2,048-token passes)", val: "2,784 tok/s", pct: 100, cls: "is-blue" },
-          { name: "MacInfer (8,192 tokens, 2,048-token passes)", val: "2,179 tok/s", pct: 78.3, cls: "is-blue" },
-          { name: "MacInfer (8,192 tokens, 512-token passes)", val: "1,896 tok/s", pct: 68.1, cls: "" },
-          { name: "MacInfer baseline before tiled attention (8,192)", val: "273 tok/s", pct: 9.8, cls: "is-grey" }
-        ]
-      }
-    ],
-    footnote:
-      "Measured with bench/competitors/compare.py on the same 24 GB M5 Pro test rig."
   }
 };
 
@@ -197,29 +168,29 @@ const QUICKSTART = {
   inkling: [
     {
       title: "1. Install MacInfer",
-      desc: "Install macinfer and macinfer-repack with Homebrew.",
+      desc: "Install macinfer and macinfer-repack with Homebrew",
       cmd: "brew install macinfer/tap/macinfer"
     },
     {
       title: "2. Download Inkling-2-Mini (20 GB)",
-      desc: "Pull downloads the official checkpoint from Hugging Face, compares every checksum, and repacks the routed experts into ~/.macinfer/models.",
+      desc: "Pull downloads the official checkpoint from Hugging Face, compares every checksum, and repacks the routed experts into ~/.macinfer/models",
       cmd: "macinfer pull inkling-2-mini"
     },
     {
       title: "3. Start a chat",
-      desc: "Keep conversation state across turns in the terminal.",
+      desc: "Keep conversation state across turns in the terminal",
       cmd: "macinfer chat ~/.macinfer/models/inkling-2-mini"
     }
   ],
   gptoss: [
     {
       title: "1. Install MacInfer",
-      desc: "Install macinfer and macinfer-repack with Homebrew.",
+      desc: "Install macinfer and macinfer-repack with Homebrew",
       cmd: "brew install macinfer/tap/macinfer"
     },
     {
       title: "2. Download gpt-oss-20b (14 GB)",
-      desc: "Pull downloads only the MXFP4 and BF16 files that MacInfer reads (13.8 of 41.3 GB), compares their checksums, and repacks them.",
+      desc: "Pull downloads only the MXFP4 and BF16 files that MacInfer reads (13.8 of 41.3 GB), compares their checksums, and repacks them",
       cmd: "macinfer pull gpt-oss-20b"
     },
     {
@@ -231,7 +202,7 @@ const QUICKSTART = {
   qwen: [
     {
       title: "1. Install MacInfer",
-      desc: "Install macinfer and macinfer-repack with Homebrew.",
+      desc: "Install macinfer and macinfer-repack with Homebrew",
       cmd: "brew install macinfer/tap/macinfer"
     },
     {
@@ -248,7 +219,7 @@ const QUICKSTART = {
   deepseek: [
     {
       title: "1. Install MacInfer",
-      desc: "Install macinfer and macinfer-repack with Homebrew.",
+      desc: "Install macinfer and macinfer-repack with Homebrew",
       cmd: "brew install macinfer/tap/macinfer"
     },
     {
@@ -258,25 +229,8 @@ const QUICKSTART = {
     },
     {
       title: "3. Start a chat",
-      desc: "Uses automatic cache sizing, memory watch, and --cache-bonus 0.32 (pass 0 for exact routing).",
+      desc: "Uses automatic cache sizing, memory watch, and --cache-bonus 0.32 (pass 0 for exact routing)",
       cmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731"
-    }
-  ],
-  glm: [
-    {
-      title: "1. Install MacInfer",
-      desc: "Install macinfer and macinfer-repack with Homebrew.",
-      cmd: "brew install macinfer/tap/macinfer"
-    },
-    {
-      title: "2. Download GLM-5.3-Flash (328 GB)",
-      desc: "Pull first makes sure that the SSD has space for the download and the 319.8 GB repack, about 665 GB in all. MacInfer runs the official FP8 release and refuses the BF16 release, because it never quantizes weights.",
-      cmd: "macinfer pull glm-5.3-flash"
-    },
-    {
-      title: "3. Start a chat",
-      desc: "Cold experts stream from the SSD, so a Mac with 128 GB of RAM or more decodes much faster than a 24 GB Mac. Pass --effort off for answers without reasoning.",
-      cmd: "macinfer chat ~/.macinfer/models/glm-5.3-flash"
     }
   ]
 };
@@ -337,7 +291,7 @@ function updateCalculator() {
 
   if (rawCache < 1.5) {
     headline.className = "verdict-text status-neutral";
-    headline.textContent = `Fixed weights (${model.fixedGb.toFixed(1)} GB) leave little RAM for experts on ${ram} GB.`;
+    headline.textContent = `Fixed weights (${model.fixedGb.toFixed(1)} GB) leave little RAM for experts on ${ram} GB`;
     cmd = `${model.defaultCmd} --cache-gb 2`;
   } else if (pctCached >= 99.5) {
     headline.className = "verdict-text status-green";
@@ -345,11 +299,11 @@ function updateCalculator() {
     isFull = true;
   } else if (calcState.model === "gpt-oss-20b" && ram <= 16) {
     headline.className = "verdict-text status-blue";
-    headline.textContent = "Pass --cache-gb 4 on 16 GB Macs to leave RAM for macOS and other apps while cold experts stream from SSD.";
+    headline.textContent = "Pass --cache-gb 4 on 16 GB Macs to leave RAM for macOS and other apps while cold experts stream from SSD";
     cmd = `${model.defaultCmd} --cache-gb 4`;
   } else {
     headline.className = "verdict-text status-blue";
-    headline.textContent = `About ${pctCached.toFixed(pctCached < 10 ? 1 : 0)}% of experts stay hot in RAM while cold experts stream from SSD.`;
+    headline.textContent = `About ${pctCached.toFixed(pctCached < 10 ? 1 : 0)}% of experts stay hot in RAM while cold experts stream from SSD`;
   }
 
   cacheSeg.classList.toggle("is-full", isFull);

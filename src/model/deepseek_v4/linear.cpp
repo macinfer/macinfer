@@ -1,7 +1,6 @@
 #include "model/deepseek_v4/linear.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <vector>
 
@@ -17,30 +16,6 @@ namespace {
 
 constexpr std::size_t kRowBlock = 128;
 constexpr auto kTile = static_cast<std::size_t>(kFp8Block);
-
-const std::array<float, 256>& e4m3_table() {
-    static const auto table = [] {
-        std::array<float, 256> values{};
-        for (std::size_t code = 0; code < values.size(); ++code) {
-            values[code] = fp8_e4m3_to_float(static_cast<std::uint8_t>(code));
-        }
-        return values;
-    }();
-    return table;
-}
-
-// The two E2M1 values of each byte, low nibble first.
-const std::array<std::array<float, 2>, 256>& e2m1_pair_table() {
-    static const auto table = [] {
-        std::array<std::array<float, 2>, 256> pairs{};
-        for (std::size_t byte = 0; byte < pairs.size(); ++byte) {
-            pairs[byte] = {fp4_e2m1_to_float(static_cast<std::uint8_t>(byte & 0x0FU)),
-                           fp4_e2m1_to_float(static_cast<std::uint8_t>(byte >> 4U))};
-        }
-        return pairs;
-    }();
-    return table;
-}
 
 // y[:, first:first + count] = x * block^T, where block holds `count` decoded rows.
 void multiply_block(std::span<const float> x, std::size_t tokens, std::size_t cols,
@@ -81,7 +56,6 @@ void blocked_linear(std::size_t rows, std::size_t cols, std::span<const float> x
 // Rows [first, first + count) of an FP8 matrix, decoded into out.
 void decode_rows(const Fp8Matrix& w, std::size_t first, std::size_t count, std::span<float> out) {
     const std::size_t tile_cols = (w.cols + kTile - 1) / kTile;
-    const auto& table = e4m3_table();
     for (std::size_t r = 0; r < count; ++r) {
         const std::size_t row = first + r;
         const auto codes = w.codes.subspan(row * w.cols, w.cols);
@@ -92,7 +66,7 @@ void decode_rows(const Fp8Matrix& w, std::size_t first, std::size_t count, std::
             const float scale = e8m0_to_float(scales[tile]);
             const std::size_t end = std::min(w.cols, (tile + 1) * kTile);
             for (std::size_t c = tile * kTile; c < end; ++c) {
-                values[c] = table[codes[c]] * scale;
+                values[c] = kFp8E4M3Table[codes[c]] * scale;
             }
         }
     }
@@ -130,7 +104,6 @@ void linear(const Fp8Matrix& w, std::span<const float> x, std::span<float> y,
 void linear(const Fp4Matrix& w, std::span<const float> x, std::span<float> y) {
     constexpr std::size_t kGroup = 32;
     assert(w.cols % kGroup == 0 && w.codes.size() == w.rows * w.cols / 2);
-    const auto& pairs = e2m1_pair_table();
     blocked_linear(w.rows, w.cols, x, y, InputRounding::Fp8,
                    [&](std::size_t first, std::size_t count, auto block) {
                        const std::size_t groups = w.cols / kGroup;
@@ -143,7 +116,7 @@ void linear(const Fp4Matrix& w, std::span<const float> x, std::span<float> y) {
                            for (std::size_t g = 0; g < groups; ++g) {
                                const float scale = e8m0_to_float(scales[g]);
                                for (std::size_t i = 0; i < kGroup / 2; ++i) {
-                                   const auto& pair = pairs[codes[g * kGroup / 2 + i]];
+                                   const auto& pair = kFp4PairTable[codes[g * kGroup / 2 + i]];
                                    out[g * kGroup + 2 * i] = pair[0] * scale;
                                    out[g * kGroup + 2 * i + 1] = pair[1] * scale;
                                }

@@ -39,33 +39,60 @@ std::array<std::string, 256> make_byte_to_unicode() {
     return table;
 }
 
-// Reverse of the table: the UTF-8 form of a character back to its byte.
-std::unordered_map<std::string, unsigned char> make_unicode_to_byte() {
-    std::unordered_map<std::string, unsigned char> table;
-    const auto& forward = byte_to_unicode();
-    for (std::size_t b = 0; b < 256; ++b) {
-        table.emplace(forward[b], static_cast<unsigned char>(b));
+// Reverse of the GPT-2 byte-to-unicode table: every mapped code point is below U+0144.
+constexpr std::size_t kByteToUnicodeLimit = 0x144;
+
+consteval std::array<std::int16_t, kByteToUnicodeLimit> make_codepoint_to_byte() {
+    std::array<std::int16_t, kByteToUnicodeLimit> table{};
+    table.fill(-1);
+    std::uint32_t next = 0x100;
+    for (std::uint32_t b = 0; b < 256; ++b) {
+        const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || b >= 0xAE;
+        table[printable ? b : next++] = static_cast<std::int16_t>(b);
     }
     return table;
 }
 
+constexpr std::array<std::int16_t, kByteToUnicodeLimit> kCodepointToByte = make_codepoint_to_byte();
+
+static_assert(kCodepointToByte['A'] == 'A');
+static_assert(kCodepointToByte[' '] == -1);
+static_assert(kCodepointToByte[0x120] == ' ');
+
 // Turns a vocabulary entry back into raw bytes.
-Result<std::string> to_raw_bytes(const std::string& token,
-                                 const std::unordered_map<std::string, unsigned char>& reverse) {
+Result<std::string> to_raw_bytes(std::string_view token) {
     std::string bytes;
+    bytes.reserve(token.size());
     std::size_t i = 0;
     while (i < token.size()) {
         const auto lead = static_cast<unsigned char>(token[i]);
-        const std::size_t length = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : 3;
-        const auto it = reverse.find(token.substr(i, length));
-        if (it == reverse.end()) {
+        std::uint32_t code_point = kByteToUnicodeLimit;
+        if (lead < 0x80U) {
+            code_point = lead;
+            i += 1;
+        } else if ((lead & 0xE0U) == 0xC0U && i + 1 < token.size()) {
+            const auto trail = static_cast<unsigned char>(token[i + 1]);
+            if ((trail & 0xC0U) == 0x80U) {
+                code_point = (static_cast<std::uint32_t>(lead & 0x1FU) << 6U) |
+                             static_cast<std::uint32_t>(trail & 0x3FU);
+                if (code_point < 0x80U) {
+                    code_point = kByteToUnicodeLimit;
+                }
+            }
+            i += 2;
+        } else {
             return fail(ErrorCode::Format,
                         "vocabulary entry {} has a character outside the "
                         "byte-level table",
                         token);
         }
-        bytes.push_back(static_cast<char>(it->second));
-        i += length;
+        if (code_point >= kByteToUnicodeLimit || kCodepointToByte[code_point] < 0) {
+            return fail(ErrorCode::Format,
+                        "vocabulary entry {} has a character outside the "
+                        "byte-level table",
+                        token);
+        }
+        bytes.push_back(static_cast<char>(kCodepointToByte[code_point]));
     }
     return bytes;
 }
@@ -160,7 +187,6 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_j
     // tokenizer.json writes each token in the byte-to-unicode form. That form is needed only
     // here, to read the merges. Encode works on raw bytes, so a piece of text is looked up
     // as it is, with no conversion.
-    const auto reverse = make_unicode_to_byte();
     std::unordered_map<std::string, std::int32_t> vocab_form;
     vocab_form.reserve(model["vocab"].size());
     std::int32_t max_id = -1;
@@ -185,7 +211,7 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_j
         if (const auto it = added_ids.find(token); it != added_ids.end() && it->second == id) {
             continue;
         }
-        auto bytes = to_raw_bytes(token, reverse);
+        auto bytes = to_raw_bytes(token);
         if (!bytes) {
             return forward_error(bytes);
         }
@@ -498,8 +524,7 @@ std::optional<std::int32_t> BpeTokenizer::token_id(std::string_view token) const
             return id;
         }
     }
-    static const auto reverse = make_unicode_to_byte();
-    const auto bytes = to_raw_bytes(std::string(token), reverse);
+    const auto bytes = to_raw_bytes(token);
     if (!bytes) {
         return std::nullopt;
     }

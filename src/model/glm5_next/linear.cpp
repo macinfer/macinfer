@@ -3,7 +3,6 @@
 #include "model/glm5_next/linear.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 
 #define ACCELERATE_NEW_LAPACK
@@ -17,17 +16,6 @@ namespace {
 constexpr std::size_t kRowBlock = 128;
 // The FP8 scale blocks are 128 x 128, as in the release, weights.cpp and the Metal kernels.
 constexpr std::size_t kFp8Block = 128;
-
-const std::array<float, 256>& e4m3_table() {
-    static const auto table = [] {
-        std::array<float, 256> values{};
-        for (std::size_t code = 0; code < values.size(); ++code) {
-            values[code] = fp8_e4m3_to_float(static_cast<std::uint8_t>(code));
-        }
-        return values;
-    }();
-    return table;
-}
 
 void multiply_block(std::span<const float> x, std::size_t tokens, std::size_t cols,
                     std::span<const float> block, std::size_t count, std::size_t first,
@@ -56,7 +44,7 @@ void blocked_linear(const Matrix& w, std::span<const float> x, std::span<float> 
 } // namespace
 
 float e4m3(std::uint8_t code) {
-    return e4m3_table()[code];
+    return kFp8E4M3Table[code];
 }
 
 void decode_rows(const Bf16Matrix& w, std::size_t first, std::size_t count, std::span<float> out) {
@@ -74,14 +62,13 @@ void decode_rows(const Fp8Matrix& w, std::size_t first, std::size_t count, std::
     // from the scale grid: 320 rows have 3 scale rows of 128, 128 and 64 rows.
     assert(w.scale_rows == (w.rows + kFp8Block - 1) / kFp8Block &&
            w.scale_cols == (w.cols + kFp8Block - 1) / kFp8Block);
-    const auto& table = e4m3_table();
     for (std::size_t r = 0; r < count; ++r) {
         const std::size_t row = first + r;
         const std::uint8_t* codes = w.codes.data() + row * w.cols;
         const float* scales = w.scales.data() + (row / kFp8Block) * w.scale_cols;
         float* dst = out.data() + r * w.cols;
         for (std::size_t c = 0; c < w.cols; ++c) {
-            dst[c] = table[codes[c]] * scales[c / kFp8Block];
+            dst[c] = kFp8E4M3Table[codes[c]] * scales[c / kFp8Block];
         }
     }
 }

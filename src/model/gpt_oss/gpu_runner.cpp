@@ -356,6 +356,16 @@ void GpuRunner::dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view 
     stamp(encoder, label);
 }
 
+void GpuRunner::dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                                     std::span<const metal::FunctionConstant> constants,
+                                     std::string_view label,
+                                     std::initializer_list<MTL::GPUAddress> args,
+                                     std::size_t groups, std::size_t threads) {
+    auto pipeline = pipelines_.get(kernel, constants);
+    metal::dispatch(encoder, table_.get(), pipeline ? *pipeline : nullptr, args, groups, threads);
+    stamp(encoder, label);
+}
+
 void GpuRunner::stamp(MTL4::ComputeCommandEncoder* encoder, std::string_view label) {
     if (!timestamps_ || stamp_labels_.size() >= timestamps_->size()) {
         return;
@@ -448,14 +458,17 @@ Status GpuRunner::encode_kernels(MTL4::ComputeCommandEncoder* encoder, const Ste
         }
         order(encoder, {step.inputs[0]}, {step.outputs[0]});
         const std::uint32_t rows = head ? 1 : tokens;
-        dispatch(encoder, "rms_norm", "rms norm",
-                 {address(step.inputs[0]) + last, (*norm)->gpu_address(),
-                  address(step.outputs[0]) + last,
-                  param(RmsNormParams{.cols = static_cast<std::uint32_t>((*norm)->shape[0]),
-                                      .tokens = rows,
-                                      .eps = c.rms_norm_eps,
-                                      .no_weight = 0})},
-                 rows, kThreads);
+        const auto norm_cols = static_cast<std::uint32_t>((*norm)->shape[0]);
+        const std::array norm_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_NORM_COLS, norm_cols),
+            metal::FunctionConstant::from_bool(MACINFER_GPTOSS_FC_NORM_NO_WEIGHT, false)};
+        dispatch_specialized(
+            encoder, "rms_norm", norm_fc, "rms norm",
+            {address(step.inputs[0]) + last, (*norm)->gpu_address(),
+             address(step.outputs[0]) + last,
+             param(RmsNormParams{
+                 .cols = norm_cols, .tokens = rows, .eps = c.rms_norm_eps, .no_weight = 0})},
+            rows, kThreads);
         return {};
     }
     case Op::Linear:
@@ -481,14 +494,19 @@ Status GpuRunner::encode_kernels(MTL4::ComputeCommandEncoder* encoder, const Ste
             // The router's logits, then its top k, one thread per token: outputs are logits,
             // ids, weights. The ids go into the layer's own rows.
             order(encoder, {step.outputs[0]}, {step.outputs[1], step.outputs[2]});
-            dispatch(encoder, "router_top_k", "router top-k",
-                     {address(step.outputs[0]), address(step.outputs[1], step.layer),
-                      address(step.outputs[2]),
-                      param(RouterParams{.experts = static_cast<std::uint32_t>(c.num_experts),
-                                         .k = k,
-                                         .tokens = tokens,
-                                         .pad = 0})},
-                     (tokens + 31) / 32, 32);
+            const std::array router_fc = {
+                metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_NUM_EXPERTS,
+                                                   static_cast<std::uint32_t>(c.num_experts)),
+                metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_EXPERTS_K, k)};
+            dispatch_specialized(
+                encoder, "router_top_k", router_fc, "router top-k",
+                {address(step.outputs[0]), address(step.outputs[1], step.layer),
+                 address(step.outputs[2]),
+                 param(RouterParams{.experts = static_cast<std::uint32_t>(c.num_experts),
+                                    .k = k,
+                                    .tokens = tokens,
+                                    .pad = 0})},
+                (tokens + 31) / 32, 32);
         }
         return {};
     }
@@ -536,15 +554,20 @@ Status GpuRunner::encode_kernels(MTL4::ComputeCommandEncoder* encoder, const Ste
     case Op::KvWrite: {
         const int layer = step.layer;
         order(encoder, {step.inputs[0], step.inputs[1]}, {step.outputs[0]});
-        dispatch(encoder, "kv_write", "kv write",
-                 {address(step.inputs[0]), address(step.inputs[1]), model_.kv.keys_address(layer),
-                  model_.kv.values_address(layer),
-                  param(KvWriteParams{.row_floats = kv_heads * head_dim,
-                                      .tokens = tokens,
-                                      .start_position = position,
-                                      .capacity =
-                                          static_cast<std::uint64_t>(model_.kv.capacity(layer))})},
-                 groups_for(std::size_t{tokens} * kv_heads * head_dim), kThreads);
+        const auto cap = static_cast<std::uint64_t>(model_.kv.capacity(layer));
+        const std::array kv_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_KV_ROW_FLOATS,
+                                               kv_heads * head_dim),
+            metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_CAPACITY,
+                                               static_cast<std::uint32_t>(cap))};
+        dispatch_specialized(encoder, "kv_write", kv_fc, "kv write",
+                             {address(step.inputs[0]), address(step.inputs[1]),
+                              model_.kv.keys_address(layer), model_.kv.values_address(layer),
+                              param(KvWriteParams{.row_floats = kv_heads * head_dim,
+                                                  .tokens = tokens,
+                                                  .start_position = position,
+                                                  .capacity = cap})},
+                             groups_for(std::size_t{tokens} * kv_heads * head_dim), kThreads);
         return {};
     }
     case Op::Attention: {
@@ -577,7 +600,19 @@ Status GpuRunner::encode_kernels(MTL4::ComputeCommandEncoder* encoder, const Ste
                      std::size_t{32} * MACINFER_PREFILL_ATTENTION_SIMDGROUPS);
             return {};
         }
-        dispatch(encoder, "attention", "attention", args, std::size_t{heads} * tokens, kThreads);
+        std::vector<metal::FunctionConstant> attn_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_HEADS, heads),
+            metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_KV_HEADS, kv_heads),
+            metal::FunctionConstant::from_uint(MACINFER_GPTOSS_FC_HEAD_DIM, head_dim),
+            metal::FunctionConstant::from_uint(
+                MACINFER_GPTOSS_FC_CAPACITY,
+                static_cast<std::uint32_t>(model_.kv.capacity(layer)))};
+        if (step.window == 0 || step.window >= 8) {
+            attn_fc.push_back(metal::FunctionConstant::from_uint(
+                MACINFER_GPTOSS_FC_WINDOW, static_cast<std::uint32_t>(step.window)));
+        }
+        dispatch_specialized(encoder, "attention", attn_fc, "attention", args,
+                             std::size_t{heads} * tokens, kThreads);
         return {};
     }
     case Op::Add: {

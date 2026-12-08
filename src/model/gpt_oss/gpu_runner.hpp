@@ -250,6 +250,10 @@ private:
     void dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
                   std::string_view label, std::initializer_list<MTL::GPUAddress> args,
                   MTL::Size groups, std::size_t threads);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::string_view label, std::initializer_list<MTL::GPUAddress> args,
+                              std::size_t groups, std::size_t threads);
     // With kernel_times on: a timestamp after the work encoded so far. An empty label marks
     // the start of a command buffer.
     void stamp(MTL4::ComputeCommandEncoder* encoder, std::string_view label);

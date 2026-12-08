@@ -21,11 +21,13 @@ kernel void router_top_k(device const float* logits [[buffer(0)]],
     if (t >= p.tokens) {
         return;
     }
-    device const float* l = logits + ulong(t) * p.experts;
+    const uint num_experts = MACINFER_CONST_OR(kGptOssFcNumExperts, p.experts);
+    const uint k = MACINFER_CONST_OR(kGptOssFcExpertsK, p.k);
+    device const float* l = logits + ulong(t) * num_experts;
     int chosen[kRouterMaxK];
-    for (uint r = 0; r < p.k; ++r) {
+    for (uint r = 0; r < k; ++r) {
         int best = -1;
-        for (uint e = 0; e < p.experts; ++e) {
+        for (uint e = 0; e < num_experts; ++e) {
             bool taken = false;
             for (uint s = 0; s < r; ++s) {
                 taken = taken || chosen[s] == int(e);
@@ -35,17 +37,17 @@ kernel void router_top_k(device const float* logits [[buffer(0)]],
             }
         }
         chosen[r] = best;
-        ids[t * p.k + r] = best;
+        ids[t * k + r] = best;
     }
     const float top = l[chosen[0]];
     float exps[kRouterMaxK];
     float total = 0.0f;
-    for (uint r = 0; r < p.k; ++r) {
+    for (uint r = 0; r < k; ++r) {
         exps[r] = metal::precise::exp(l[chosen[r]] - top);
         total += exps[r];
     }
-    for (uint r = 0; r < p.k; ++r) {
-        weights[t * p.k + r] = exps[r] / total;
+    for (uint r = 0; r < k; ++r) {
+        weights[t * k + r] = exps[r] / total;
     }
 }
 

@@ -19,9 +19,11 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const ushort* w
     if (row >= p.tokens) {
         return; // the whole threadgroup leaves before the barrier below
     }
-    device const float* xr = x + ulong(row) * p.cols;
+    const uint cols = MACINFER_CONST_OR(kGptOssFcNormCols, p.cols);
+    const bool no_weight = MACINFER_CONST_OR(kGptOssFcNormNoWeight, p.no_weight != 0);
+    device const float* xr = x + ulong(row) * cols;
     float squares = 0.0f;
-    for (uint c = thread_index; c < p.cols; c += kNormThreads) {
+    for (uint c = thread_index; c < cols; c += kNormThreads) {
         squares += xr[c] * xr[c];
     }
     threadgroup float partial[kNormThreads / 32];
@@ -34,10 +36,10 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const ushort* w
     for (uint g = 0; g < kNormThreads / 32; ++g) {
         total += partial[g];
     }
-    const float scale = 1.0f / metal::precise::sqrt(total / float(p.cols) + p.eps);
-    device float* outr = out + ulong(row) * p.cols;
-    for (uint c = thread_index; c < p.cols; c += kNormThreads) {
+    const float scale = 1.0f / metal::precise::sqrt(total / float(cols) + p.eps);
+    device float* outr = out + ulong(row) * cols;
+    for (uint c = thread_index; c < cols; c += kNormThreads) {
         // The CPU's order: (x * scale) * weight. Without a weight, the factor 1 changes no bit.
-        outr[c] = xr[c] * scale * (p.no_weight != 0 ? 1.0f : bf16(weight[c]));
+        outr[c] = xr[c] * scale * (no_weight ? 1.0f : bf16(weight[c]));
     }
 }

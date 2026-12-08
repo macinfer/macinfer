@@ -113,8 +113,8 @@ const BENCHMARKS = {
         sub: "Tokens per second, release build. Higher is faster.",
         bars: [
           { name: "gpt-oss-20b (all experts in RAM, bench_decode)", val: "66.8 tok/s", pct: 100, cls: "" },
-          { name: "Qwen4-35B-A3B (10 GB cache)", val: "30.0 tok/s", pct: 44.9, cls: "is-violet" },
-          { name: "Qwen4-35B-A3B after a 2,400-token prompt", val: "21.3 tok/s", pct: 31.9, cls: "is-violet" },
+          { name: "Qwen4-35B-A3B (10 GB cache)", val: "32.0 tok/s", pct: 47.9, cls: "is-violet" },
+          { name: "Qwen4-35B-A3B after a 2,400-token prompt", val: "27.1 tok/s", pct: 40.6, cls: "is-violet" },
           { name: "Inkling-2-Mini (fixed 6 GB cache)", val: "25.0 tok/s", pct: 37.4, cls: "is-green" },
           { name: "Inkling-2-Mini at 31.2K context (BF16 KV, 8 GB cache)", val: "21.0 tok/s", pct: 31.4, cls: "is-green" },
           { name: "DeepSeek-V4-Flash (cache bonus 0.32, code)", val: "10.0 tok/s", pct: 15.0, cls: "is-blue" },
@@ -129,8 +129,8 @@ const BENCHMARKS = {
           { name: "gpt-oss-20b (2,048-token prompt, in RAM)", val: "2,804 tok/s", pct: 100, cls: "" },
           { name: "gpt-oss-20b (1,024-token prompt, in RAM)", val: "2,784 tok/s", pct: 99.3, cls: "" },
           { name: "gpt-oss-20b (8,192-token prompt, in RAM)", val: "2,179 tok/s", pct: 77.7, cls: "" },
+          { name: "Qwen4-35B-A3B (2,423 tokens, 6 GB cache)", val: "517 tok/s (4.7 s)", pct: 18.4, cls: "is-violet" },
           { name: "Inkling-2-Mini (1,024 tokens, 8 GB cache)", val: "490 tok/s (2.09 s)", pct: 17.5, cls: "is-green" },
-          { name: "Qwen4-35B-A3B (2,426 tokens, 6 GB cache)", val: "279 tok/s (8.7 s)", pct: 10.0, cls: "is-violet" },
           { name: "DeepSeek-V4-Flash (2,048 tokens, 8 GB cache)", val: "197 tok/s (10.4 s)", pct: 7.0, cls: "is-blue" },
           { name: "GLM-5.3-Flash (126 tokens, 128-token passes, 2.7 GB cache)", val: "3.8 tok/s (33.3 s)", pct: 0.1, cls: "is-amber" }
         ]

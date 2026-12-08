@@ -10,7 +10,7 @@ Each model runs text generation only. The speeds below are examples from one Mac
 | --- | --- | --- | --- | --- | --- |
 | `openai/gpt-oss-20b` | 20B / 3.6B | MXFP4, BF16 | 13.8 GB | `generate`, `plan` | 65 to 67 tok/s decode (in RAM), 2,179 to 2,804 tok/s prefill |
 | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | NVFP4, MXFP8, BF16 | 18.9 GB | `generate`, `chat`, `serve` | 24.8 to 25.0 tok/s decode (6 GB cache), 21.0 tok/s at 31.2K context, up to 262K context |
-| `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8, BF16 | 58.5 GB | `generate`, `chat`, `serve` | 30.0 to 30.4 tok/s decode (10 GB cache), 21.3 tok/s after a 2.4K prompt, 8.7 s for a 2.4K prompt |
+| `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | FP8, BF16 | 58.5 GB | `generate`, `chat`, `serve` | 30.5 to 32.0 tok/s decode (10 GB cache), 27.1 tok/s after a 2.4K prompt, 4.7 s for a 2.4K prompt |
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
 | `zai-org/GLM-5.3-Flash` | 320B / 18B | FP8, BF16 | 319.8 GB | `generate`, `chat`, `serve` | 0.5 tok/s decode (2.2 GB cache, SSD-bound on 24 GB of RAM), 3.8 tok/s prefill for a 126-token prompt |
 

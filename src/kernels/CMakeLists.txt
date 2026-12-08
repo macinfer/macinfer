@@ -37,7 +37,12 @@ elseif(MACINFER_HAVE_METAL_COMPILER)
       "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_deltanet.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_attention.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_matmul.h"
-      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_prompt.h")
+      "${CMAKE_CURRENT_SOURCE_DIR}/qwen4_prompt.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/glm5_next_params.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/glm5_next_common.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/glm5_next_ops.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/glm5_next_kda.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/glm5_next_dsa.h")
   install(FILES "${CMAKE_BINARY_DIR}/engine.metallib"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/macinfer")
 else()

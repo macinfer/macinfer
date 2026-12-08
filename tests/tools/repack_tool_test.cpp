@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "experts/repack.hpp"
 #include "model/synthetic_gpt_oss.hpp"
 #include "test_support.hpp"
 
@@ -92,6 +93,16 @@ public:
         return pid_ > 0 && ::waitpid(pid_, &status, WNOHANG) == 0;
     }
 
+    int wait_exit() {
+        std::array<char, 4096> buffer{};
+        while (read_fd_ >= 0 && ::read(read_fd_, buffer.data(), buffer.size()) > 0) {
+        }
+        int status = 0;
+        const pid_t waited = ::waitpid(pid_, &status, 0);
+        pid_ = -1;
+        return waited > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+
 private:
     pid_t pid_ = -1;
     int read_fd_ = -1;
@@ -113,6 +124,20 @@ TEST(RepackTool, SendsEachStdoutLineThroughAPipeAtOnce) {
     EXPECT_TRUE(child.running()) << "the tool ended instead of waiting for experts.json";
     EXPECT_TRUE(line.ends_with(" experts per layer\n"))
         << "stdout gave '" << line << "' in 10 s; the tool holds its lines in a buffer";
+}
+
+TEST(RepackTool, RepacksAndVerifiesSmallGlm5Next) {
+    TempDir model;
+    std::filesystem::copy_file(fixture("glm5_next/small_config.json"), model / "config.json");
+    std::filesystem::copy_file(fixture("glm5_next/small_model.safetensors"),
+                               model / "model.safetensors");
+    TempDir out;
+
+    PipedChild child;
+    ASSERT_NO_FATAL_FAILURE(
+        child.start({MACINFER_REPACK_PATH, model.path().string(), "--out", out.path().string()}));
+    EXPECT_EQ(child.wait_exit(), 0);
+    EXPECT_TRUE(experts::is_repacked(out.path()));
 }
 
 } // namespace

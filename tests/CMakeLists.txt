@@ -38,6 +38,7 @@ add_executable(macinfer_tests
   tokenizer/inkling2_tokenizer_test.cpp
   tokenizer/qwen4_tokenizer_test.cpp
   tokenizer/qwen4_parser_test.cpp
+  tokenizer/glm5_next_chat_test.cpp
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp
@@ -50,6 +51,7 @@ add_executable(macinfer_tests
   server/qwen4_server_test.cpp
   server/qwen4_control_test.cpp
   server/qwen4_chat_completions_test.cpp
+  server/glm5_next_format_test.cpp
   server/responses_test.cpp
   server/inkling2_responses_test.cpp
   hub/hub_test.cpp
@@ -61,6 +63,7 @@ add_executable(macinfer_tests
   generate/conversation_test.cpp
   generate/inkling2_conversation_test.cpp
   generate/qwen4_conversation_test.cpp
+  generate/glm5_next_conversation_test.cpp
   generate/greedy_gate_test.cpp
   generate/prefix_state_test.cpp
   generate/state_slots_test.cpp
@@ -118,6 +121,13 @@ add_executable(macinfer_tests
   model/qwen4_real_model_test.cpp
   model/qwen4_real_layer_test.cpp
   model/qwen4_runner_test.cpp
+  model/glm5_next_config_test.cpp
+  model/glm5_next_linear_test.cpp
+  model/glm5_next_layer_test.cpp
+  model/glm5_next_model_test.cpp
+  model/glm5_next_repack_test.cpp
+  model/glm5_next_gpu_test.cpp
+  model/glm5_next_real_layer_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp
   end_to_end/deepseek_v4_chat_test.cpp
   end_to_end/inkling2_chat_test.cpp

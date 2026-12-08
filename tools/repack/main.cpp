@@ -6,8 +6,9 @@
 // It writes experts.bin, experts.json and fixed.safetensors into <model_dir>/macinfer, or
 // into --out, and then reads everything back and compares it byte for byte with the
 // checkpoint. --verify-only skips the write and runs only the comparison. The model_type
-// of config.json picks the layout: gpt_oss, deepseek_v4 (ADR-046) or inkling2_loop (ADR-068).
-// For inkling2_loop it also writes an index of each expert format (ADR-076).
+// of config.json picks the layout: gpt_oss, deepseek_v4 (ADR-046), inkling2_loop (ADR-068),
+// qwen4_moe or glm5_next. For inkling2_loop it also writes an index of each expert format
+// (ADR-076).
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -23,6 +24,8 @@
 #include "experts/repack.hpp"
 #include "model/deepseek_v4/config.hpp"
 #include "model/deepseek_v4/weights.hpp"
+#include "model/glm5_next/config.hpp"
+#include "model/glm5_next/weights.hpp"
 #include "model/gpt_oss/config.hpp"
 #include "model/inkling2/config.hpp"
 #include "model/inkling2/weights.hpp"
@@ -90,6 +93,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         spec = qwen4::repack_spec(*config);
+    } else if (model_type == "glm5_next") {
+        auto config = glm5_next::Glm5NextConfig::parse(*text);
+        if (!config) {
+            std::println(stderr, "error: {}", config.error().describe());
+            return 1;
+        }
+        spec = glm5_next::repack_spec(*config);
     } else if (model_type == "inkling2_loop") {
         auto config = inkling2::Inkling2Config::parse(*text);
         if (!config) {
@@ -110,8 +120,10 @@ int main(int argc, char** argv) {
         std::println(stderr, "error: {}", checkpoint.error().describe());
         return 1;
     }
+    const int expert_layers =
+        spec.expert_layers.empty() ? spec.num_layers : static_cast<int>(spec.expert_layers.size());
     std::println("{}: {}, {} tensors, {} layers, {} experts per layer", model_dir.string(),
-                 model_type, checkpoint->tensor_count(), spec.num_layers, spec.num_experts);
+                 model_type, checkpoint->tensor_count(), expert_layers, spec.num_experts);
 
     const auto progress = [](std::string_view message) { std::println("  {}", message); };
     const auto start = std::chrono::steady_clock::now();

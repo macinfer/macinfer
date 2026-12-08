@@ -62,6 +62,18 @@ const MODELS = {
     marginGb: 1.0,
     commands: "generate",
     defaultCmd: 'macinfer generate ~/.macinfer/models/gpt-oss-20b "Explain hash tables."'
+  },
+  // ADR-096: 15.23 GB fixed weights and 304.48 GB experts. The state is the KDA state of 34
+  // layers and the latent KV cache of 11 DSA layers at the chat default of 16,384 positions.
+  "glm-5.3-flash": {
+    name: "GLM-5.3-Flash",
+    fixedGb: 15.23,
+    stateGb: 0.6,
+    expertsGb: 304.48,
+    repackGb: 319.8,
+    marginGb: 2.0,
+    commands: "chat / serve",
+    defaultCmd: "macinfer chat ~/.macinfer/models/glm-5.3-flash"
   }
 };
 
@@ -106,7 +118,8 @@ const BENCHMARKS = {
           { name: "Inkling-2-Mini (fixed 6 GB cache)", val: "25.0 tok/s", pct: 37.4, cls: "is-green" },
           { name: "Inkling-2-Mini at 31.2K context (BF16 KV, 8 GB cache)", val: "21.0 tok/s", pct: 31.4, cls: "is-green" },
           { name: "DeepSeek-V4-Flash (cache bonus 0.32, code)", val: "10.0 tok/s", pct: 15.0, cls: "is-blue" },
-          { name: "DeepSeek-V4-Flash (exact router, up to 1M context)", val: "7.7 tok/s", pct: 11.5, cls: "is-blue" }
+          { name: "DeepSeek-V4-Flash (exact router, up to 1M context)", val: "7.7 tok/s", pct: 11.5, cls: "is-blue" },
+          { name: "GLM-5.3-Flash (320B, 2.2 GB cache, SSD-bound)", val: "0.5 tok/s", pct: 0.7, cls: "is-amber" }
         ]
       },
       {
@@ -118,7 +131,8 @@ const BENCHMARKS = {
           { name: "gpt-oss-20b (8,192-token prompt, in RAM)", val: "2,179 tok/s", pct: 77.7, cls: "" },
           { name: "Inkling-2-Mini (1,024 tokens, 8 GB cache)", val: "490 tok/s (2.09 s)", pct: 17.5, cls: "is-green" },
           { name: "Qwen4-35B-A3B (2,426 tokens, 6 GB cache)", val: "279 tok/s (8.7 s)", pct: 10.0, cls: "is-violet" },
-          { name: "DeepSeek-V4-Flash (2,048 tokens, 8 GB cache)", val: "197 tok/s (10.4 s)", pct: 7.0, cls: "is-blue" }
+          { name: "DeepSeek-V4-Flash (2,048 tokens, 8 GB cache)", val: "197 tok/s (10.4 s)", pct: 7.0, cls: "is-blue" },
+          { name: "GLM-5.3-Flash (126 tokens, 128-token passes, 2.7 GB cache)", val: "3.8 tok/s (33.3 s)", pct: 0.1, cls: "is-amber" }
         ]
       }
     ],
@@ -246,6 +260,23 @@ const QUICKSTART = {
       title: "3. Start a chat",
       desc: "Uses automatic cache sizing, memory watch, and --cache-bonus 0.32 (pass 0 for exact routing).",
       cmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731"
+    }
+  ],
+  glm: [
+    {
+      title: "1. Install MacInfer",
+      desc: "Install macinfer and macinfer-repack with Homebrew.",
+      cmd: "brew install macinfer/tap/macinfer"
+    },
+    {
+      title: "2. Download GLM-5.3-Flash (328 GB)",
+      desc: "Pull first makes sure that the SSD has space for the download and the 319.8 GB repack, about 665 GB in all. MacInfer runs the official FP8 release and refuses the BF16 release, because it never quantizes weights.",
+      cmd: "macinfer pull glm-5.3-flash"
+    },
+    {
+      title: "3. Start a chat",
+      desc: "Cold experts stream from the SSD, so a Mac with 128 GB of RAM or more decodes much faster than a 24 GB Mac. Pass --effort off for answers without reasoning.",
+      cmd: "macinfer chat ~/.macinfer/models/glm-5.3-flash"
     }
   ]
 };

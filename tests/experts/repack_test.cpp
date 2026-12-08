@@ -236,6 +236,33 @@ TEST_F(PerExpertRepackTest, ASpecNamesTensorsOneWay) {
     EXPECT_EQ(stats.error().code, ErrorCode::InvalidArgument);
 }
 
+TEST_F(PerExpertRepackTest, ExpertLayersPacksOnlyListedLayers) {
+    // Pack only layer 1 into experts.bin; layer 0 tensors stay in fixed.safetensors.
+    auto spec = spec_;
+    spec.expert_layers = {1};
+    auto stats = repack(*checkpoint_, spec, out_.path());
+    ASSERT_TRUE(stats) << stats.error().describe();
+    EXPECT_EQ(stats->expert_bytes, 1U * 3 * (32 + 4));
+    EXPECT_EQ(stats->fixed_tensors, 1U + 3U * 2U); // norm + layer 0's 3 experts * 2 parts
+    ASSERT_TRUE(verify_repack(*checkpoint_, spec, out_.path()));
+
+    auto index = read_expert_index(out_ / "experts.json");
+    ASSERT_TRUE(index);
+    ASSERT_EQ(index->layers.size(), 1U);
+    EXPECT_EQ(index->layers[0].layer, 1);
+
+    auto fixed = SafetensorsFile::open(out_ / "fixed.safetensors");
+    ASSERT_TRUE(fixed);
+    EXPECT_NE(fixed->find(expert_name(0, 0, "w.weight")), nullptr);
+    EXPECT_EQ(fixed->find(expert_name(1, 0, "w.weight")), nullptr);
+
+    // Invalid expert_layers (out of order or out of range) fail cleanly.
+    spec.expert_layers = {1, 0};
+    EXPECT_FALSE(repack(*checkpoint_, spec, out_.path()));
+    spec.expert_layers = {2};
+    EXPECT_FALSE(repack(*checkpoint_, spec, out_.path()));
+}
+
 // The check that the runners and `macinfer models` share: an index that reads, and
 // fixed.safetensors next to it.
 TEST(Repack, IsRepackedNeedsAnIndexAndTheFixedFile) {

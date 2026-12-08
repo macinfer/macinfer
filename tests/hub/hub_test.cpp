@@ -284,6 +284,12 @@ TEST(HubCatalog, ParsesModelNames) {
     EXPECT_EQ(newest->revision, "main");
     EXPECT_EQ(newest->folder, "deepseek-v4-flash-0731");
 
+    auto glm = hub::parse_model_ref("glm-5.3-flash");
+    ASSERT_TRUE(glm) << glm.error().describe();
+    EXPECT_EQ(glm->repo, "zai-org/GLM-5.3-Flash");
+    EXPECT_EQ(glm->revision, glm->known->commit);
+    EXPECT_EQ(glm->folder, "glm-5.3-flash");
+
     auto other = hub::parse_model_ref("hf.co/acme/My-Model@v1.0");
     ASSERT_TRUE(other) << other.error().describe();
     EXPECT_EQ(other->repo, "acme/My-Model");

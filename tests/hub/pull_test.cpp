@@ -392,6 +392,39 @@ TEST_F(PullTest, StopsBeforeTheWeightsOfQwen4WithoutFp8) {
     EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
 }
 
+TEST_F(PullTest, DownloadsTheFp8ReleaseOfGlm5Next) {
+    auto config = read_text_file(test::fixture("glm5_next/small_config.json"));
+    ASSERT_TRUE(config);
+    hub_.add_file("config.json", *config, false);
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(result->family, ModelFamily::Glm5Next);
+    EXPECT_EQ(read("model-00001-of-00002.safetensors"), shard1_);
+    EXPECT_TRUE(reporter_.has_line("family glm5-next")) << reporter_.all();
+}
+
+TEST_F(PullTest, StopsBeforeTheWeightsOfGlm5NextWithoutFp8) {
+    auto config = read_text_file(test::fixture("glm5_next/small_config.json"));
+    ASSERT_TRUE(config);
+    auto bf16 = nlohmann::json::parse(*config);
+    bf16.erase("quantization_config");
+    hub_.add_file("config.json", bf16.dump(), false);
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::Unsupported);
+    EXPECT_NE(result.error().message.find("BF16"), std::string::npos);
+    EXPECT_NE(result.error().message.find("zai-org/GLM-5.3-Flash"), std::string::npos);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
+    EXPECT_FALSE(fs::exists(folder()));
+
+    hub_.set_config("glm5_next");
+    auto unread = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_FALSE(unread);
+    EXPECT_EQ(unread.error().code, ErrorCode::Unsupported);
+    EXPECT_NE(unread.error().message.find("cannot run"), std::string::npos);
+    EXPECT_EQ(hub_.downloads("model-00001-of-00002.safetensors"), 0);
+}
+
 TEST_F(PullTest, StopsWhenTheSsdIsTooSmall) {
     auto opts = options();
     opts.free_bytes = [](const fs::path&) { return std::uint64_t{1000}; };

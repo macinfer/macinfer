@@ -14,4 +14,6 @@ target_sources(macinfer_engine PRIVATE
   inkling2_parser.cpp
   qwen4_chat.cpp
   qwen4_parser.cpp
+  glm5_next_chat.cpp
+  glm5_next_parser.cpp
 )

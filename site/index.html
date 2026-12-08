@@ -98,6 +98,7 @@
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="inkling">Inkling-2-Mini</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gptoss">gpt-oss-20b</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="deepseek">DeepSeek-V4-Flash</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-qs="glm">GLM-5.3-Flash</button>
       </div>
 
       <ol class="step-list" id="qs-steps"></ol>
@@ -247,6 +248,7 @@ curl http://127.0.0.1:8740/v1/messages \
               <button type="button" class="pill" data-model="inkling-2-mini" aria-checked="false">Inkling-2-Mini (18.9 GB)</button>
               <button type="button" class="pill" data-model="qwen4-35b-a3b" aria-checked="false">Qwen4-35B-A3B (58.5 GB)</button>
               <button type="button" class="pill" data-model="gpt-oss-20b" aria-checked="false">gpt-oss-20b (13.8 GB)</button>
+              <button type="button" class="pill" data-model="glm-5.3-flash" aria-checked="false">GLM-5.3-Flash (319.8 GB)</button>
             </div>
           </div>
         </div>
@@ -299,7 +301,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="models">
       <div class="section-head">
         <h2>Supported models</h2>
-        <p>Four open-weight MoE families running official checkpoints with text generation.</p>
+        <p>Five open-weight MoE families running official checkpoints with text generation.</p>
       </div>
 
       <div class="table-wrap">
@@ -346,6 +348,14 @@ curl http://127.0.0.1:8740/v1/messages \
               <td class="mono">156.0 GB</td>
               <td class="mono">7.7 tok/s<span class="cell-sub">10.0 w/ bonus</span></td>
               <td class="mono">197 tok/s<span class="cell-sub">10.4 s / 2K tokens</span></td>
+            </tr>
+            <tr>
+              <td class="col-model"><code>zai-org/GLM-5.3-Flash</code></td>
+              <td class="mono">320B / 18B</td>
+              <td>FP8, BF16</td>
+              <td class="mono">319.8 GB</td>
+              <td class="mono">0.5 tok/s<span class="cell-sub">2.2 GB cache, SSD-bound</span></td>
+              <td class="mono">3.8 tok/s<span class="cell-sub">33.3 s / 126 tokens</span></td>
             </tr>
           </tbody>
         </table>

@@ -33,6 +33,10 @@ namespace macinfer::experts {
 struct RepackSpec {
     int num_layers = 0;
     int num_experts = 0;
+    // Which layer indices hold routed experts, in strictly increasing order. Empty packs every
+    // layer from 0 to num_layers - 1. Models with dense layers before their MoE layers (such as
+    // GLM-5.3-Flash) list only the MoE layers here so dense MLP weights stay in fixed.safetensors.
+    std::vector<int> expert_layers;
     std::vector<std::string> part_names;
     std::function<std::string(int layer, std::string_view part)> tensor_name;
     std::function<std::string(int layer, int expert, std::string_view part)> expert_tensor_name;

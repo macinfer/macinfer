@@ -93,7 +93,7 @@ TEST(InfoCommand, DescribesAFolderOfEveryFamily) {
     };
     for (const Case& family :
          {Case{"deepseek_v4", "deepseek-v4"}, Case{"inkling2_loop", "inkling-2-mini"},
-          Case{"qwen4_moe", "qwen4"}}) {
+          Case{"qwen4_moe", "qwen4"}, Case{"glm5_next", "glm5-next"}}) {
         TempDir root;
         const fs::path dir = root / family.id;
         write_model_folder(dir, family.model_type, false);

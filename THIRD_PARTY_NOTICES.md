@@ -16,6 +16,18 @@ MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICE
 - Use: `src/model/qwen4/` is a C++ port of that Python code. `tools/fixtures/make_qwen4_fixtures.py` runs it to write reference values into `tests/fixtures/qwen4/`, with random weights.
 - Changes: MacInfer writes the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
 
+- Source: the `glm5_next` model code of Hugging Face transformers 5.26.0. Copyright 2026 Zhipu AI and The HuggingFace Inc. team.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/model/glm5_next/` is a C++ port of that Python code. `tools/fixtures/make_glm5_next_fixtures.py` runs it to write reference values into `tests/fixtures/glm5_next/`, with random weights.
+- Changes: MacInfer writes the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
+
+### GLM-5.3-Flash chat template
+
+- Source: `chat_template.jinja` and `generation_config.json`, which come with the GLM-5.3-Flash release (`zai-org/GLM-5.3-Flash`, commit `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`). Copyright (c) 2026 Z.AI Co., Ltd.
+- License: MIT License. Its text is at the end of this file.
+- Use: `src/tokenizer/glm5_next_chat.cpp` and `src/tokenizer/glm5_next_parser.cpp` port the chat template, tool format, and output tags into C++.
+- Changes: MacInfer writes the port in C++. No file of the release is in this repository.
+
 ### Qwen 4 chat encoding
 
 - Source: `encoding_qwen4.py` and `tokenization_qwen4.py`, which come with the Qwen4-35B-A3B release (`Qwen/Qwen4-35B-A3B`). Copyright 2026 the Qwen Team, Alibaba Group.
@@ -69,6 +81,32 @@ The MacInfer logo files in `site/brand/` and `site/favicon.svg` use the letter s
 MIT License
 
 Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## MIT License of the GLM-5.3-Flash chat template
+
+```text
+MIT License
+
+Copyright (c) 2026 Z.AI Co., Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

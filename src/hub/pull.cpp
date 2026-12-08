@@ -19,6 +19,7 @@
 #include "hub/digest.hpp"
 #include "hub/http.hpp"
 #include "hub/model_store.hpp"
+#include "model/glm5_next/config.hpp"
 #include "model/qwen4/config.hpp"
 
 namespace macinfer::hub {
@@ -564,7 +565,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                 : std::string("none");
         return fail(ErrorCode::Unsupported,
                     "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4, "
-                    "inkling2_loop and qwen4_moe.",
+                    "inkling2_loop, qwen4_moe and glm5_next.",
                     ref.repo, type);
     }
     // MacInfer runs Qwen 4 from its FP8 release: the repack copies the FP8 experts and n-gram
@@ -582,6 +583,22 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                         "{} holds Qwen 4 weights in BF16. MacInfer runs Qwen 4 from its FP8 "
                         "release, which `macinfer pull` knows as qwen4-35b-a3b-fp8 "
                         "(Qwen/Qwen4-35B-A3B-FP8), and never quantizes weights itself.",
+                        ref.repo);
+        }
+    }
+
+    if (family == ModelFamily::Glm5Next) {
+        auto glm = glm5_next::Glm5NextConfig::parse(*config);
+        if (!glm) {
+            return fail(ErrorCode::Unsupported,
+                        "{} is a GLM-5.3-Flash model that MacInfer cannot run: {}", ref.repo,
+                        glm.error().message);
+        }
+        if (!glm->fp8) {
+            return fail(ErrorCode::Unsupported,
+                        "{} holds GLM-5.3-Flash weights in BF16. MacInfer runs GLM-5.3-Flash from "
+                        "its FP8 release, which `macinfer pull` knows as glm-5.3-flash "
+                        "(zai-org/GLM-5.3-Flash), and never quantizes weights itself.",
                         ref.repo);
         }
     }

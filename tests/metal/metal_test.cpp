@@ -2,6 +2,7 @@
 // and the pipeline cache. They run on the real GPU.
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <numeric>
@@ -400,6 +401,96 @@ TEST(MetalPipelines, MissingMetallibIsNotFound) {
     auto cache = PipelineCache::load_metallib(device, "/nonexistent/engine.metallib");
     ASSERT_FALSE(cache);
     EXPECT_EQ(cache.error().code, ErrorCode::NotFound);
+}
+
+constexpr const char* kSpecializedKernel = R"(
+#include <metal_stdlib>
+using namespace metal;
+constant uint kScale [[function_constant(0)]];
+constant bool kHasScale = is_function_constant_defined(kScale);
+constant bool kAddOne [[function_constant(1)]];
+constant bool kHasAddOne = is_function_constant_defined(kAddOne);
+kernel void scale_add(device const uint* in [[buffer(0)]],
+                      device uint* out [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    const uint s = kHasScale ? kScale : 1u;
+    const uint bias = (kHasAddOne && kAddOne) ? 1u : 0u;
+    out[i] = in[i] * s + bias;
+}
+)";
+
+TEST(MetalPipelines, SpecializesWithFunctionConstantsAndCachesVariants) {
+    const ScopedPool pool;
+    const auto device = make_device();
+    auto cache = PipelineCache::from_library(device, compile_source(device, kSpecializedKernel));
+    ASSERT_TRUE(cache) << cache.error().describe();
+
+    const auto plain = cache->get("scale_add");
+    ASSERT_TRUE(plain) << plain.error().describe();
+
+    const std::array c1 = {FunctionConstant::from_uint(0, 3u),
+                           FunctionConstant::from_bool(1, true)};
+    const std::array c2 = {FunctionConstant::from_uint(0, 5u),
+                           FunctionConstant::from_bool(1, false)};
+    const auto spec1 = cache->get("scale_add", c1);
+    const auto spec1_again = cache->get("scale_add", c1);
+    const auto spec2 = cache->get("scale_add", c2);
+    ASSERT_TRUE(spec1) << spec1.error().describe();
+    ASSERT_TRUE(spec1_again) << spec1_again.error().describe();
+    ASSERT_TRUE(spec2) << spec2.error().describe();
+    EXPECT_EQ(*spec1, *spec1_again);
+    EXPECT_NE(*plain, *spec1);
+    EXPECT_NE(*spec1, *spec2);
+    EXPECT_EQ(cache->size(), 3u);
+
+    auto in_buf = device.new_shared_buffer(4 * sizeof(std::uint32_t), "in");
+    auto out_buf = device.new_shared_buffer(4 * sizeof(std::uint32_t), "out");
+    ASSERT_TRUE(in_buf && out_buf);
+    auto* in = static_cast<std::uint32_t*>((*in_buf)->contents());
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        in[i] = i + 2;
+    }
+
+    auto residency = ResidencySet::create(device, "spec set");
+    ASSERT_TRUE(residency);
+    residency->add(in_buf->get());
+    residency->add(out_buf->get());
+    residency->commit();
+
+    auto table_descriptor = NS::TransferPtr(MTL4::ArgumentTableDescriptor::alloc()->init());
+    table_descriptor->setMaxBufferBindCount(2);
+    NS::Error* error = nullptr;
+    auto table = NS::TransferPtr(device.get()->newArgumentTable(table_descriptor.get(), &error));
+    ASSERT_TRUE(table) << error_text(error);
+    table->setAddress((*in_buf)->gpuAddress(), 0);
+    table->setAddress((*out_buf)->gpuAddress(), 1);
+
+    auto queue = CommandQueue::create(device, "spec queue");
+    ASSERT_TRUE(queue);
+    queue->add_residency_set(*residency);
+
+    const auto run = [&](MTL::ComputePipelineState* pipe) {
+        auto list = queue->begin("spec");
+        ASSERT_TRUE(list);
+        auto* encoder = list->compute();
+        encoder->setComputePipelineState(pipe);
+        encoder->setArgumentTable(table.get());
+        encoder->dispatchThreads(MTL::Size(4, 1, 1), MTL::Size(4, 1, 1));
+        ASSERT_TRUE(queue->wait(queue->submit(*list)));
+    };
+
+    const auto* out = static_cast<const std::uint32_t*>((*out_buf)->contents());
+    run(*plain);
+    EXPECT_EQ(out[0], 2u);
+    EXPECT_EQ(out[3], 5u);
+
+    run(*spec1);
+    EXPECT_EQ(out[0], 7u);  // 2 * 3 + 1
+    EXPECT_EQ(out[3], 16u); // 5 * 3 + 1
+
+    run(*spec2);
+    EXPECT_EQ(out[0], 10u); // 2 * 5 + 0
+    EXPECT_EQ(out[3], 25u); // 5 * 5 + 0
 }
 
 } // namespace

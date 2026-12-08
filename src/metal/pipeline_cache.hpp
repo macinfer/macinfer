@@ -7,6 +7,9 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <bit>
+#include <compare>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <span>
@@ -18,6 +21,32 @@
 #include "metal/device.hpp"
 
 namespace macinfer::metal {
+
+// One Metal function_constant binding: its index in the shader, its Metal data type, and
+// its 32-bit value bits (bool, uint32_t, int32_t, or float).
+struct FunctionConstant {
+    std::uint32_t index = 0;
+    MTL::DataType type = MTL::DataTypeNone;
+    std::uint32_t bits = 0;
+
+    static constexpr FunctionConstant from_bool(std::uint32_t index, bool value) noexcept {
+        return {.index = index, .type = MTL::DataTypeBool, .bits = value ? 1u : 0u};
+    }
+    static constexpr FunctionConstant from_uint(std::uint32_t index, std::uint32_t value) noexcept {
+        return {.index = index, .type = MTL::DataTypeUInt, .bits = value};
+    }
+    static constexpr FunctionConstant from_int(std::uint32_t index, std::int32_t value) noexcept {
+        return {
+            .index = index, .type = MTL::DataTypeInt, .bits = std::bit_cast<std::uint32_t>(value)};
+    }
+    static constexpr FunctionConstant from_float(std::uint32_t index, float value) noexcept {
+        return {.index = index,
+                .type = MTL::DataTypeFloat,
+                .bits = std::bit_cast<std::uint32_t>(value)};
+    }
+
+    auto operator<=>(const FunctionConstant&) const = default;
+};
 
 class PipelineCache {
 public:
@@ -33,6 +62,11 @@ public:
     // The pipeline for one kernel function. The cache keeps ownership.
     Result<MTL::ComputePipelineState*> get(std::string_view function_name);
 
+    // The specialized pipeline for one kernel function with compile-time function constants.
+    // Pass constants in increasing index order.
+    Result<MTL::ComputePipelineState*> get(std::string_view function_name,
+                                           std::span<const FunctionConstant> constants);
+
     // Builds every named pipeline now, so the first token does not pay for it.
     Status precompile(std::span<const std::string> function_names);
 
@@ -41,12 +75,51 @@ public:
     std::size_t size() const { return pipelines_.size(); }
 
 private:
+    struct CacheKey {
+        std::string name;
+        std::vector<FunctionConstant> constants;
+    };
+
+    struct CacheKeyView {
+        std::string_view name;
+        std::span<const FunctionConstant> constants;
+    };
+
+    struct CacheKeyLess {
+        using is_transparent = void;
+
+        static bool less(std::string_view a_name, std::span<const FunctionConstant> a_consts,
+                         std::string_view b_name, std::span<const FunctionConstant> b_consts) {
+            if (a_name != b_name) {
+                return a_name < b_name;
+            }
+            const std::size_t n =
+                a_consts.size() < b_consts.size() ? a_consts.size() : b_consts.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                if (a_consts[i] != b_consts[i]) {
+                    return a_consts[i] < b_consts[i];
+                }
+            }
+            return a_consts.size() < b_consts.size();
+        }
+
+        bool operator()(const CacheKey& a, const CacheKey& b) const {
+            return less(a.name, a.constants, b.name, b.constants);
+        }
+        bool operator()(const CacheKey& a, const CacheKeyView& b) const {
+            return less(a.name, a.constants, b.name, b.constants);
+        }
+        bool operator()(const CacheKeyView& a, const CacheKey& b) const {
+            return less(a.name, a.constants, b.name, b.constants);
+        }
+    };
+
     PipelineCache(NS::SharedPtr<MTL::Library> library, NS::SharedPtr<MTL4::Compiler> compiler)
         : library_(std::move(library)), compiler_(std::move(compiler)) {}
 
     NS::SharedPtr<MTL::Library> library_;
     NS::SharedPtr<MTL4::Compiler> compiler_;
-    std::map<std::string, NS::SharedPtr<MTL::ComputePipelineState>, std::less<>> pipelines_;
+    std::map<CacheKey, NS::SharedPtr<MTL::ComputePipelineState>, CacheKeyLess> pipelines_;
 };
 
 } // namespace macinfer::metal

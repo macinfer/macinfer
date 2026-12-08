@@ -120,6 +120,10 @@ struct GpuRunner::Impl {
     GpuRunnerOptions options;
     std::optional<metal::Device> device;
     std::optional<metal::PipelineCache> pipelines;
+    std::vector<metal::FunctionConstant> model_constants;
+    std::array<metal::FunctionConstant, 4> deltanet_conv_constants{};
+    std::array<metal::FunctionConstant, 4> ple_conv_constants{};
+    bool has_ple_conv_constants = false;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::CommandQueue> awake_queue; // the empty kernels of keep_gpu_awake
     std::optional<metal::ResidencySet> residency;
@@ -293,6 +297,7 @@ struct GpuRunner::Impl {
             return forward_error(made_pipelines);
         }
         pipelines.emplace(std::move(*made_pipelines));
+        init_function_constants();
         auto made_queue = metal::CommandQueue::create(*device, "qwen4");
         if (!made_queue) {
             return forward_error(made_queue);
@@ -637,10 +642,70 @@ struct GpuRunner::Impl {
         return experts::read_expert_index(repack / "experts.json");
     }
 
+    void init_function_constants() {
+        using FC = metal::FunctionConstant;
+        const Qwen4Config& c = config;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t inter = sz(c.moe_intermediate_size);
+        const std::uint32_t in_block_rows = u32(inter / groups_of(inter, 128));
+        const std::uint32_t in_block_cols = u32(hidden / groups_of(hidden, 128));
+        const std::uint32_t out_block_rows = u32(hidden / groups_of(hidden, 128));
+        const std::uint32_t out_block_cols = u32(inter / groups_of(inter, 128));
+
+        model_constants = {
+            FC::from_uint(MACINFER_QWEN4_FC_KEY_HEADS, u32(c.linear_key_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_VALUE_HEADS, u32(c.linear_value_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_KEY_DIM, u32(c.linear_key_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_VALUE_DIM, u32(c.linear_value_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_ATTN_HEADS, u32(c.num_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_KV_HEADS, u32(c.num_kv_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_HEAD_DIM, u32(c.head_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_ROTARY_DIM, u32(c.rotary_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_INDEX_HEADS, u32(c.index_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_INDEX_DIM, u32(c.index_head_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_COMPRESS_RATIO, u32(c.compress_ratio)),
+            FC::from_uint(MACINFER_QWEN4_FC_INDEX_PICK, u32(c.index_groups())),
+            FC::from_uint(MACINFER_QWEN4_FC_HIDDEN, u32(c.hidden_size)),
+            FC::from_uint(MACINFER_QWEN4_FC_INTER, u32(c.moe_intermediate_size)),
+            FC::from_uint(MACINFER_QWEN4_FC_EXPERTS_K, u32(c.experts_per_token)),
+            FC::from_uint(MACINFER_QWEN4_FC_NUM_EXPERTS, u32(c.num_experts)),
+            FC::from_bool(MACINFER_QWEN4_FC_NORM_TOPK, c.norm_topk_prob),
+            FC::from_uint(MACINFER_QWEN4_FC_IN_BLOCK_ROWS, in_block_rows),
+            FC::from_uint(MACINFER_QWEN4_FC_IN_BLOCK_COLS, in_block_cols),
+            FC::from_uint(MACINFER_QWEN4_FC_OUT_BLOCK_ROWS, out_block_rows),
+            FC::from_uint(MACINFER_QWEN4_FC_OUT_BLOCK_COLS, out_block_cols),
+            FC::from_uint(MACINFER_QWEN4_FC_STREAMS, u32(c.hc_count)),
+            FC::from_uint(MACINFER_QWEN4_FC_HC_RANK, u32(c.hc_lowrank)),
+            FC::from_uint(MACINFER_QWEN4_FC_SHARED_INTER, u32(c.shared_intermediate_size)),
+        };
+
+        deltanet_conv_constants = {
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_TAPS, u32(c.linear_conv_kernel)),
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_DILATION, 1u),
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_STATE_ROWS, u32(c.linear_conv_kernel - 1)),
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_CHANNELS, u32(c.linear_conv_channels())),
+        };
+        if (c.ple_layer >= 0 && c.ple_conv_kernel > 1 && c.ngram_size > 0) {
+            ple_conv_constants = {
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_TAPS, u32(c.ple_conv_kernel)),
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_DILATION, u32(c.ngram_size)),
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_STATE_ROWS,
+                              u32((c.ple_conv_kernel - 1) * c.ngram_size)),
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_CHANNELS, u32(c.stream_size())),
+            };
+            has_ple_conv_constants = true;
+        }
+    }
+
     // --- Encoding ----------------------------------------------------------------------
 
     MTL::ComputePipelineState* pipeline(const char* name) {
-        auto found = pipelines->get(name);
+        auto found = pipelines->get(name, model_constants);
+        return found ? *found : nullptr;
+    }
+    MTL::ComputePipelineState* pipeline(const char* name,
+                                        std::span<const metal::FunctionConstant> constants) {
+        auto found = pipelines->get(name, constants);
         return found ? *found : nullptr;
     }
     template <class T> Address param(const T& value) {
@@ -660,16 +725,31 @@ struct GpuRunner::Impl {
                      std::size_t count) {
         step(e, name, args, groups_of(count, kThreads), kThreads);
     }
+    void elementwise_specialized(Encoder* e, const char* name,
+                                 std::span<const metal::FunctionConstant> constants,
+                                 std::initializer_list<Address> args, std::size_t count) {
+        metal::dispatch(e, table.get(), pipeline(name, constants), args, groups_of(count, kThreads),
+                        kThreads);
+        metal::barrier(e);
+    }
     // Matrices with few rows take a threadgroup per row; the others a SIMD group per row.
     void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {
         const Qwen4MatvecParams p{.rows = u32(w.rows), .cols = u32(w.cols)};
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_MATVEC_COLS, u32(w.cols))};
         if (w.rows < kWideRows) {
-            step(e, "qwen4_matvec_bf16_wide", {w.address, x, y, param(p)}, w.rows, kThreads,
-                 barrier);
+            metal::dispatch(e, table.get(), pipeline("qwen4_matvec_bf16_wide", fc),
+                            {w.address, x, y, param(p)}, w.rows, kThreads);
+            if (barrier) {
+                metal::barrier(e);
+            }
             return;
         }
-        step(e, "qwen4_matvec_bf16", {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup),
-             kThreads, barrier);
+        metal::dispatch(e, table.get(), pipeline("qwen4_matvec_bf16", fc),
+                        {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup), kThreads);
+        if (barrier) {
+            metal::barrier(e);
+        }
     }
     void matvec8(Encoder* e, Address codes, Address scales, std::size_t rows, std::size_t cols,
                  Address x, Address y) {
@@ -690,7 +770,13 @@ struct GpuRunner::Impl {
                                    .rows = u32(rows),
                                    .weight_size = u32(weight_size),
                                    .eps = config.rms_norm_eps};
-        step(e, "qwen4_rms_norm", {x, w, y, param(p)}, rows, kThreads);
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_GROUP, u32(group)),
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_WEIGHT_SIZE,
+                                               u32(weight_size))};
+        metal::dispatch(e, table.get(), pipeline("qwen4_rms_norm", fc), {x, w, y, param(p)}, rows,
+                        kThreads);
+        metal::barrier(e);
     }
     void rope(Encoder* e, Address x, std::size_t heads, std::size_t head_dim, std::uint32_t at) {
         const Qwen4RopeParams p{.heads = u32(heads),
@@ -755,9 +841,12 @@ struct GpuRunner::Impl {
                                  .state_rows = u32(rows),
                                  .head = u32(static_cast<std::size_t>(position) % rows),
                                  .pad = 0};
-        elementwise(e, "qwen4_conv_step",
-                    {addr(scratch[4]), addr(g.ple_state), g.ple_conv, addr(scratch[5]), param(cp)},
-                    width);
+        const auto conv_consts = has_ple_conv_constants
+                                     ? std::span<const metal::FunctionConstant>(ple_conv_constants)
+                                     : std::span<const metal::FunctionConstant>{};
+        elementwise_specialized(
+            e, "qwen4_conv_step", conv_consts,
+            {addr(scratch[4]), addr(g.ple_state), g.ple_conv, addr(scratch[5]), param(cp)}, width);
         const Qwen4CountParams n{.count = u32(width), .pad = 0};
         elementwise(e, "qwen4_add",
                     {addr(scratch[3]), addr(scratch[5]), addr(scratch[3]), param(n)}, width);
@@ -779,9 +868,9 @@ struct GpuRunner::Impl {
                                  .state_rows = u32(rows),
                                  .head = u32(static_cast<std::size_t>(position) % rows),
                                  .pad = 0};
-        elementwise(e, "qwen4_conv_step",
-                    {addr(scratch[0]), addr(g.conv_state), g.conv, addr(scratch[4]), param(cp)},
-                    channels);
+        elementwise_specialized(
+            e, "qwen4_conv_step", deltanet_conv_constants,
+            {addr(scratch[0]), addr(g.conv_state), g.conv, addr(scratch[4]), param(cp)}, channels);
         const Qwen4DeltaNetParams dp{.key_heads = u32(c.linear_key_heads),
                                      .value_heads = u32(c.linear_value_heads),
                                      .key_dim = u32(c.linear_key_dim),
@@ -1516,18 +1605,20 @@ struct GpuRunner::Impl {
     }
 
     void conv_pass(Encoder* e, Address x, MTL::Buffer* ring, Address weight, Address result,
-                   std::uint32_t tokens, std::size_t channels, int taps, int dilation) {
+                   std::uint32_t tokens, std::size_t channels, int taps, int dilation,
+                   std::span<const metal::FunctionConstant> constants) {
         const Qwen4ConvPassParams p{.tokens = tokens,
                                     .channels = u32(channels),
                                     .taps = u32(taps),
                                     .dilation = u32(dilation),
                                     .state_rows = u32((taps - 1) * dilation),
                                     .first = u32(static_cast<std::size_t>(position))};
-        elementwise(e, "qwen4_conv_pass", {x, addr(ring), weight, result, param(p)},
-                    std::size_t{tokens} * channels);
+        elementwise_specialized(e, "qwen4_conv_pass", constants,
+                                {x, addr(ring), weight, result, param(p)},
+                                std::size_t{tokens} * channels);
         // Every token read the ring: now the pass's last inputs go into it.
-        elementwise(e, "qwen4_conv_state_pass", {x, addr(ring), param(p)},
-                    std::size_t{tokens} * channels);
+        elementwise_specialized(e, "qwen4_conv_state_pass", constants, {x, addr(ring), param(p)},
+                                std::size_t{tokens} * channels);
     }
 
     // The gated residual for all tokens: the block input into x, the injection logits into
@@ -1585,8 +1676,11 @@ struct GpuRunner::Impl {
         step(e, "qwen4_ple_gate_pass", {pass("g"), pass("n"), pass("x"), pass("n"), param(gp)},
              rows, kThreads);
         norm(e, pass("n"), g.ple_norm_conv, pass("g"), hidden, rows, width);
+        const auto conv_consts = has_ple_conv_constants
+                                     ? std::span<const metal::FunctionConstant>(ple_conv_constants)
+                                     : std::span<const metal::FunctionConstant>{};
         conv_pass(e, pass("g"), g.ple_state, g.ple_conv, pass("e"), t, width, c.ple_conv_kernel,
-                  c.ngram_size);
+                  c.ngram_size, conv_consts);
         const Qwen4CountParams n{.count = u32(std::size_t{t} * width), .pad = 0};
         elementwise(e, "qwen4_add", {pass("n"), pass("e"), pass("n"), param(n)},
                     std::size_t{t} * width);
@@ -1609,7 +1703,7 @@ struct GpuRunner::Impl {
         matmul(e, g.in_b, pass("x"), false, b, t);
         metal::barrier(e);
         conv_pass(e, pass("g"), g.conv_state, g.conv, pass("n"), t, sz(c.linear_conv_channels()),
-                  c.linear_conv_kernel, 1);
+                  c.linear_conv_kernel, 1, deltanet_conv_constants);
         const Qwen4DeltaNetPassParams dp{.tokens = t,
                                          .key_heads = u32(c.linear_key_heads),
                                          .value_heads = u32(c.linear_value_heads),

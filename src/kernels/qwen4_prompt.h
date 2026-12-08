@@ -64,18 +64,20 @@ kernel void qwen4_stream_mix_pass(device const float* normed [[buffer(0)]],
                                   device float* mixed [[buffer(2)]],
                                   constant Qwen4StreamMixPassParams& p [[buffer(3)]],
                                   uint i [[thread_position_in_grid]]) {
-    if (i >= p.tokens * p.hidden) {
+    const uint hidden = QWEN4_CONST_OR(kQwen4FcHidden, p.hidden);
+    const uint streams = QWEN4_CONST_OR(kQwen4FcStreams, p.streams);
+    if (i >= p.tokens * hidden) {
         return;
     }
-    const uint t = i / p.hidden;
-    const uint j = i % p.hidden;
-    const ulong row = ulong(t) * p.streams * p.hidden;
+    const uint t = i / hidden;
+    const uint j = i % hidden;
+    const ulong row = ulong(t) * streams * hidden;
     float sum = 0.0f;
-    for (uint s = 0; s < p.streams; ++s) {
-        const ulong at = row + s * p.hidden + j;
+    for (uint s = 0; s < streams; ++s) {
+        const ulong at = row + s * hidden + j;
         sum += qwen4_sigmoid(gate[at]) * normed[at];
     }
-    mixed[i] = sum / float(p.streams);
+    mixed[i] = sum / float(streams);
 }
 
 // streams[t][s][j] += 2 * sigmoid(inject[t][s] / streams) * out[t][j] (residual.cpp:
@@ -85,15 +87,17 @@ kernel void qwen4_inject_pass(device float* streams [[buffer(0)]],
                               device const float* inject [[buffer(2)]],
                               constant Qwen4StreamsPassParams& p [[buffer(3)]],
                               uint i [[thread_position_in_grid]]) {
-    const uint width = p.streams * p.hidden;
+    const uint hidden = QWEN4_CONST_OR(kQwen4FcHidden, p.hidden);
+    const uint stream_count = QWEN4_CONST_OR(kQwen4FcStreams, p.streams);
+    const uint width = stream_count * hidden;
     if (i >= p.tokens * width) {
         return;
     }
     const uint t = i / width;
-    const uint s = (i % width) / p.hidden;
-    const uint j = i % p.hidden;
-    const float weight = 2.0f * qwen4_sigmoid(inject[t * p.streams + s] / float(p.streams));
-    streams[i] += weight * out[ulong(t) * p.hidden + j];
+    const uint s = (i % width) / hidden;
+    const uint j = i % hidden;
+    const float weight = 2.0f * qwen4_sigmoid(inject[t * stream_count + s] / float(stream_count));
+    streams[i] += weight * out[ulong(t) * hidden + j];
 }
 
 // qwen4_ple_gate for each token: threadgroup g is stream g % streams of token g / streams.
@@ -107,15 +111,17 @@ kernel void qwen4_ple_gate_pass(device const float* key [[buffer(0)]],
                                 uint tid [[thread_index_in_threadgroup]],
                                 uint simdgroup [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-    if (group >= p.tokens * p.streams) {
+    const uint hidden = QWEN4_CONST_OR(kQwen4FcHidden, p.hidden);
+    const uint streams = QWEN4_CONST_OR(kQwen4FcStreams, p.streams);
+    if (group >= p.tokens * streams) {
         return;
     }
-    const uint t = group / p.streams;
-    device const float* k = key + ulong(group) * p.hidden;
-    device const float* q = query + ulong(group) * p.hidden;
-    device const float* v = value + ulong(t) * p.hidden;
+    const uint t = group / streams;
+    device const float* k = key + ulong(group) * hidden;
+    device const float* q = query + ulong(group) * hidden;
+    device const float* v = value + ulong(t) * hidden;
     float dot = 0.0f;
-    for (uint j = tid; j < p.hidden; j += kQwen4Threads) {
+    for (uint j = tid; j < hidden; j += kQwen4Threads) {
         dot += k[j] * q[j];
     }
     threadgroup float partial[kQwen4SimdGroups];
@@ -128,12 +134,12 @@ kernel void qwen4_ple_gate_pass(device const float* key [[buffer(0)]],
     for (uint g = 0; g < kQwen4SimdGroups; ++g) {
         total += partial[g];
     }
-    total /= metal::precise::sqrt(float(p.hidden));
+    total /= metal::precise::sqrt(float(hidden));
     const float sign = total > 0.0f ? 1.0f : (total < 0.0f ? -1.0f : 0.0f);
     const float gate =
         qwen4_sigmoid(metal::precise::sqrt(metal::max(metal::abs(total), 1e-6f)) * sign);
-    device float* out = gated + ulong(group) * p.hidden;
-    for (uint j = tid; j < p.hidden; j += kQwen4Threads) {
+    device float* out = gated + ulong(group) * hidden;
+    for (uint j = tid; j < hidden; j += kQwen4Threads) {
         out[j] = gate * v[j];
     }
 }
@@ -143,7 +149,8 @@ kernel void qwen4_rope_pass(device float* x [[buffer(0)]],
                             device const float* inv_freq [[buffer(1)]],
                             constant Qwen4RopePassParams& p [[buffer(2)]],
                             uint i [[thread_position_in_grid]]) {
-    const uint half_dim = p.rotary_dim / 2;
+    const uint rotary_dim = QWEN4_CONST_OR(kQwen4FcRotaryDim, p.rotary_dim);
+    const uint half_dim = rotary_dim / 2;
     if (i >= p.tokens * p.heads * half_dim) {
         return;
     }
@@ -169,20 +176,24 @@ kernel void qwen4_conv_pass(device const float* x [[buffer(0)]],
                             device float* out [[buffer(3)]],
                             constant Qwen4ConvPassParams& p [[buffer(4)]],
                             uint i [[thread_position_in_grid]]) {
-    if (i >= p.tokens * p.channels) {
+    const uint channels = QWEN4_CONST_OR(kQwen4FcConvChannels, p.channels);
+    const uint taps = QWEN4_CONST_OR(kQwen4FcConvTaps, p.taps);
+    const uint dilation = QWEN4_CONST_OR(kQwen4FcConvDilation, p.dilation);
+    const uint state_rows = QWEN4_CONST_OR(kQwen4FcConvStateRows, p.state_rows);
+    if (i >= p.tokens * channels) {
         return;
     }
-    const uint t = i / p.channels;
-    const uint c = i % p.channels;
-    float sum = weight[c * p.taps + p.taps - 1] * x[i];
-    for (uint k = 0; k + 1 < p.taps; ++k) {
-        const uint back = (p.taps - 1 - k) * p.dilation;
+    const uint t = i / channels;
+    const uint c = i % channels;
+    float sum = weight[c * taps + taps - 1] * x[i];
+    for (uint k = 0; k + 1 < taps; ++k) {
+        const uint back = (taps - 1 - k) * dilation;
         // back <= state_rows, so adding state_rows keeps the row index from going below 0.
         const float input =
             t >= back
-                ? x[ulong(t - back) * p.channels + c]
-                : state[ulong((p.first + t + p.state_rows - back) % p.state_rows) * p.channels + c];
-        sum += weight[c * p.taps + k] * input;
+                ? x[ulong(t - back) * channels + c]
+                : state[ulong((p.first + t + state_rows - back) % state_rows) * channels + c];
+        sum += weight[c * taps + k] * input;
     }
     out[i] = qwen4_silu(sum);
 }
@@ -193,13 +204,15 @@ kernel void qwen4_conv_state_pass(device const float* x [[buffer(0)]],
                                   device float* state [[buffer(1)]],
                                   constant Qwen4ConvPassParams& p [[buffer(2)]],
                                   uint i [[thread_position_in_grid]]) {
-    const uint kept = metal::min(p.tokens, p.state_rows);
-    if (i >= kept * p.channels) {
+    const uint channels = QWEN4_CONST_OR(kQwen4FcConvChannels, p.channels);
+    const uint state_rows = QWEN4_CONST_OR(kQwen4FcConvStateRows, p.state_rows);
+    const uint kept = metal::min(p.tokens, state_rows);
+    if (i >= kept * channels) {
         return;
     }
-    const uint t = p.tokens - kept + i / p.channels;
-    const uint c = i % p.channels;
-    state[ulong((p.first + t) % p.state_rows) * p.channels + c] = x[ulong(t) * p.channels + c];
+    const uint t = p.tokens - kept + i / channels;
+    const uint c = i % channels;
+    state[ulong((p.first + t) % state_rows) * channels + c] = x[ulong(t) * channels + c];
 }
 
 // qwen4_deltanet_step for each token in order, one threadgroup per value head. The threads hold
@@ -222,63 +235,68 @@ kernel void qwen4_deltanet_pass(device const float* qkv [[buffer(0)]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint kParts = MACINFER_QWEN4_DELTANET_PARTS;
     constexpr uint kMaxRows = MACINFER_QWEN4_MAX_KEY_DIM / kParts;
+    const uint key_heads = QWEN4_CONST_OR(kQwen4FcKeyHeads, p.key_heads);
+    const uint value_heads = QWEN4_CONST_OR(kQwen4FcValueHeads, p.value_heads);
+    const uint key_dim = QWEN4_CONST_OR(kQwen4FcKeyDim, p.key_dim);
+    const uint value_dim = QWEN4_CONST_OR(kQwen4FcValueDim, p.value_dim);
+    const uint tg_threads = kQwen4FcValueDim_defined ? (value_dim * kParts) : threads;
     threadgroup float q[MACINFER_QWEN4_MAX_KEY_DIM];
     threadgroup float k[MACINFER_QWEN4_MAX_KEY_DIM];
     threadgroup float partial[32];
     threadgroup float sums[kParts * MACINFER_QWEN4_MAX_KEY_DIM];
-    const uint key_size = p.key_heads * p.key_dim;
-    const uint value_size = p.value_heads * p.value_dim;
+    const uint key_size = key_heads * key_dim;
+    const uint value_size = value_heads * value_dim;
     const uint channels = 2 * key_size + value_size;
-    const uint kh = h / (p.value_heads / p.key_heads);
-    const uint j = tid % p.value_dim;
-    const uint part = tid / p.value_dim;
-    const uint rows = p.key_dim / kParts;
+    const uint kh = h / (value_heads / key_heads);
+    const uint j = tid % value_dim;
+    const uint part = tid / value_dim;
+    const uint rows = key_dim / kParts;
     const uint first = part * rows;
-    device float* s = state + ulong(h) * p.key_dim * p.value_dim + ulong(first) * p.value_dim + j;
+    device float* s = state + ulong(h) * key_dim * value_dim + ulong(first) * value_dim + j;
     float held[kMaxRows];
     for (uint r = 0; r < rows; ++r) {
-        held[r] = s[r * p.value_dim];
+        held[r] = s[r * value_dim];
     }
     const float a_scale = -metal::precise::exp(a_log[h]);
     const float bias = dt_bias[h];
-    const float q_scale = 1.0f / metal::precise::sqrt(float(p.key_dim));
+    const float q_scale = 1.0f / metal::precise::sqrt(float(key_dim));
 
     for (uint t = 0; t < p.tokens; ++t) {
         device const float* row = qkv + ulong(t) * channels;
-        device const float* q_in = row + kh * p.key_dim;
-        device const float* k_in = row + key_size + kh * p.key_dim;
-        device const float* v_in = row + 2 * key_size + h * p.value_dim;
+        device const float* q_in = row + kh * key_dim;
+        device const float* k_in = row + key_size + kh * key_dim;
+        device const float* v_in = row + 2 * key_size + h * value_dim;
         float q_squares = 0.0f;
         float k_squares = 0.0f;
-        for (uint i = tid; i < p.key_dim; i += threads) {
+        for (uint i = tid; i < key_dim; i += tg_threads) {
             q[i] = q_in[i];
             k[i] = k_in[i];
             q_squares += q[i] * q[i];
             k_squares += k[i] * k[i];
         }
-        const float q_total = qwen4_group_sum(q_squares, partial, threads, simdgroup, lane);
-        const float k_total = qwen4_group_sum(k_squares, partial, threads, simdgroup, lane);
+        const float q_total = qwen4_group_sum(q_squares, partial, tg_threads, simdgroup, lane);
+        const float k_total = qwen4_group_sum(k_squares, partial, tg_threads, simdgroup, lane);
         const float q_inv = 1.0f / metal::precise::sqrt(q_total + 1e-6f);
         const float k_inv = 1.0f / metal::precise::sqrt(k_total + 1e-6f);
-        for (uint i = tid; i < p.key_dim; i += threads) {
+        for (uint i = tid; i < key_dim; i += tg_threads) {
             q[i] = q[i] * q_inv * q_scale;
             k[i] = k[i] * k_inv;
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        const float beta = qwen4_sigmoid(b[t * p.value_heads + h]);
+        const float beta = qwen4_sigmoid(b[t * value_heads + h]);
         const float decay =
-            metal::precise::exp(a_scale * qwen4_softplus(a[t * p.value_heads + h] + bias));
+            metal::precise::exp(a_scale * qwen4_softplus(a[t * value_heads + h] + bias));
         float kv = 0.0f;
         for (uint r = 0; r < rows; ++r) {
             held[r] *= decay;
             kv += held[r] * k[first + r];
         }
-        sums[part * p.value_dim + j] = kv;
+        sums[part * value_dim + j] = kv;
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         kv = 0.0f;
         for (uint other = 0; other < kParts; ++other) {
-            kv += sums[other * p.value_dim + j];
+            kv += sums[other * value_dim + j];
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         const float delta = (v_in[j] - kv) * beta;
@@ -287,22 +305,22 @@ kernel void qwen4_deltanet_pass(device const float* qkv [[buffer(0)]],
             held[r] += k[first + r] * delta;
             value += held[r] * q[first + r];
         }
-        sums[part * p.value_dim + j] = value;
+        sums[part * value_dim + j] = value;
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         value = 0.0f;
         for (uint other = 0; other < kParts; ++other) {
-            value += sums[other * p.value_dim + j];
+            value += sums[other * value_dim + j];
         }
         const float total =
-            qwen4_group_sum(part == 0 ? value * value : 0.0f, partial, threads, simdgroup, lane);
+            qwen4_group_sum(part == 0 ? value * value : 0.0f, partial, tg_threads, simdgroup, lane);
         if (part == 0) {
-            const float inv = 1.0f / metal::precise::sqrt(total / float(p.value_dim) + p.eps);
-            const ulong at = ulong(t) * value_size + h * p.value_dim + j;
+            const float inv = 1.0f / metal::precise::sqrt(total / float(value_dim) + p.eps);
+            const ulong at = ulong(t) * value_size + h * value_dim + j;
             out[at] = norm[j] * (value * inv) * qwen4_sigmoid(z[at]);
         }
     }
     for (uint r = 0; r < rows; ++r) {
-        s[r * p.value_dim] = held[r];
+        s[r * value_dim] = held[r];
     }
 }
 
@@ -323,20 +341,23 @@ kernel void qwen4_group_key_pass(device const float* open [[buffer(0)]],
     if (g >= p.groups) {
         return;
     }
+    const uint dim = QWEN4_CONST_OR(kQwen4FcIndexDim, p.dim);
+    const uint ratio = QWEN4_CONST_OR(kQwen4FcCompressRatio, p.ratio);
+    const uint rotary_dim = QWEN4_CONST_OR(kQwen4FcRotaryDim, p.rotary_dim);
     threadgroup float key[MACINFER_QWEN4_MAX_HEAD_DIM];
     threadgroup float partial[kQwen4SimdGroups];
     const uint group = p.first_group + g;
-    const uint first_position = group * p.ratio;
+    const uint first_position = group * ratio;
     float squares = 0.0f;
-    for (uint i = tid; i < p.dim; i += kQwen4Threads) {
+    for (uint i = tid; i < dim; i += kQwen4Threads) {
         float sum = 0.0f;
-        for (uint r = 0; r < p.ratio; ++r) {
+        for (uint r = 0; r < ratio; ++r) {
             const uint position = first_position + r;
             sum += position < p.first
-                       ? open[(position % p.ratio) * p.dim + i]
-                       : qwen4_bf16(qwen4_to_bf16(raw[ulong(position - p.first) * p.dim + i]));
+                       ? open[(position % ratio) * dim + i]
+                       : qwen4_bf16(qwen4_to_bf16(raw[ulong(position - p.first) * dim + i]));
         }
-        key[i] = sum / float(p.ratio);
+        key[i] = sum / float(ratio);
         squares += key[i] * key[i];
     }
     squares = metal::simd_sum(squares);
@@ -348,12 +369,12 @@ kernel void qwen4_group_key_pass(device const float* open [[buffer(0)]],
     for (uint s = 0; s < kQwen4SimdGroups; ++s) {
         total += partial[s];
     }
-    const float scale = 1.0f / metal::precise::sqrt(total / float(p.dim) + p.eps);
-    for (uint i = tid; i < p.dim; i += kQwen4Threads) {
+    const float scale = 1.0f / metal::precise::sqrt(total / float(dim) + p.eps);
+    for (uint i = tid; i < dim; i += kQwen4Threads) {
         key[i] = key[i] * scale * (1.0f + weight[i]);
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    const uint half_dim = p.rotary_dim / 2;
+    const uint half_dim = rotary_dim / 2;
     if (tid < half_dim) {
         const float angle = float(first_position) * inv_freq[tid];
         const float c = metal::precise::cos(angle);
@@ -364,8 +385,8 @@ kernel void qwen4_group_key_pass(device const float* open [[buffer(0)]],
         key[tid + half_dim] = y * c + x * s;
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    device float* out = group_keys + ulong(group) * p.dim;
-    for (uint i = tid; i < p.dim; i += kQwen4Threads) {
+    device float* out = group_keys + ulong(group) * dim;
+    for (uint i = tid; i < dim; i += kQwen4Threads) {
         out[i] = qwen4_bf16(qwen4_to_bf16(key[i]));
     }
 }
@@ -376,14 +397,16 @@ kernel void qwen4_open_pass(device const float* raw [[buffer(0)]],
                             device float* open [[buffer(1)]],
                             constant Qwen4OpenPassParams& p [[buffer(2)]],
                             uint i [[thread_position_in_grid]]) {
+    const uint dim = QWEN4_CONST_OR(kQwen4FcIndexDim, p.dim);
+    const uint ratio = QWEN4_CONST_OR(kQwen4FcCompressRatio, p.ratio);
     const uint end = p.first + p.tokens;
-    if (p.from >= end || i >= (end - p.from) * p.dim) {
+    if (p.from >= end || i >= (end - p.from) * dim) {
         return;
     }
-    const uint position = p.from + i / p.dim;
-    const uint d = i % p.dim;
-    open[(position % p.ratio) * p.dim + d] =
-        qwen4_bf16(qwen4_to_bf16(raw[ulong(position - p.first) * p.dim + d]));
+    const uint position = p.from + i / dim;
+    const uint d = i % dim;
+    open[(position % ratio) * dim + d] =
+        qwen4_bf16(qwen4_to_bf16(raw[ulong(position - p.first) * dim + d]));
 }
 
 // qwen4_index_scores for each token, one SIMD group per (token, group): the token at position
@@ -397,25 +420,29 @@ kernel void qwen4_index_scores_pass(device const float* queries [[buffer(0)]],
                                     uint2 at [[threadgroup_position_in_grid]],
                                     uint simdgroup [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint heads = QWEN4_CONST_OR(kQwen4FcIndexHeads, p.heads);
+    const uint dim = QWEN4_CONST_OR(kQwen4FcIndexDim, p.dim);
+    const uint ratio = QWEN4_CONST_OR(kQwen4FcCompressRatio, p.ratio);
+    const uint pick = QWEN4_CONST_OR(kQwen4FcIndexPick, p.pick);
     const uint t = at.y;
     const uint g = at.x * kQwen4SimdGroups + simdgroup;
-    const uint groups = (p.first + t + 1) / p.ratio;
-    if (t >= p.tokens || groups <= p.pick || g >= groups) {
+    const uint groups = (p.first + t + 1) / ratio;
+    if (t >= p.tokens || groups <= pick || g >= groups) {
         return;
     }
-    device const float* key = group_keys + ulong(g) * p.dim;
-    device const float* token_queries = queries + ulong(t) * p.heads * p.dim;
+    device const float* key = group_keys + ulong(g) * dim;
+    device const float* token_queries = queries + ulong(t) * heads * dim;
     float total = 0.0f;
-    for (uint h = 0; h < p.heads; ++h) {
-        device const float* q = token_queries + h * p.dim;
+    for (uint h = 0; h < heads; ++h) {
+        device const float* q = token_queries + h * dim;
         float dot = 0.0f;
-        for (uint i = lane; i < p.dim; i += 32) {
+        for (uint i = lane; i < dim; i += 32) {
             dot += q[i] * key[i];
         }
         total += metal::max(metal::simd_sum(dot), 0.0f);
     }
     if (lane == 0) {
-        scores[ulong(t) * p.stride + g] = total / metal::precise::sqrt(float(p.dim));
+        scores[ulong(t) * p.stride + g] = total / metal::precise::sqrt(float(dim));
     }
 }
 
@@ -431,10 +458,11 @@ kernel void qwen4_topk_pass(device const float* scores [[buffer(0)]],
     if (t >= p.tokens) {
         return;
     }
+    const uint ratio = QWEN4_CONST_OR(kQwen4FcCompressRatio, p.ratio);
+    const uint pick = QWEN4_CONST_OR(kQwen4FcIndexPick, p.pick);
     const uint position = p.first + t;
     qwen4_topk_one(scores + ulong(t) * p.score_stride, positions + ulong(t) * p.stride,
-                   (position + 1) / p.ratio, p.pick, p.ratio, position, sums, tid, simdgroup,
-                   lane);
+                   (position + 1) / ratio, pick, ratio, position, sums, tid, simdgroup, lane);
 }
 
 // qwen4_sparse_attention for each token: threadgroup (head, t), the token's count of positions
@@ -458,15 +486,21 @@ kernel void qwen4_sparse_attention_pass(device const float* queries [[buffer(0)]
     if (t >= p.tokens) {
         return;
     }
+    const uint heads = QWEN4_CONST_OR(kQwen4FcAttnHeads, p.heads);
+    const uint kv_heads = QWEN4_CONST_OR(kQwen4FcKvHeads, p.kv_heads);
+    const uint head_dim = QWEN4_CONST_OR(kQwen4FcHeadDim, p.head_dim);
     const uint position = p.first + t;
+    // Keep p.ratio and p.pick runtime: when pick * ratio + ratio - 1 < kGroups,
+    // specializing both lets the Metal compiler prove the attention loop runs at most
+    // once and constant-fold -INFINITY under fast-math.
     const Qwen4AttentionParams one{
-        .heads = p.heads,
-        .kv_heads = p.kv_heads,
-        .head_dim = p.head_dim,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = head_dim,
         .count = metal::min((position + 1) / p.ratio, p.pick) * p.ratio + (position + 1) % p.ratio,
         .scale = p.scale,
         .pad = 0};
-    const ulong row = ulong(t) * p.heads * p.head_dim;
+    const ulong row = ulong(t) * heads * head_dim;
     qwen4_attend(queries + row, keys, values, positions + ulong(t) * p.stride, gate + row,
                  out + row, one, head, tops, sums, partial, tid, simdgroup, lane);
 }
@@ -487,9 +521,11 @@ kernel void qwen4_router_pass(device const float* logits [[buffer(0)]],
     if (t >= p.tokens) {
         return;
     }
+    const uint num_experts = QWEN4_CONST_OR(kQwen4FcNumExperts, p.experts);
+    const uint top_k = QWEN4_CONST_OR(kQwen4FcExpertsK, p.top_k);
     const Qwen4RouterParams one{
-        .experts = p.experts, .top_k = p.top_k, .normalize = p.normalize, .pad = 0};
-    qwen4_route(logits + ulong(t) * p.experts, experts + t * p.top_k, weights + t * p.top_k, one,
+        .experts = num_experts, .top_k = top_k, .normalize = p.normalize, .pad = 0};
+    qwen4_route(logits + ulong(t) * num_experts, experts + t * top_k, weights + t * top_k, one,
                 values, indexes, picked, picked_prob, tid, simdgroup, lane);
 }
 
@@ -500,8 +536,9 @@ kernel void qwen4_expert_start_pass(device const float* shared [[buffer(0)]],
                                     device float* out [[buffer(2)]],
                                     constant Qwen4ExpertSumParams& p [[buffer(3)]],
                                     uint i [[thread_position_in_grid]]) {
-    if (i < p.tokens * p.hidden) {
-        out[i] = qwen4_sigmoid(gate[i / p.hidden]) * shared[i];
+    const uint hidden = QWEN4_CONST_OR(kQwen4FcHidden, p.hidden);
+    if (i < p.tokens * hidden) {
+        out[i] = qwen4_sigmoid(gate[i / hidden]) * shared[i];
     }
 }
 
@@ -514,16 +551,18 @@ kernel void qwen4_expert_sum_pass(device const uint* rows [[buffer(0)]],
                                   device float* out [[buffer(3)]],
                                   constant Qwen4ExpertSumParams& p [[buffer(4)]],
                                   uint i [[thread_position_in_grid]]) {
-    if (i >= p.tokens * p.hidden) {
+    const uint hidden = QWEN4_CONST_OR(kQwen4FcHidden, p.hidden);
+    const uint k = QWEN4_CONST_OR(kQwen4FcExpertsK, p.k);
+    if (i >= p.tokens * hidden) {
         return;
     }
-    const uint t = i / p.hidden;
-    const uint j = i % p.hidden;
+    const uint t = i / hidden;
+    const uint j = i % hidden;
     float sum = out[i];
-    for (uint r = 0; r < p.k; ++r) {
-        const uint row = rows[t * p.k + r];
+    for (uint r = 0; r < k; ++r) {
+        const uint row = rows[t * k + r];
         if (row >= p.first && row < p.first + p.rows) {
-            sum += weights[t * p.k + r] * down[ulong(row - p.first) * p.hidden + j];
+            sum += weights[t * k + r] * down[ulong(row - p.first) * hidden + j];
         }
     }
     out[i] = sum;

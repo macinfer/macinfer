@@ -189,14 +189,16 @@ Status GpuRunner::encode_matmul_bf16(MTL4::ComputeCommandEncoder* encoder, std::
     }
     const auto rows = static_cast<std::uint32_t>((*w)->shape[0]);
     order(encoder, {half}, {y_name});
-    dispatch(encoder, "matmul_bf16", label,
-             {address(half), (*w)->gpu_address(),
-              bias != nullptr ? bias->gpu_address() : (*w)->gpu_address(), y,
-              param(MatmulParams{.tokens = static_cast<std::uint32_t>(pass_tokens_),
-                                 .rows = rows,
-                                 .cols = static_cast<std::uint32_t>((*w)->shape[1]),
-                                 .has_bias = bias != nullptr ? 1u : 0u})},
-             matmul_tiles(pass_tokens_, rows), kMatmulThreads);
+    const std::array fc = {
+        metal::FunctionConstant::from_bool(MACINFER_GPTOSS_FC_HAS_BIAS, bias != nullptr)};
+    dispatch_specialized(encoder, "matmul_bf16", fc, label,
+                         {address(half), (*w)->gpu_address(),
+                          bias != nullptr ? bias->gpu_address() : (*w)->gpu_address(), y,
+                          param(MatmulParams{.tokens = static_cast<std::uint32_t>(pass_tokens_),
+                                             .rows = rows,
+                                             .cols = static_cast<std::uint32_t>((*w)->shape[1]),
+                                             .has_bias = bias != nullptr ? 1u : 0u})},
+                         matmul_tiles(pass_tokens_, rows), kMatmulThreads);
     return {};
 }
 
@@ -228,18 +230,21 @@ Status GpuRunner::encode_expert_groups(MTL4::ComputeCommandEncoder* encoder, con
                                    out_cols);
             return;
         }
+        const std::array fc = {
+            metal::FunctionConstant::from_bool(MACINFER_GPTOSS_FC_HAS_BIAS, true)};
         for (std::size_t g = 0; g < groups_.groups.size(); ++g) {
             const auto& group = groups_.groups[g];
             const MTL::GPUAddress slot = group_slots_[g];
-            dispatch(encoder, "matmul_mxfp4", gate_up ? "experts gate_up" : "experts down",
-                     {address(x) + std::size_t{group.first} * in_cols * 2, slot + blocks->offset,
-                      slot + scales->offset, slot + bias->offset,
-                      address(y) + std::size_t{group.first} * out_cols * sizeof(float),
-                      param(MatmulParams{.tokens = group.count,
-                                         .rows = static_cast<std::uint32_t>(out_cols),
-                                         .cols = static_cast<std::uint32_t>(in_cols),
-                                         .has_bias = 1})},
-                     matmul_tiles(group.count, out_cols), kMatmulThreads);
+            dispatch_specialized(encoder, "matmul_mxfp4", fc,
+                                 gate_up ? "experts gate_up" : "experts down",
+                                 {address(x) + std::size_t{group.first} * in_cols * 2,
+                                  slot + blocks->offset, slot + scales->offset, slot + bias->offset,
+                                  address(y) + std::size_t{group.first} * out_cols * sizeof(float),
+                                  param(MatmulParams{.tokens = group.count,
+                                                     .rows = static_cast<std::uint32_t>(out_cols),
+                                                     .cols = static_cast<std::uint32_t>(in_cols),
+                                                     .has_bias = 1})},
+                                 matmul_tiles(group.count, out_cols), kMatmulThreads);
         }
     };
     if (gate_up) {
@@ -293,17 +298,18 @@ void GpuRunner::encode_baseline_groups(MTL4::ComputeCommandEncoder* encoder, std
             groups_for(values / 4), kThreads);
     }
     order(encoder, {"expert_weights_half", x}, {y});
+    const std::array fc = {metal::FunctionConstant::from_bool(MACINFER_GPTOSS_FC_HAS_BIAS, true)};
     for (std::size_t g = 0; g < groups_.groups.size(); ++g) {
         const auto& group = groups_.groups[g];
-        dispatch(encoder, "matmul_f16", label,
-                 {address(x) + std::size_t{group.first} * in_cols * 2,
-                  address("expert_weights_half") + g * slice, group_slots_[g] + bias,
-                  address(y) + std::size_t{group.first} * out_cols * sizeof(float),
-                  param(MatmulParams{.tokens = group.count,
-                                     .rows = static_cast<std::uint32_t>(out_cols),
-                                     .cols = static_cast<std::uint32_t>(in_cols),
-                                     .has_bias = 1})},
-                 matmul_tiles(group.count, out_cols), kMatmulThreads);
+        dispatch_specialized(encoder, "matmul_f16", fc, label,
+                             {address(x) + std::size_t{group.first} * in_cols * 2,
+                              address("expert_weights_half") + g * slice, group_slots_[g] + bias,
+                              address(y) + std::size_t{group.first} * out_cols * sizeof(float),
+                              param(MatmulParams{.tokens = group.count,
+                                                 .rows = static_cast<std::uint32_t>(out_cols),
+                                                 .cols = static_cast<std::uint32_t>(in_cols),
+                                                 .has_bias = 1})},
+                             matmul_tiles(group.count, out_cols), kMatmulThreads);
     }
 }
 

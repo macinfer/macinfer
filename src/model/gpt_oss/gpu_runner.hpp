@@ -256,6 +256,10 @@ private:
                               std::span<const metal::FunctionConstant> constants,
                               std::string_view label, std::initializer_list<MTL::GPUAddress> args,
                               std::size_t groups, std::size_t threads);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::string_view label, std::initializer_list<MTL::GPUAddress> args,
+                              MTL::Size groups, std::size_t threads);
     // With kernel_times on: a timestamp after the work encoded so far. An empty label marks
     // the start of a command buffer.
     void stamp(MTL4::ComputeCommandEncoder* encoder, std::string_view label);
@@ -273,7 +277,7 @@ private:
     }
 
     MTL::Buffer* buffer(std::string_view name) const;
-    MTL::GPUAddress address(std::string_view name) const { return buffer(name)->gpuAddress(); }
+    MTL::GPUAddress address(std::string_view name) const;
     // In a buffer with one row per layer, the row of `layer`. In any other buffer, the whole
     // buffer. contents() gives the same place for the CPU.
     std::size_t row_offset(std::string_view name, int layer) const;
@@ -302,7 +306,12 @@ private:
     std::size_t order_bit(std::string_view name);
     void clear_order();
 
-    std::map<std::string, NS::SharedPtr<MTL::Buffer>, std::less<>> buffers_;
+    struct BufferEntry {
+        NS::SharedPtr<MTL::Buffer> buffer;
+        MTL::GPUAddress address = 0;
+        std::size_t length = 0;
+    };
+    std::unordered_map<std::string, BufferEntry, StringHash, std::equal_to<>> buffers_;
     std::unordered_map<std::string, std::size_t, StringHash, std::equal_to<>> order_ids_;
     std::array<std::uint64_t, 2> written_bits_{}; // since the last barrier
     std::array<std::uint64_t, 2> read_bits_{};

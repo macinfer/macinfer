@@ -93,6 +93,36 @@ struct GpuBuf {
     explicit operator bool() const { return buffer != nullptr; }
 };
 
+template <std::size_t N>
+consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& names,
+                                        std::string_view name) {
+    for (std::size_t i = 0; i < N; ++i) {
+        if (names[i] == name) {
+            return static_cast<std::uint8_t>(i);
+        }
+    }
+    throw "unknown compile-time name";
+}
+
+// Model-constant kernels resolved to flat array indices at compile time.
+constexpr std::array<std::string_view, 20> kKernelNames{{
+    "glm5_next_conv_step",        "glm5_next_dsa_attention",
+    "glm5_next_expert_down_pass", "glm5_next_expert_gate_up_pass",
+    "glm5_next_expert_sum_pass",  "glm5_next_experts_down",
+    "glm5_next_experts_gate_up",  "glm5_next_hc_head",
+    "glm5_next_hc_mixes",         "glm5_next_hc_post",
+    "glm5_next_hc_pre",           "glm5_next_indexer_compress",
+    "glm5_next_indexer_scores",   "glm5_next_indexer_store_open",
+    "glm5_next_kda_step",         "glm5_next_mla_absorb_q",
+    "glm5_next_mla_expand_v",     "glm5_next_router",
+    "glm5_next_store_latent",     "glm5_next_topk",
+}};
+
+struct KernelId {
+    std::uint8_t index;
+    consteval KernelId(const char* name) : index(find_table_index(kKernelNames, name)) {}
+};
+
 struct GpuHc {
     GpuMatrix fn;
     Address base = 0;
@@ -164,7 +194,7 @@ struct GpuRunner::Impl {
         std::uint32_t cols = 0;
         MTL::ComputePipelineState* state = nullptr;
     };
-    std::unordered_map<std::string_view, MTL::ComputePipelineState*> model_pipe_cache;
+    std::array<MTL::ComputePipelineState*, kKernelNames.size()> kernel_pipes{};
     std::vector<MatvecPipe> matvec_pipe_cache;
     std::vector<NormPipe> norm_pipe_cache;
     std::vector<GateUpPipe> gate_up_pipe_cache;
@@ -350,16 +380,15 @@ struct GpuRunner::Impl {
         };
     }
 
-    MTL::ComputePipelineState* pipeline(const char* name) {
-        const std::string_view key(name);
-        if (const auto it = model_pipe_cache.find(key); it != model_pipe_cache.end()) {
-            return it->second;
+    MTL::ComputePipelineState* pipeline(KernelId id) {
+        if (MTL::ComputePipelineState* state = kernel_pipes[id.index]; state != nullptr) {
+            return state;
         }
-        auto found = pipelines->get(key, model_constants);
+        auto found = pipelines->get(kKernelNames[id.index], model_constants);
         if (!found) {
             return nullptr;
         }
-        model_pipe_cache.emplace(key, *found);
+        kernel_pipes[id.index] = *found;
         return *found;
     }
 
@@ -414,17 +443,17 @@ struct GpuRunner::Impl {
         return address ? *address : 0;
     }
 
-    void step(Encoder* e, const char* name, std::initializer_list<Address> args, std::size_t groups,
+    void step(Encoder* e, KernelId id, std::initializer_list<Address> args, std::size_t groups,
               std::size_t threads, bool barrier = true) {
-        metal::dispatch(e, table.get(), pipeline(name), args, groups, threads);
+        metal::dispatch(e, table.get(), pipeline(id), args, groups, threads);
         if (barrier) {
             metal::barrier(e);
         }
     }
 
-    void elementwise(Encoder* e, const char* name, std::initializer_list<Address> args,
+    void elementwise(Encoder* e, KernelId id, std::initializer_list<Address> args,
                      std::size_t count, bool barrier = true) {
-        step(e, name, args, groups_of(count, kThreads), kThreads, barrier);
+        step(e, id, args, groups_of(count, kThreads), kThreads, barrier);
     }
 
     void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {

@@ -80,6 +80,81 @@ struct GpuBuf {
     explicit operator bool() const { return buffer != nullptr; }
 };
 
+template <std::size_t N>
+consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& names,
+                                        std::string_view name) {
+    for (std::size_t i = 0; i < N; ++i) {
+        if (names[i] == name) {
+            return static_cast<std::uint8_t>(i);
+        }
+    }
+    throw "unknown compile-time name";
+}
+
+// Model-constant kernels resolved to flat array indices at compile time.
+constexpr std::array<std::string_view, 43> kKernelNames{{
+    "qwen4_add",
+    "qwen4_copy",
+    "qwen4_deltanet_pass",
+    "qwen4_deltanet_step",
+    "qwen4_expert_start_pass",
+    "qwen4_expert_sum_pass",
+    "qwen4_experts_down",
+    "qwen4_experts_gate_up",
+    "qwen4_gate_up_bf16",
+    "qwen4_gather_rows",
+    "qwen4_gather_rows_half",
+    "qwen4_group_key",
+    "qwen4_group_key_pass",
+    "qwen4_index_scores",
+    "qwen4_index_scores_pass",
+    "qwen4_inject",
+    "qwen4_inject_pass",
+    "qwen4_matmul_bf16",
+    "qwen4_matmul_bf16_f32",
+    "qwen4_matmul_fp8",
+    "qwen4_matmul_fp8_32",
+    "qwen4_matmul_fp8_f32",
+    "qwen4_matvec_fp8",
+    "qwen4_mix_down",
+    "qwen4_mix_up",
+    "qwen4_open_pass",
+    "qwen4_ple_gate",
+    "qwen4_ple_gate_pass",
+    "qwen4_rope",
+    "qwen4_rope_pass",
+    "qwen4_router",
+    "qwen4_router_pass",
+    "qwen4_silu_scale",
+    "qwen4_sparse_attention",
+    "qwen4_sparse_attention_pass",
+    "qwen4_split_query",
+    "qwen4_store_kv",
+    "qwen4_store_row",
+    "qwen4_stream_mix_pass",
+    "qwen4_swiglu",
+    "qwen4_to_half",
+    "qwen4_topk",
+    "qwen4_topk_pass",
+}};
+
+struct KernelId {
+    std::uint8_t index;
+    consteval KernelId(const char* name) : index(find_table_index(kKernelNames, name)) {}
+};
+
+// Prompt-pass scratch buffer names resolved to flat array indices at compile time.
+constexpr std::array<std::string_view, 31> kPassBufNames{{
+    "s",   "n",      "g",   "e",  "xh", "low", "inj_a", "inj_m", "x",    "c",  "d",
+    "ab",  "o",      "mo",  "rl", "gl", "ids", "wts",   "etok",  "erow", "sg", "su",
+    "sgl", "scores", "pos", "ng", "ex", "eg",  "eu",    "eh",    "ed",
+}};
+
+struct PassBufId {
+    std::uint8_t index;
+    consteval PassBufId(const char* name) : index(find_table_index(kPassBufNames, name)) {}
+};
+
 // A matrix in GPU memory, with its shape.
 struct GpuMatrix {
     Address address = 0;
@@ -147,7 +222,7 @@ struct GpuRunner::Impl {
         std::uint32_t weight_size = 0;
         MTL::ComputePipelineState* state = nullptr;
     };
-    std::unordered_map<std::string_view, MTL::ComputePipelineState*> model_pipe_cache;
+    std::array<MTL::ComputePipelineState*, kKernelNames.size()> kernel_pipes{};
     std::vector<MatvecPipe> matvec_pipe_cache;
     std::vector<NormPipe> norm_pipe_cache;
     MTL::ComputePipelineState* deltanet_conv_pipe = nullptr;
@@ -731,16 +806,15 @@ struct GpuRunner::Impl {
 
     // --- Encoding ----------------------------------------------------------------------
 
-    MTL::ComputePipelineState* pipeline(const char* name) {
-        const std::string_view key(name);
-        if (const auto it = model_pipe_cache.find(key); it != model_pipe_cache.end()) {
-            return it->second;
+    MTL::ComputePipelineState* pipeline(KernelId id) {
+        if (MTL::ComputePipelineState* state = kernel_pipes[id.index]; state != nullptr) {
+            return state;
         }
-        auto found = pipelines->get(key, model_constants);
+        auto found = pipelines->get(kKernelNames[id.index], model_constants);
         if (!found) {
             return nullptr;
         }
-        model_pipe_cache.emplace(key, *found);
+        kernel_pipes[id.index] = *found;
         return *found;
     }
     MTL::ComputePipelineState* pipeline(const char* name,
@@ -784,16 +858,16 @@ struct GpuRunner::Impl {
     }
     // A dispatch, then a barrier so that the next dispatch sees its output. With barrier =
     // false the next dispatch may run at the same time: for independent products of one input.
-    void step(Encoder* e, const char* name, std::initializer_list<Address> args, std::size_t groups,
+    void step(Encoder* e, KernelId id, std::initializer_list<Address> args, std::size_t groups,
               std::size_t threads, bool barrier = true) {
-        metal::dispatch(e, table.get(), pipeline(name), args, groups, threads);
+        metal::dispatch(e, table.get(), pipeline(id), args, groups, threads);
         if (barrier) {
             metal::barrier(e);
         }
     }
-    void elementwise(Encoder* e, const char* name, std::initializer_list<Address> args,
+    void elementwise(Encoder* e, KernelId id, std::initializer_list<Address> args,
                      std::size_t count) {
-        step(e, name, args, groups_of(count, kThreads), kThreads);
+        step(e, id, args, groups_of(count, kThreads), kThreads);
     }
     void elementwise_pipe(Encoder* e, MTL::ComputePipelineState* state,
                           std::initializer_list<Address> args, std::size_t count) {
@@ -1438,7 +1512,7 @@ struct GpuRunner::Impl {
     // take half inputs. So a pass matches decode to rounding, not bit for bit. With
     // prompt_float_inputs every product takes float inputs, for the tests.
 
-    std::unordered_map<std::string_view, std::uint64_t> pass_offsets;
+    std::array<std::uint64_t, kPassBufNames.size()> pass_offsets{};
     experts::SlotLoan loan{};
     std::uint32_t scratch_rows = 0; // the expert rows that one chunk's scratch holds
     std::uint32_t score_stride = 0; // the groups of a token's row of index scores
@@ -1450,11 +1524,9 @@ struct GpuRunner::Impl {
     // The most bytes of index scores of a pass: a long context makes passes shorter.
     static constexpr std::uint64_t kMostScoreBytes = std::uint64_t{256} << 20;
 
-    Address pass(std::string_view name) const {
-        return loan.gpu_address + pass_offsets.find(name)->second;
-    }
-    template <class T> T* pass_data(std::string_view name) const {
-        return reinterpret_cast<T*>(loan.data + pass_offsets.find(name)->second);
+    Address pass(PassBufId id) const { return loan.gpu_address + pass_offsets[id.index]; }
+    template <class T> T* pass_data(PassBufId id) const {
+        return reinterpret_cast<T*>(loan.data + pass_offsets[id.index]);
     }
     bool half_inputs() const { return !options.prompt_float_inputs; }
     std::size_t shared_inter() const { return layers[0].shared_gate.rows; }
@@ -1482,44 +1554,43 @@ struct GpuRunner::Impl {
         scratch_rows = u32(std::min(std::max<std::size_t>(most_rows, t), t * k));
         const std::size_t rows = scratch_rows;
         const auto f32 = [&](std::size_t values) { return t * values * 4; };
-        const std::array<std::pair<std::string_view, std::size_t>, 31> sizes{{
-            {"s", f32(width)},
-            {"n", f32(big)},
-            {"g", f32(big)},
-            {"e", any_ple() ? f32(width) : 0},
-            {"xh", t * big * 2},
-            {"low", f32(sz(c.hc_lowrank))},
-            {"inj_a", f32(sz(c.hc_count))},
-            {"inj_m", f32(sz(c.hc_count))},
-            {"x", f32(hidden)},
-            {"c", f32(std::max(value_size, q_size))},
-            {"d", f32(std::max(value_size, 2 * kv_size + index_q + index_k))},
-            {"ab", f32(2 * sz(c.linear_value_heads))},
-            {"o", f32(hidden)},
-            {"mo", f32(hidden)},
-            {"rl", f32(sz(c.num_experts))},
-            {"gl", options.prefetch ? f32(sz(c.num_experts)) : 0},
-            {"ids", t * k * 4},
-            {"wts", t * k * 4},
-            {"etok", t * k * 4},
-            {"erow", t * k * 4},
-            {"sg", f32(shared_inter())},
-            {"su", f32(shared_inter())},
-            {"sgl", f32(1)},
-            {"scores", t * score_stride * 4},
-            {"pos", f32(sz(c.index_groups()) * ratio + ratio - 1)},
-            {"ng", any_ple() ? f32(sz(c.ple_embed_dim)) : 0},
-            {"ex", rows * hidden * 4},
-            {"eg", rows * inter * 4},
-            {"eu", rows * inter * 4},
-            {"eh", rows * inter * 4},
-            {"ed", rows * hidden * 4},
-        }};
-        pass_offsets.clear();
+        const std::array<std::size_t, kPassBufNames.size()> sizes{
+            f32(width),                                                 // s
+            f32(big),                                                   // n
+            f32(big),                                                   // g
+            any_ple() ? f32(width) : 0,                                 // e
+            t * big * 2,                                                // xh
+            f32(sz(c.hc_lowrank)),                                      // low
+            f32(sz(c.hc_count)),                                        // inj_a
+            f32(sz(c.hc_count)),                                        // inj_m
+            f32(hidden),                                                // x
+            f32(std::max(value_size, q_size)),                          // c
+            f32(std::max(value_size, 2 * kv_size + index_q + index_k)), // d
+            f32(2 * sz(c.linear_value_heads)),                          // ab
+            f32(hidden),                                                // o
+            f32(hidden),                                                // mo
+            f32(sz(c.num_experts)),                                     // rl
+            options.prefetch ? f32(sz(c.num_experts)) : 0,              // gl
+            t * k * 4,                                                  // ids
+            t * k * 4,                                                  // wts
+            t * k * 4,                                                  // etok
+            t * k * 4,                                                  // erow
+            f32(shared_inter()),                                        // sg
+            f32(shared_inter()),                                        // su
+            f32(1),                                                     // sgl
+            t * score_stride * 4,                                       // scores
+            f32(sz(c.index_groups()) * ratio + ratio - 1),              // pos
+            any_ple() ? f32(sz(c.ple_embed_dim)) : 0,                   // ng
+            rows * hidden * 4,                                          // ex
+            rows * inter * 4,                                           // eg
+            rows * inter * 4,                                           // eu
+            rows * inter * 4,                                           // eh
+            rows * hidden * 4,                                          // ed
+        };
         std::uint64_t at = 0;
-        for (const auto& [name, bytes] : sizes) {
-            pass_offsets.emplace(name, at);
-            at += (bytes + kPassAlign - 1) / kPassAlign * kPassAlign;
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+            pass_offsets[i] = at;
+            at += (sizes[i] + kPassAlign - 1) / kPassAlign * kPassAlign;
         }
         return at;
     }
@@ -1621,9 +1692,10 @@ struct GpuRunner::Impl {
                                   .x_stride = u32(cols),
                                   .y_stride = u32(y_stride),
                                   .pad = 0};
-        metal::dispatch(e, table.get(),
-                        pipeline(half ? "qwen4_matmul_bf16" : "qwen4_matmul_bf16_f32"),
-                        {x, w, y, param(p)}, tiles(tokens, rows), kMatmulThreads);
+        metal::dispatch(
+            e, table.get(),
+            pipeline(half ? KernelId("qwen4_matmul_bf16") : KernelId("qwen4_matmul_bf16_f32")),
+            {x, w, y, param(p)}, tiles(tokens, rows), kMatmulThreads);
     }
     void matmul(Encoder* e, const GpuMatrix& w, Address x, bool half, Address y,
                 std::uint32_t tokens) {
@@ -1640,9 +1712,10 @@ struct GpuRunner::Impl {
                                      .y_stride = u32(rows),
                                      .scale_cols = u32(groups_of(cols, MACINFER_QWEN4_FP8_BLOCK))};
         // The float kernel always steps 32 inputs; the half kernel 64 when the columns allow.
-        const char* kernel = !half_inputs()                            ? "qwen4_matmul_fp8_f32"
-                             : cols % MACINFER_QWEN4_MATMUL_BLOCK == 0 ? "qwen4_matmul_fp8"
-                                                                       : "qwen4_matmul_fp8_32";
+        const KernelId kernel = !half_inputs() ? KernelId("qwen4_matmul_fp8_f32")
+                                : cols % MACINFER_QWEN4_MATMUL_BLOCK == 0
+                                    ? KernelId("qwen4_matmul_fp8")
+                                    : KernelId("qwen4_matmul_fp8_32");
         metal::dispatch(e, table.get(), pipeline(kernel), {x, codes, scales, y, param(p)},
                         tiles(tokens, rows), kMatmulThreads);
     }
@@ -1981,8 +2054,9 @@ struct GpuRunner::Impl {
                                  .cols = u32(hidden),
                                  .src_stride = u32(hidden),
                                  .dst_stride = u32(hidden)};
-        elementwise(e, half_inputs() ? "qwen4_gather_rows_half" : "qwen4_gather_rows",
-                    {pass("x"), pass("etok") + row0 * 4, pass("ex"), param(gp)}, rows * hidden);
+        elementwise(
+            e, half_inputs() ? KernelId("qwen4_gather_rows_half") : KernelId("qwen4_gather_rows"),
+            {pass("x"), pass("etok") + row0 * 4, pass("ex"), param(gp)}, rows * hidden);
         const auto& o = layout.offsets;
         // The groups write separate rows, so their products need no barrier between them.
         for (std::size_t i = first; i < end; ++i) {

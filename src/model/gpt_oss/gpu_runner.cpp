@@ -264,7 +264,10 @@ Status GpuRunner::create_buffers() {
             return forward_error(made, name);
         }
         residency_.add(made->get());
-        buffers_[name] = std::move(*made);
+        const MTL::GPUAddress addr = (*made)->gpuAddress();
+        const std::size_t len = (*made)->length();
+        buffers_.insert_or_assign(
+            name, BufferEntry{.buffer = std::move(*made), .address = addr, .length = len});
         return {};
     };
     for (const auto& activation : model_.plan.activations) {
@@ -300,7 +303,11 @@ Status GpuRunner::create_buffers() {
 }
 
 MTL::Buffer* GpuRunner::buffer(std::string_view name) const {
-    return buffers_.find(name)->second.get();
+    return buffers_.find(name)->second.buffer.get();
+}
+
+MTL::GPUAddress GpuRunner::address(std::string_view name) const {
+    return buffers_.find(name)->second.address;
 }
 
 std::size_t GpuRunner::row_offset(std::string_view name, int layer) const {
@@ -308,7 +315,7 @@ std::size_t GpuRunner::row_offset(std::string_view name, int layer) const {
         return 0;
     }
     const auto layers = static_cast<std::size_t>(model_.config.num_layers);
-    return static_cast<std::size_t>(layer) * (buffer(name)->length() / layers);
+    return static_cast<std::size_t>(layer) * (buffers_.find(name)->second.length / layers);
 }
 
 Result<const WeightTensor*> GpuRunner::weight(std::string_view name) const {
@@ -407,6 +414,14 @@ void GpuRunner::dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::
                                      std::string_view label,
                                      std::initializer_list<MTL::GPUAddress> args,
                                      std::size_t groups, std::size_t threads) {
+    dispatch_specialized(encoder, kernel, constants, label, args, MTL::Size(groups, 1, 1), threads);
+}
+
+void GpuRunner::dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                                     std::span<const metal::FunctionConstant> constants,
+                                     std::string_view label,
+                                     std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                                     std::size_t threads) {
     auto pipeline = pipelines_.get(kernel, constants);
     metal::dispatch(encoder, table_.get(), pipeline ? *pipeline : nullptr, args, groups, threads);
     stamp(encoder, label);
@@ -738,14 +753,16 @@ Status GpuRunner::encode_bf16(MTL4::ComputeCommandEncoder* encoder, std::string_
         bias = *found;
     }
     const auto rows = static_cast<std::uint32_t>((*w)->shape[0]);
-    dispatch(encoder, "matvec_bf16", label,
-             {(*w)->gpu_address(), x, bias != nullptr ? bias->gpu_address() : (*w)->gpu_address(),
-              y,
-              param(MatvecParams{.rows = rows,
-                                 .cols = static_cast<std::uint32_t>((*w)->shape[1]),
-                                 .has_bias = bias != nullptr ? 1u : 0u,
-                                 .pad = 0})},
-             matvec_groups(rows), kThreads);
+    const std::array fc = {
+        metal::FunctionConstant::from_bool(MACINFER_GPTOSS_FC_HAS_BIAS, bias != nullptr)};
+    dispatch_specialized(encoder, "matvec_bf16", fc, label,
+                         {(*w)->gpu_address(), x,
+                          bias != nullptr ? bias->gpu_address() : (*w)->gpu_address(), y,
+                          param(MatvecParams{.rows = rows,
+                                             .cols = static_cast<std::uint32_t>((*w)->shape[1]),
+                                             .has_bias = bias != nullptr ? 1u : 0u,
+                                             .pad = 0})},
+                         matvec_groups(rows), kThreads);
     return {};
 }
 
@@ -995,7 +1012,7 @@ Status GpuRunner::preload() {
             return forward_error(slots, std::format("layer {} experts", layer.layer));
         }
         if (records != buffers_.end()) {
-            auto* table = static_cast<std::uint64_t*>(records->second->contents());
+            auto* table = static_cast<std::uint64_t*>(records->second.buffer->contents());
             for (std::size_t e = 0; e < all.size(); ++e) {
                 table[static_cast<std::size_t>(layer.layer) * stride + e] =
                     store.pool().gpu_address((*slots)[e]);
@@ -1015,7 +1032,11 @@ Status GpuRunner::start_resident() {
     }
     residency_.add(records->get());
     residency_.commit();
-    buffers_["expert_records"] = std::move(*records);
+    const MTL::GPUAddress addr = (*records)->gpuAddress();
+    const std::size_t len = (*records)->length();
+    buffers_.insert_or_assign(
+        "expert_records",
+        BufferEntry{.buffer = std::move(*records), .address = addr, .length = len});
     if (auto ok = preload(); !ok) {
         return ok;
     }

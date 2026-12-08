@@ -124,6 +124,19 @@ struct GpuRunner::Impl {
     std::array<metal::FunctionConstant, 4> deltanet_conv_constants{};
     std::array<metal::FunctionConstant, 4> ple_conv_constants{};
     bool has_ple_conv_constants = false;
+    struct MatvecPipe {
+        std::uint32_t cols = 0;
+        bool wide = false;
+        MTL::ComputePipelineState* state = nullptr;
+    };
+    struct NormPipe {
+        std::uint32_t group = 0;
+        std::uint32_t weight_size = 0;
+        MTL::ComputePipelineState* state = nullptr;
+    };
+    std::unordered_map<std::string_view, MTL::ComputePipelineState*> model_pipe_cache;
+    std::vector<MatvecPipe> matvec_pipe_cache;
+    std::vector<NormPipe> norm_pipe_cache;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::CommandQueue> awake_queue; // the empty kernels of keep_gpu_awake
     std::optional<metal::ResidencySet> residency;
@@ -700,13 +713,51 @@ struct GpuRunner::Impl {
     // --- Encoding ----------------------------------------------------------------------
 
     MTL::ComputePipelineState* pipeline(const char* name) {
-        auto found = pipelines->get(name, model_constants);
-        return found ? *found : nullptr;
+        const std::string_view key(name);
+        if (const auto it = model_pipe_cache.find(key); it != model_pipe_cache.end()) {
+            return it->second;
+        }
+        auto found = pipelines->get(key, model_constants);
+        if (!found) {
+            return nullptr;
+        }
+        model_pipe_cache.emplace(key, *found);
+        return *found;
     }
     MTL::ComputePipelineState* pipeline(const char* name,
                                         std::span<const metal::FunctionConstant> constants) {
         auto found = pipelines->get(name, constants);
         return found ? *found : nullptr;
+    }
+    MTL::ComputePipelineState* matvec_pipeline(std::uint32_t cols, bool wide) {
+        for (const MatvecPipe& entry : matvec_pipe_cache) {
+            if (entry.cols == cols && entry.wide == wide) {
+                return entry.state;
+            }
+        }
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_MATVEC_COLS, cols)};
+        MTL::ComputePipelineState* state =
+            pipeline(wide ? "qwen4_matvec_bf16_wide" : "qwen4_matvec_bf16", fc);
+        if (state != nullptr) {
+            matvec_pipe_cache.push_back({.cols = cols, .wide = wide, .state = state});
+        }
+        return state;
+    }
+    MTL::ComputePipelineState* norm_pipeline(std::uint32_t group, std::uint32_t weight_size) {
+        for (const NormPipe& entry : norm_pipe_cache) {
+            if (entry.group == group && entry.weight_size == weight_size) {
+                return entry.state;
+            }
+        }
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_GROUP, group),
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_WEIGHT_SIZE, weight_size)};
+        MTL::ComputePipelineState* state = pipeline("qwen4_rms_norm", fc);
+        if (state != nullptr) {
+            norm_pipe_cache.push_back({.group = group, .weight_size = weight_size, .state = state});
+        }
+        return state;
     }
     template <class T> Address param(const T& value) {
         auto address = params->push(value);
@@ -735,18 +786,9 @@ struct GpuRunner::Impl {
     // Matrices with few rows take a threadgroup per row; the others a SIMD group per row.
     void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {
         const Qwen4MatvecParams p{.rows = u32(w.rows), .cols = u32(w.cols)};
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_MATVEC_COLS, u32(w.cols))};
-        if (w.rows < kWideRows) {
-            metal::dispatch(e, table.get(), pipeline("qwen4_matvec_bf16_wide", fc),
-                            {w.address, x, y, param(p)}, w.rows, kThreads);
-            if (barrier) {
-                metal::barrier(e);
-            }
-            return;
-        }
-        metal::dispatch(e, table.get(), pipeline("qwen4_matvec_bf16", fc),
-                        {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup), kThreads);
+        const bool wide = w.rows < kWideRows;
+        metal::dispatch(e, table.get(), matvec_pipeline(p.cols, wide), {w.address, x, y, param(p)},
+                        wide ? w.rows : groups_of(w.rows, kRowsPerGroup), kThreads);
         if (barrier) {
             metal::barrier(e);
         }
@@ -770,12 +812,8 @@ struct GpuRunner::Impl {
                                    .rows = u32(rows),
                                    .weight_size = u32(weight_size),
                                    .eps = config.rms_norm_eps};
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_GROUP, u32(group)),
-            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_WEIGHT_SIZE,
-                                               u32(weight_size))};
-        metal::dispatch(e, table.get(), pipeline("qwen4_rms_norm", fc), {x, w, y, param(p)}, rows,
-                        kThreads);
+        metal::dispatch(e, table.get(), norm_pipeline(p.group, p.weight_size), {x, w, y, param(p)},
+                        rows, kThreads);
         metal::barrier(e);
     }
     void rope(Encoder* e, Address x, std::size_t heads, std::size_t head_dim, std::uint32_t at) {

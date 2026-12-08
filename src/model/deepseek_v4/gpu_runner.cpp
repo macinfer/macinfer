@@ -78,7 +78,7 @@ Result<MTL::Buffer*> GpuRunner::new_buffer(std::size_t bytes, std::string_view l
 }
 
 MTL::GPUAddress GpuRunner::work(std::string_view name) const {
-    return work_.at(std::string(name))->gpuAddress();
+    return work_addr_.find(name)->second;
 }
 
 void GpuRunner::dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
@@ -548,6 +548,7 @@ Status GpuRunner::load(const std::filesystem::path& repack_dir) {
             return forward_error(buffer);
         }
         work_[name] = *buffer;
+        work_addr_[name] = (*buffer)->gpuAddress();
         state_bytes_ += bytes;
     }
     std::memset(work_.at("zeros")->contents(), 0, 16);

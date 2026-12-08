@@ -11,10 +11,10 @@
 #include <compare>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/error.hpp"
@@ -85,32 +85,54 @@ private:
         std::span<const FunctionConstant> constants;
     };
 
-    struct CacheKeyLess {
+    struct CacheKeyHash {
         using is_transparent = void;
 
-        static bool less(std::string_view a_name, std::span<const FunctionConstant> a_consts,
-                         std::string_view b_name, std::span<const FunctionConstant> b_consts) {
-            if (a_name != b_name) {
-                return a_name < b_name;
+        static std::size_t hash_key(std::string_view name,
+                                    std::span<const FunctionConstant> constants) noexcept {
+            std::size_t h = std::hash<std::string_view>{}(name);
+            for (const FunctionConstant& c : constants) {
+                h ^=
+                    static_cast<std::size_t>(c.index) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= static_cast<std::size_t>(c.type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= static_cast<std::size_t>(c.bits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             }
-            const std::size_t n =
-                a_consts.size() < b_consts.size() ? a_consts.size() : b_consts.size();
-            for (std::size_t i = 0; i < n; ++i) {
-                if (a_consts[i] != b_consts[i]) {
-                    return a_consts[i] < b_consts[i];
-                }
-            }
-            return a_consts.size() < b_consts.size();
+            return h;
         }
 
-        bool operator()(const CacheKey& a, const CacheKey& b) const {
-            return less(a.name, a.constants, b.name, b.constants);
+        std::size_t operator()(const CacheKey& k) const noexcept {
+            return hash_key(k.name, k.constants);
         }
-        bool operator()(const CacheKey& a, const CacheKeyView& b) const {
-            return less(a.name, a.constants, b.name, b.constants);
+        std::size_t operator()(const CacheKeyView& k) const noexcept {
+            return hash_key(k.name, k.constants);
         }
-        bool operator()(const CacheKeyView& a, const CacheKey& b) const {
-            return less(a.name, a.constants, b.name, b.constants);
+    };
+
+    struct CacheKeyEqual {
+        using is_transparent = void;
+
+        static bool equal(std::string_view a_name, std::span<const FunctionConstant> a_consts,
+                          std::string_view b_name,
+                          std::span<const FunctionConstant> b_consts) noexcept {
+            if (a_name != b_name || a_consts.size() != b_consts.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < a_consts.size(); ++i) {
+                if (a_consts[i] != b_consts[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool operator()(const CacheKey& a, const CacheKey& b) const noexcept {
+            return equal(a.name, a.constants, b.name, b.constants);
+        }
+        bool operator()(const CacheKey& a, const CacheKeyView& b) const noexcept {
+            return equal(a.name, a.constants, b.name, b.constants);
+        }
+        bool operator()(const CacheKeyView& a, const CacheKey& b) const noexcept {
+            return equal(a.name, a.constants, b.name, b.constants);
         }
     };
 
@@ -119,7 +141,9 @@ private:
 
     NS::SharedPtr<MTL::Library> library_;
     NS::SharedPtr<MTL4::Compiler> compiler_;
-    std::map<CacheKey, NS::SharedPtr<MTL::ComputePipelineState>, CacheKeyLess> pipelines_;
+    std::unordered_map<CacheKey, NS::SharedPtr<MTL::ComputePipelineState>, CacheKeyHash,
+                       CacheKeyEqual>
+        pipelines_;
 };
 
 } // namespace macinfer::metal

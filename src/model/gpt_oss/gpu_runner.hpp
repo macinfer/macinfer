@@ -30,6 +30,7 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -41,6 +42,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -290,9 +292,22 @@ private:
     metal::ParamArena params_;
     NS::SharedPtr<MTL4::ArgumentTable> table_;
     metal::ResidencySet residency_;
+    struct StringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
+    std::size_t order_bit(std::string_view name);
+    void clear_order();
+
     std::map<std::string, NS::SharedPtr<MTL::Buffer>, std::less<>> buffers_;
-    std::set<std::string, std::less<>> written_; // since the last barrier
-    std::set<std::string, std::less<>> read_;
+    std::unordered_map<std::string, std::size_t, StringHash, std::equal_to<>> order_ids_;
+    std::array<std::uint64_t, 2> written_bits_{}; // since the last barrier
+    std::array<std::uint64_t, 2> read_bits_{};
+    std::set<std::string, std::less<>> written_overflow_;
+    std::set<std::string, std::less<>> read_overflow_;
     std::int64_t position_ = 0;   // of the first token in the current pass
     std::size_t pass_tokens_ = 1; // tokens in the current pass
     std::size_t prefill_chunk_ = 1;

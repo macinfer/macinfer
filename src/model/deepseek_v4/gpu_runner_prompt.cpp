@@ -264,11 +264,11 @@ std::optional<experts::SlotLoan> GpuRunner::borrow_pass_slots(std::uint32_t toke
 }
 
 MTL::GPUAddress GpuRunner::pass_address(std::string_view name) const {
-    return pass_loan_.gpu_address + pass_offsets_.at(std::string(name));
+    return pass_loan_.gpu_address + pass_offsets_.find(name)->second;
 }
 
 template <class T> T* GpuRunner::pass_data(std::string_view name) const {
-    return reinterpret_cast<T*>(pass_loan_.data + pass_offsets_.at(std::string(name)));
+    return reinterpret_cast<T*>(pass_loan_.data + pass_offsets_.find(name)->second);
 }
 
 // A pass borrows its buffers from the expert cache (ADR-054): the largest pass whose buffers

@@ -10,6 +10,8 @@
 #include <format>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/metallib_path.hpp"
@@ -134,6 +136,20 @@ struct GpuRunner::Impl {
     std::optional<metal::Device> device;
     std::optional<metal::PipelineCache> pipelines;
     std::vector<metal::FunctionConstant> model_constants;
+    struct MatvecPipe {
+        std::uint32_t cols = 0;
+        bool wide = false;
+        bool fp8 = false;
+        MTL::ComputePipelineState* state = nullptr;
+    };
+    struct NormPipe {
+        std::uint32_t size = 0;
+        bool layer = false;
+        MTL::ComputePipelineState* state = nullptr;
+    };
+    std::unordered_map<std::string_view, MTL::ComputePipelineState*> model_pipe_cache;
+    std::vector<MatvecPipe> matvec_pipe_cache;
+    std::vector<NormPipe> norm_pipe_cache;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::ResidencySet> residency;
     std::optional<metal::ParamArena> params;
@@ -314,14 +330,62 @@ struct GpuRunner::Impl {
     }
 
     MTL::ComputePipelineState* pipeline(const char* name) {
-        auto found = pipelines->get(name, model_constants);
-        return found ? *found : nullptr;
+        const std::string_view key(name);
+        if (const auto it = model_pipe_cache.find(key); it != model_pipe_cache.end()) {
+            return it->second;
+        }
+        auto found = pipelines->get(key, model_constants);
+        if (!found) {
+            return nullptr;
+        }
+        model_pipe_cache.emplace(key, *found);
+        return *found;
     }
 
     MTL::ComputePipelineState* pipeline(const char* name,
                                         std::span<const metal::FunctionConstant> constants) {
         auto found = pipelines->get(name, constants);
         return found ? *found : nullptr;
+    }
+
+    MTL::ComputePipelineState* matvec_pipeline(std::uint32_t cols, bool wide, bool fp8) {
+        for (const MatvecPipe& entry : matvec_pipe_cache) {
+            if (entry.cols == cols && entry.wide == wide && entry.fp8 == fp8) {
+                return entry.state;
+            }
+        }
+        MTL::ComputePipelineState* state = nullptr;
+        if (fp8) {
+            const std::array fc = {
+                metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, cols),
+                metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK,
+                                                   u32(kFp8Block))};
+            state = pipeline(wide ? "glm5_next_matvec_fp8_wide" : "glm5_next_matvec_fp8", fc);
+        } else {
+            const std::array fc = {
+                metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, cols)};
+            state = pipeline(wide ? "glm5_next_matvec_bf16_wide" : "glm5_next_matvec_bf16", fc);
+        }
+        if (state != nullptr) {
+            matvec_pipe_cache.push_back({.cols = cols, .wide = wide, .fp8 = fp8, .state = state});
+        }
+        return state;
+    }
+
+    MTL::ComputePipelineState* norm_pipeline(std::uint32_t size, bool layer) {
+        for (const NormPipe& entry : norm_pipe_cache) {
+            if (entry.size == size && entry.layer == layer) {
+                return entry.state;
+            }
+        }
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_NORM_SIZE, size)};
+        MTL::ComputePipelineState* state =
+            pipeline(layer ? "glm5_next_layer_norm" : "glm5_next_rms_norm", fc);
+        if (state != nullptr) {
+            norm_pipe_cache.push_back({.size = size, .layer = layer, .state = state});
+        }
+        return state;
     }
 
     template <class T> Address param(const T& value) {
@@ -344,18 +408,10 @@ struct GpuRunner::Impl {
 
     void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {
         const Glm5NextMatvecParams p{.rows = u32(w.rows), .cols = u32(w.cols)};
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, u32(w.cols))};
-        if (w.rows < kWideRows) {
-            metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_bf16_wide", fc),
-                            {w.address, x, y, param(p)}, w.rows, kThreads);
-            if (barrier) {
-                metal::barrier(e);
-            }
-            return;
-        }
-        metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_bf16", fc),
-                        {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup), kThreads);
+        const bool wide = w.rows < kWideRows;
+        metal::dispatch(e, table.get(), matvec_pipeline(p.cols, wide, false),
+                        {w.address, x, y, param(p)},
+                        wide ? w.rows : groups_of(w.rows, kRowsPerGroup), kThreads);
         if (barrier) {
             metal::barrier(e);
         }
@@ -370,20 +426,10 @@ struct GpuRunner::Impl {
             .scale_cols = u32(w.scale_cols),
             .pad = 0,
         };
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, u32(w.cols)),
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK, u32(kFp8Block))};
-        if (w.rows < kWideRows) {
-            metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_fp8_wide", fc),
-                            {w.codes, w.scales, x, y, param(p)}, w.rows, kThreads);
-            if (barrier) {
-                metal::barrier(e);
-            }
-            return;
-        }
-        metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_fp8", fc),
-                        {w.codes, w.scales, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup),
-                        kThreads);
+        const bool wide = w.rows < kWideRows;
+        metal::dispatch(e, table.get(), matvec_pipeline(p.cols, wide, true),
+                        {w.codes, w.scales, x, y, param(p)},
+                        wide ? w.rows : groups_of(w.rows, kRowsPerGroup), kThreads);
         if (barrier) {
             metal::barrier(e);
         }
@@ -391,19 +437,15 @@ struct GpuRunner::Impl {
 
     void rms_norm(Encoder* e, Address x, Address weight, Address out, std::size_t size, float eps) {
         const Glm5NextRmsNormParams p{.size = u32(size), .eps = eps};
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_NORM_SIZE, u32(size))};
-        metal::dispatch(e, table.get(), pipeline("glm5_next_rms_norm", fc),
-                        {x, weight, out, param(p)}, 1, kThreads);
+        metal::dispatch(e, table.get(), norm_pipeline(p.size, false), {x, weight, out, param(p)}, 1,
+                        kThreads);
         metal::barrier(e);
     }
 
     void layer_norm(Encoder* e, Address x, Address weight, Address bias, Address out,
                     std::size_t size, float eps) {
         const Glm5NextLayerNormParams p{.size = u32(size), .eps = eps};
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_NORM_SIZE, u32(size))};
-        metal::dispatch(e, table.get(), pipeline("glm5_next_layer_norm", fc),
+        metal::dispatch(e, table.get(), norm_pipeline(p.size, true),
                         {x, weight, bias, out, param(p)}, 1, kThreads);
         metal::barrier(e);
     }

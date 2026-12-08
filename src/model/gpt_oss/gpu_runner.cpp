@@ -319,26 +319,72 @@ Result<const WeightTensor*> GpuRunner::weight(std::string_view name) const {
     return tensor;
 }
 
+std::size_t GpuRunner::order_bit(std::string_view name) {
+    if (const auto it = order_ids_.find(name); it != order_ids_.end()) {
+        return it->second;
+    }
+    const std::size_t id = order_ids_.size();
+    order_ids_.emplace(std::string(name), id);
+    return id;
+}
+
+void GpuRunner::clear_order() {
+    written_bits_ = {};
+    read_bits_ = {};
+    if (!written_overflow_.empty()) {
+        written_overflow_.clear();
+    }
+    if (!read_overflow_.empty()) {
+        read_overflow_.clear();
+    }
+}
+
 void GpuRunner::order(MTL4::ComputeCommandEncoder* encoder,
                       std::initializer_list<std::string_view> reads,
                       std::initializer_list<std::string_view> writes) {
+    std::array<std::uint64_t, 2> r_mask{};
+    std::array<std::uint64_t, 2> w_mask{};
     bool wait = false;
     for (const auto name : reads) {
-        wait = wait || written_.contains(name);
+        const std::size_t bit = order_bit(name);
+        if (bit < 128) {
+            r_mask[bit >> 6] |= std::uint64_t{1} << (bit & 63);
+        } else {
+            wait = wait || written_overflow_.contains(name);
+        }
     }
     for (const auto name : writes) {
-        wait = wait || written_.contains(name) || read_.contains(name);
+        const std::size_t bit = order_bit(name);
+        if (bit < 128) {
+            w_mask[bit >> 6] |= std::uint64_t{1} << (bit & 63);
+        } else {
+            wait = wait || written_overflow_.contains(name) || read_overflow_.contains(name);
+        }
+    }
+    if (!wait) {
+        const std::uint64_t hit0 =
+            (r_mask[0] & written_bits_[0]) | (w_mask[0] & (written_bits_[0] | read_bits_[0]));
+        const std::uint64_t hit1 =
+            (r_mask[1] & written_bits_[1]) | (w_mask[1] & (written_bits_[1] | read_bits_[1]));
+        wait = (hit0 | hit1) != 0;
     }
     if (wait) {
         metal::barrier(encoder);
-        written_.clear();
-        read_.clear();
+        clear_order();
     }
+    read_bits_[0] |= r_mask[0];
+    read_bits_[1] |= r_mask[1];
+    written_bits_[0] |= w_mask[0];
+    written_bits_[1] |= w_mask[1];
     for (const auto name : reads) {
-        read_.emplace(name);
+        if (order_bit(name) >= 128) {
+            read_overflow_.emplace(name);
+        }
     }
     for (const auto name : writes) {
-        written_.emplace(name);
+        if (order_bit(name) >= 128) {
+            written_overflow_.emplace(name);
+        }
     }
 }
 
@@ -872,8 +918,7 @@ Result<std::uint64_t> GpuRunner::encode_and_submit(std::size_t s, std::uint64_t 
     auto* encoder = list->compute();
     // Hazards inside this command buffer only: the segment before it is ordered by the
     // gate, which opens after the CPU saw it finish.
-    written_.clear();
-    read_.clear();
+    clear_order();
     stamp(encoder, "");
     for (const auto& step : model_.plan.segments[s].steps) {
         if (auto ok = encode_step(encoder, step); !ok) {
@@ -1013,8 +1058,7 @@ Status GpuRunner::run_resident_pass() {
         return forward_error(list);
     }
     auto* encoder = list->compute();
-    written_.clear();
-    read_.clear();
+    clear_order();
     stamp(encoder, "");
     for (const auto& segment : model_.plan.segments) {
         for (const auto& step : segment.steps) {

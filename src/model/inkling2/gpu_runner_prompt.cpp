@@ -218,11 +218,11 @@ std::uint32_t GpuRunner::min_prompt_tokens() const {
 }
 
 MTL::GPUAddress GpuRunner::prompt_address(std::string_view name) const {
-    return prompt_loan_.gpu_address + prompt_offsets_.at(std::string(name));
+    return prompt_loan_.gpu_address + prompt_offsets_.find(name)->second;
 }
 
 template <class T> T* GpuRunner::prompt_data(std::string_view name) const {
-    return reinterpret_cast<T*>(prompt_loan_.data + prompt_offsets_.at(std::string(name)));
+    return reinterpret_cast<T*>(prompt_loan_.data + prompt_offsets_.find(name)->second);
 }
 
 // A pass borrows its buffers from the expert cache. If the cache has two stores, the pass

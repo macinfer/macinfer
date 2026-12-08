@@ -27,63 +27,67 @@ kernel void glm5_next_kda_step(device const float* conv_qkv [[buffer(0)]],
     constexpr uint kMaxDim = MACINFER_GLM5_NEXT_MAX_KDA_DIM;
     constexpr uint kMaxRows = kMaxDim / kParts;
 
+    const uint heads = GLM5_CONST_OR(kGlm5FcKdaHeads, p.heads);
+    const uint dim = GLM5_CONST_OR(kGlm5FcKdaDim, p.dim);
+    const bool has_lower_bound = GLM5_CONST_OR(kGlm5FcKdaHasLowerBound, p.has_lower_bound != 0);
+    const uint tg_threads = kGlm5FcKdaDim_defined ? (dim * kParts) : threads;
+
     threadgroup float q[kMaxDim];
     threadgroup float k[kMaxDim];
     threadgroup float decay[kMaxDim];
     threadgroup float partial[32];
     threadgroup float sums[kParts * kMaxDim];
 
-    const uint qkv_dim = p.heads * p.dim;
-    device const float* q_in = conv_qkv + h * p.dim;
-    device const float* k_in = conv_qkv + qkv_dim + h * p.dim;
-    device const float* v_in = conv_qkv + 2 * qkv_dim + h * p.dim;
-    device const float* fh = f + h * p.dim;
-    device const float* dt = dt_bias + h * p.dim;
+    const uint qkv_dim = heads * dim;
+    device const float* q_in = conv_qkv + h * dim;
+    device const float* k_in = conv_qkv + qkv_dim + h * dim;
+    device const float* v_in = conv_qkv + 2 * qkv_dim + h * dim;
+    device const float* fh = f + h * dim;
+    device const float* dt = dt_bias + h * dim;
 
     float q_sq = 0.0f;
     float k_sq = 0.0f;
     const float decay_rate = metal::precise::exp(a_log[h]);
-    for (uint i = tid; i < p.dim; i += threads) {
+    for (uint i = tid; i < dim; i += tg_threads) {
         q[i] = q_in[i];
         k[i] = k_in[i];
         q_sq += q[i] * q[i];
         k_sq += k[i] * k[i];
         const float g_in = fh[i] + dt[i];
-        const float g_val = p.has_lower_bound != 0
-                                ? p.lower_bound * glm5_sigmoid(decay_rate * g_in)
-                                : -decay_rate * glm5_softplus(g_in);
+        const float g_val = has_lower_bound ? p.lower_bound * glm5_sigmoid(decay_rate * g_in)
+                                            : -decay_rate * glm5_softplus(g_in);
         decay[i] = metal::precise::exp(g_val);
     }
-    const float q_total = glm5_group_sum(q_sq, partial, threads, simdgroup, lane);
-    const float k_total = glm5_group_sum(k_sq, partial, threads, simdgroup, lane);
+    const float q_total = glm5_group_sum(q_sq, partial, tg_threads, simdgroup, lane);
+    const float k_total = glm5_group_sum(k_sq, partial, tg_threads, simdgroup, lane);
     const float q_inv = 1.0f / metal::precise::sqrt(q_total + 1e-6f);
     const float k_inv = 1.0f / metal::precise::sqrt(k_total + 1e-6f);
-    const float q_scale = 1.0f / metal::precise::sqrt(float(p.dim));
-    for (uint i = tid; i < p.dim; i += threads) {
+    const float q_scale = 1.0f / metal::precise::sqrt(float(dim));
+    for (uint i = tid; i < dim; i += tg_threads) {
         q[i] = q[i] * q_inv * q_scale;
         k[i] = k[i] * k_inv;
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
     const float beta = glm5_sigmoid(b[h]);
-    const uint j = tid % p.dim;
-    const uint part = tid / p.dim;
-    const uint rows = p.dim / kParts;
+    const uint j = tid % dim;
+    const uint part = tid / dim;
+    const uint rows = dim / kParts;
     const uint first = part * rows;
-    device float* s = state + ulong(h) * p.dim * p.dim + ulong(first) * p.dim + j;
+    device float* s = state + ulong(h) * dim * dim + ulong(first) * dim + j;
 
     float held[kMaxRows];
     float kv = 0.0f;
     for (uint r = 0; r < rows; ++r) {
         const uint idx = first + r;
-        held[r] = s[r * p.dim] * decay[idx];
+        held[r] = s[r * dim] * decay[idx];
         kv += held[r] * k[idx];
     }
-    sums[part * p.dim + j] = kv;
+    sums[part * dim + j] = kv;
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     kv = 0.0f;
     for (uint other = 0; other < kParts; ++other) {
-        kv += sums[other * p.dim + j];
+        kv += sums[other * dim + j];
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -92,21 +96,21 @@ kernel void glm5_next_kda_step(device const float* conv_qkv [[buffer(0)]],
     for (uint r = 0; r < rows; ++r) {
         const uint idx = first + r;
         const float updated = held[r] + k[idx] * delta;
-        s[r * p.dim] = updated;
+        s[r * dim] = updated;
         value += updated * q[idx];
     }
-    sums[part * p.dim + j] = value;
+    sums[part * dim + j] = value;
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     value = 0.0f;
     for (uint other = 0; other < kParts; ++other) {
-        value += sums[other * p.dim + j];
+        value += sums[other * dim + j];
     }
 
     const float norm_sq =
-        glm5_group_sum(part == 0 ? value * value : 0.0f, partial, threads, simdgroup, lane);
+        glm5_group_sum(part == 0 ? value * value : 0.0f, partial, tg_threads, simdgroup, lane);
     if (part == 0) {
-        const float inv = 1.0f / metal::precise::sqrt(norm_sq / float(p.dim) + p.eps);
-        const uint at = h * p.dim + j;
+        const float inv = 1.0f / metal::precise::sqrt(norm_sq / float(dim) + p.eps);
+        const uint at = h * dim + j;
         out[at] = o_norm[j] * (value * inv) * glm5_sigmoid(gate[at]);
     }
 }

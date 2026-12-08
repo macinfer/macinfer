@@ -54,31 +54,36 @@ kernel void qwen4_deltanet_step(device const float* qkv [[buffer(0)]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint kParts = MACINFER_QWEN4_DELTANET_PARTS;
     constexpr uint kMaxRows = MACINFER_QWEN4_MAX_KEY_DIM / kParts;
+    const uint key_heads = QWEN4_CONST_OR(kQwen4FcKeyHeads, p.key_heads);
+    const uint value_heads = QWEN4_CONST_OR(kQwen4FcValueHeads, p.value_heads);
+    const uint key_dim = QWEN4_CONST_OR(kQwen4FcKeyDim, p.key_dim);
+    const uint value_dim = QWEN4_CONST_OR(kQwen4FcValueDim, p.value_dim);
+    const uint tg_threads = kQwen4FcValueDim_defined ? (value_dim * kParts) : threads;
     threadgroup float q[MACINFER_QWEN4_MAX_KEY_DIM];
     threadgroup float k[MACINFER_QWEN4_MAX_KEY_DIM];
     threadgroup float partial[32];
     threadgroup float sums[kParts * MACINFER_QWEN4_MAX_KEY_DIM];
-    const uint key_size = p.key_heads * p.key_dim;
-    const uint kh = h / (p.value_heads / p.key_heads);
-    device const float* q_in = qkv + kh * p.key_dim;
-    device const float* k_in = qkv + key_size + kh * p.key_dim;
-    device const float* v_in = qkv + 2 * key_size + h * p.value_dim;
+    const uint key_size = key_heads * key_dim;
+    const uint kh = h / (value_heads / key_heads);
+    device const float* q_in = qkv + kh * key_dim;
+    device const float* k_in = qkv + key_size + kh * key_dim;
+    device const float* v_in = qkv + 2 * key_size + h * value_dim;
 
     float q_squares = 0.0f;
     float k_squares = 0.0f;
-    for (uint i = tid; i < p.key_dim; i += threads) {
+    for (uint i = tid; i < key_dim; i += tg_threads) {
         q[i] = q_in[i];
         k[i] = k_in[i];
         q_squares += q[i] * q[i];
         k_squares += k[i] * k[i];
     }
-    const float q_total = qwen4_group_sum(q_squares, partial, threads, simdgroup, lane);
-    const float k_total = qwen4_group_sum(k_squares, partial, threads, simdgroup, lane);
+    const float q_total = qwen4_group_sum(q_squares, partial, tg_threads, simdgroup, lane);
+    const float k_total = qwen4_group_sum(k_squares, partial, tg_threads, simdgroup, lane);
     // ops.cpp: l2_norm with eps 1e-6, then the queries times 1 / sqrt(key dim).
     const float q_inv = 1.0f / metal::precise::sqrt(q_total + 1e-6f);
     const float k_inv = 1.0f / metal::precise::sqrt(k_total + 1e-6f);
-    const float q_scale = 1.0f / metal::precise::sqrt(float(p.key_dim));
-    for (uint i = tid; i < p.key_dim; i += threads) {
+    const float q_scale = 1.0f / metal::precise::sqrt(float(key_dim));
+    for (uint i = tid; i < key_dim; i += tg_threads) {
         q[i] = q[i] * q_inv * q_scale;
         k[i] = k[i] * k_inv;
     }
@@ -87,44 +92,44 @@ kernel void qwen4_deltanet_step(device const float* qkv [[buffer(0)]],
     const float beta = qwen4_sigmoid(b[h]);
     const float g = -metal::precise::exp(a_log[h]) * qwen4_softplus(a[h] + dt_bias[h]);
     const float decay = metal::precise::exp(g);
-    const uint j = tid % p.value_dim;
-    const uint part = tid / p.value_dim;
-    const uint rows = p.key_dim / kParts;
+    const uint j = tid % value_dim;
+    const uint part = tid / value_dim;
+    const uint rows = key_dim / kParts;
     const uint first = part * rows;
-    device float* s = state + ulong(h) * p.key_dim * p.value_dim + ulong(first) * p.value_dim + j;
+    device float* s = state + ulong(h) * key_dim * value_dim + ulong(first) * value_dim + j;
     float held[kMaxRows];
     float kv = 0.0f;
     for (uint r = 0; r < rows; ++r) {
-        held[r] = s[r * p.value_dim] * decay;
+        held[r] = s[r * value_dim] * decay;
         kv += held[r] * k[first + r];
     }
-    sums[part * p.value_dim + j] = kv;
+    sums[part * value_dim + j] = kv;
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     kv = 0.0f;
     for (uint other = 0; other < kParts; ++other) {
-        kv += sums[other * p.value_dim + j];
+        kv += sums[other * value_dim + j];
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     const float delta = (v_in[j] - kv) * beta;
     float value = 0.0f;
     for (uint r = 0; r < rows; ++r) {
         const float updated = held[r] + k[first + r] * delta;
-        s[r * p.value_dim] = updated;
+        s[r * value_dim] = updated;
         value += updated * q[first + r];
     }
-    sums[part * p.value_dim + j] = value;
+    sums[part * value_dim + j] = value;
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     value = 0.0f;
     for (uint other = 0; other < kParts; ++other) {
-        value += sums[other * p.value_dim + j];
+        value += sums[other * value_dim + j];
     }
     // The gated norm (ops.cpp: gated_rms_norm): weight * (x * inv) * sigmoid(z). Part 0 of
     // each column writes it.
     const float total =
-        qwen4_group_sum(part == 0 ? value * value : 0.0f, partial, threads, simdgroup, lane);
+        qwen4_group_sum(part == 0 ? value * value : 0.0f, partial, tg_threads, simdgroup, lane);
     if (part == 0) {
-        const float inv = 1.0f / metal::precise::sqrt(total / float(p.value_dim) + p.eps);
-        const uint at = h * p.value_dim + j;
+        const float inv = 1.0f / metal::precise::sqrt(total / float(value_dim) + p.eps);
+        const uint at = h * value_dim + j;
         out[at] = norm[j] * (value * inv) * qwen4_sigmoid(z[at]);
     }
 }

@@ -30,6 +30,7 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -45,6 +46,7 @@
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/flat_map.hpp"
 #include "experts/expert_store.hpp"
 #include "experts/prefetcher.hpp"
 #include "experts/routing_trace.hpp"
@@ -250,6 +252,14 @@ private:
     void dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
                   std::string_view label, std::initializer_list<MTL::GPUAddress> args,
                   MTL::Size groups, std::size_t threads);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::string_view label, std::initializer_list<MTL::GPUAddress> args,
+                              std::size_t groups, std::size_t threads);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::string_view label, std::initializer_list<MTL::GPUAddress> args,
+                              MTL::Size groups, std::size_t threads);
     // With kernel_times on: a timestamp after the work encoded so far. An empty label marks
     // the start of a command buffer.
     void stamp(MTL4::ComputeCommandEncoder* encoder, std::string_view label);
@@ -267,7 +277,7 @@ private:
     }
 
     MTL::Buffer* buffer(std::string_view name) const;
-    MTL::GPUAddress address(std::string_view name) const { return buffer(name)->gpuAddress(); }
+    MTL::GPUAddress address(std::string_view name) const;
     // In a buffer with one row per layer, the row of `layer`. In any other buffer, the whole
     // buffer. contents() gives the same place for the CPU.
     std::size_t row_offset(std::string_view name, int layer) const;
@@ -286,9 +296,20 @@ private:
     metal::ParamArena params_;
     NS::SharedPtr<MTL4::ArgumentTable> table_;
     metal::ResidencySet residency_;
-    std::map<std::string, NS::SharedPtr<MTL::Buffer>, std::less<>> buffers_;
-    std::set<std::string, std::less<>> written_; // since the last barrier
-    std::set<std::string, std::less<>> read_;
+    std::size_t order_bit(std::string_view name);
+    void clear_order();
+
+    struct BufferEntry {
+        NS::SharedPtr<MTL::Buffer> buffer;
+        MTL::GPUAddress address = 0;
+        std::size_t length = 0;
+    };
+    FlatMap<std::string, BufferEntry> buffers_;
+    FlatMap<std::string, std::size_t> order_ids_;
+    std::array<std::uint64_t, 2> written_bits_{}; // since the last barrier
+    std::array<std::uint64_t, 2> read_bits_{};
+    std::set<std::string, std::less<>> written_overflow_;
+    std::set<std::string, std::less<>> read_overflow_;
     std::int64_t position_ = 0;   // of the first token in the current pass
     std::size_t pass_tokens_ = 1; // tokens in the current pass
     std::size_t prefill_chunk_ = 1;

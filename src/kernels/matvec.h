@@ -35,7 +35,8 @@ kernel void matvec_bf16(device const ushort4* w [[buffer(0)]],
     }
     sum = metal::simd_sum(sum);
     if (lane == 0) {
-        y[row] = p.has_bias != 0 ? sum + bf16(bias[row]) : sum;
+        const bool has_bias = MACINFER_CONST_OR(kGptOssFcHasBias, p.has_bias != 0);
+        y[row] = has_bias ? sum + bf16(bias[row]) : sum;
     }
 }
 

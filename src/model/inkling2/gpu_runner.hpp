@@ -62,11 +62,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/flat_map.hpp"
 #include "core/safetensors.hpp"
 #include "experts/expert_store.hpp"
 #include "experts/memory_watch.hpp"
@@ -310,6 +310,14 @@ private:
     void dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
                   std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
                   std::size_t threads);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, std::size_t groups,
+                              std::size_t threads = 256);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                              std::size_t threads);
 
     // The steps of a token (gpu_runner.cpp explains each).
     void encode_copy(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress from, MTL::GPUAddress to,
@@ -395,7 +403,8 @@ private:
     std::optional<metal::ParamArena> params_;
     NS::SharedPtr<MTL4::ArgumentTable> table_;
     std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
-    std::unordered_map<std::string, MTL::Buffer*> work_;
+    FlatMap<std::string, MTL::Buffer*> work_;
+    FlatMap<std::string, MTL::GPUAddress> work_addr_;
     std::optional<SafetensorsFile> fixed_;
     const TensorInfo* embed_ = nullptr;
     std::vector<LayerGpu> layers_;
@@ -447,7 +456,7 @@ private:
     // the groups of its tokens by expert at the last hand-off, and the rows of the experts'
     // scratch. The most blocks and message sources of a token size the per-token rows.
     experts::SlotLoan prompt_loan_{};
-    std::unordered_map<std::string, std::uint64_t> prompt_offsets_;
+    FlatMap<std::string, std::uint64_t> prompt_offsets_;
     experts::TokenGroups prompt_groups_;
     std::uint32_t prompt_scratch_rows_ = 0;
     std::uint32_t prompt_capacity_ = 0; // the longest pass that the pool's blocks hold

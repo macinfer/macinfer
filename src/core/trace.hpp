@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 namespace macinfer::trace {
 
@@ -35,7 +36,14 @@ enum class Phase {
 };
 inline constexpr std::size_t kPhaseCount = 6;
 
-std::string_view phase_name(Phase phase);
+inline constexpr std::array<std::string_view, kPhaseCount> kPhaseNames{
+    "tokenize", "sample", "cache_policy", "expert_wait", "prefetch", "encode",
+};
+
+inline constexpr std::string_view phase_name(Phase phase) noexcept {
+    const auto index = static_cast<std::size_t>(std::to_underlying(phase));
+    return index < kPhaseNames.size() ? kPhaseNames[index] : "?";
+}
 
 class Interval {
 public:

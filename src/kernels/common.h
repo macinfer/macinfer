@@ -11,6 +11,49 @@
 
 #include "params.h"
 
+#define MACINFER_FC_UINT(name, idx)                                                                \
+    constant uint name [[function_constant(idx)]];                                                 \
+    constant bool name##_defined = is_function_constant_defined(name)
+
+#define MACINFER_FC_BOOL(name, idx)                                                                \
+    constant bool name [[function_constant(idx)]];                                                 \
+    constant bool name##_defined = is_function_constant_defined(name)
+
+#define MACINFER_CONST_OR(fc, fallback) ((fc##_defined) ? (fc) : (fallback))
+
+// DeepSeek-V4 function constants (indices 200..217).
+MACINFER_FC_BOOL(kV4FcMatmulHasLow, MACINFER_V4_FC_MATMUL_HAS_LOW);
+MACINFER_FC_UINT(kV4FcAttnHeads, MACINFER_V4_FC_ATTN_HEADS);
+MACINFER_FC_UINT(kV4FcHeadDim, MACINFER_V4_FC_HEAD_DIM);
+MACINFER_FC_UINT(kV4FcWindow, MACINFER_V4_FC_WINDOW);
+MACINFER_FC_UINT(kV4FcIndexTopk, MACINFER_V4_FC_INDEX_TOPK);
+MACINFER_FC_UINT(kV4FcCompressRatio, MACINFER_V4_FC_COMPRESS_RATIO);
+MACINFER_FC_BOOL(kV4FcUseChosen, MACINFER_V4_FC_USE_CHOSEN);
+MACINFER_FC_UINT(kV4FcHidden, MACINFER_V4_FC_HIDDEN);
+MACINFER_FC_UINT(kV4FcNumExperts, MACINFER_V4_FC_NUM_EXPERTS);
+MACINFER_FC_UINT(kV4FcExpertsK, MACINFER_V4_FC_EXPERTS_K);
+MACINFER_FC_UINT(kV4FcScoreFn, MACINFER_V4_FC_SCORE_FN);
+MACINFER_FC_BOOL(kV4FcRouteHash, MACINFER_V4_FC_ROUTE_HASH);
+MACINFER_FC_BOOL(kV4FcRouteHasBias, MACINFER_V4_FC_ROUTE_HAS_BIAS);
+MACINFER_FC_BOOL(kV4FcRouteHasBonus, MACINFER_V4_FC_ROUTE_HAS_BONUS);
+MACINFER_FC_UINT(kV4FcInter, MACINFER_V4_FC_INTER);
+MACINFER_FC_BOOL(kV4FcSwigluHasWeights, MACINFER_V4_FC_SWIGLU_HAS_WEIGHTS);
+MACINFER_FC_UINT(kV4FcRoundBlock, MACINFER_V4_FC_ROUND_BLOCK);
+MACINFER_FC_UINT(kV4FcRoundFormat, MACINFER_V4_FC_ROUND_FORMAT);
+
+// GPT-OSS and shared kernel function constants (indices 300..310).
+MACINFER_FC_UINT(kGptOssFcHeads, MACINFER_GPTOSS_FC_HEADS);
+MACINFER_FC_UINT(kGptOssFcKvHeads, MACINFER_GPTOSS_FC_KV_HEADS);
+MACINFER_FC_UINT(kGptOssFcHeadDim, MACINFER_GPTOSS_FC_HEAD_DIM);
+MACINFER_FC_UINT(kGptOssFcCapacity, MACINFER_GPTOSS_FC_CAPACITY);
+MACINFER_FC_UINT(kGptOssFcWindow, MACINFER_GPTOSS_FC_WINDOW);
+MACINFER_FC_UINT(kGptOssFcKvRowFloats, MACINFER_GPTOSS_FC_KV_ROW_FLOATS);
+MACINFER_FC_UINT(kGptOssFcNumExperts, MACINFER_GPTOSS_FC_NUM_EXPERTS);
+MACINFER_FC_UINT(kGptOssFcExpertsK, MACINFER_GPTOSS_FC_EXPERTS_K);
+MACINFER_FC_UINT(kGptOssFcNormCols, MACINFER_GPTOSS_FC_NORM_COLS);
+MACINFER_FC_BOOL(kGptOssFcNormNoWeight, MACINFER_GPTOSS_FC_NORM_NO_WEIGHT);
+MACINFER_FC_BOOL(kGptOssFcHasBias, MACINFER_GPTOSS_FC_HAS_BIAS);
+
 // Four BF16 values to float32. A BF16 value is the upper half of a float32, so a shift by
 // 16 decodes it exactly.
 inline float4 bf16x4(ushort4 v) {

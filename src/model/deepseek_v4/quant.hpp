@@ -13,14 +13,27 @@
 // value times its scale is exact in float32. The functions work on float32 in place.
 #pragma once
 
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace macinfer::deepseek_v4 {
 
 // 2^ceil(log2(x)) for a positive float, from the float's bits. This is the reference's
 // fast_round_scale: the exponent field, plus 1 when any mantissa bit is set.
-float pow2_ceil(float x) noexcept;
+inline constexpr float pow2_ceil(float x) noexcept {
+    const auto bits = std::bit_cast<std::uint32_t>(x);
+    const auto exponent = static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 127;
+    const bool exact = (bits & 0x7FFFFFU) == 0;
+    const auto result = static_cast<std::uint32_t>(exponent + (exact ? 0 : 1) + 127) << 23U;
+    return std::bit_cast<float>(result);
+}
+
+static_assert(pow2_ceil(1.0f) == 1.0f);
+static_assert(pow2_ceil(1.5f) == 2.0f);
+static_assert(pow2_ceil(0.25f) == 0.25f);
+static_assert(pow2_ceil(0.3f) == 0.5f);
 
 // The nearest FP8 E4M3 value, with ties to the even code. x must be in [-448, 448].
 float round_to_e4m3(float x) noexcept;

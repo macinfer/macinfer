@@ -261,43 +261,49 @@ kernel void v4_route(device const float* logits [[buffer(0)]],
     threadgroup int chosen[kV4RouterMaxK];
     threadgroup float best_values[kV4RouterThreads / 32];
     threadgroup int best_ids[kV4RouterThreads / 32];
-    device const float* l = logits + ulong(t) * p.experts;
-    const bool mine = tid < p.experts;
+    const uint num_experts = MACINFER_CONST_OR(kV4FcNumExperts, p.experts);
+    const uint k = MACINFER_CONST_OR(kV4FcExpertsK, p.k);
+    const uint score_fn = MACINFER_CONST_OR(kV4FcScoreFn, p.score_function);
+    const bool is_hash = MACINFER_CONST_OR(kV4FcRouteHash, p.hash != 0);
+    const bool has_bias = MACINFER_CONST_OR(kV4FcRouteHasBias, p.has_bias != 0);
+    const bool has_bonus = MACINFER_CONST_OR(kV4FcRouteHasBonus, p.has_bonus != 0);
+    device const float* l = logits + ulong(t) * num_experts;
+    const bool mine = tid < num_experts;
 
-    if (p.score_function == 0) {
+    if (score_fn == 0) {
         // The softmax over the experts. Thread 0 adds in the CPU's order.
         if (tid == 0) {
             float best = l[0];
-            for (uint e = 1; e < p.experts; ++e) {
+            for (uint e = 1; e < num_experts; ++e) {
                 best = metal::max(best, l[e]);
             }
             float sum = 0.0f;
-            for (uint e = 0; e < p.experts; ++e) {
+            for (uint e = 0; e < num_experts; ++e) {
                 scores[e] = metal::precise::exp(l[e] - best);
                 sum += scores[e];
             }
-            for (uint e = 0; e < p.experts; ++e) {
+            for (uint e = 0; e < num_experts; ++e) {
                 scores[e] /= sum;
             }
         }
     } else if (mine) {
         const float x = l[tid];
         // softplus with torch's threshold: above 20 it returns x.
-        scores[tid] = p.score_function == 1
+        scores[tid] = score_fn == 1
                           ? v4_sigmoid(x)
                           : metal::precise::sqrt(x > 20.0f ? x : v4_log1p(metal::precise::exp(x)));
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     if (mine) {
-        biased[tid] = scores[tid] + (p.has_bias != 0 ? bias[tid] : 0.0f) +
-                      (p.has_bonus != 0 ? bonus[tid] : 0.0f);
+        biased[tid] = scores[tid] + (has_bias ? bias[tid] : 0.0f) +
+                      (has_bonus ? bonus[tid] : 0.0f);
     }
-    if (p.hash != 0 && tid < p.k) {
-        chosen[tid] = int(tid2eid[ulong(token_ids[t]) * p.k + tid]);
+    if (is_hash && tid < k) {
+        chosen[tid] = int(tid2eid[ulong(token_ids[t]) * k + tid]);
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-    for (uint r = 0; p.hash == 0 && r < p.k; ++r) {
+    for (uint r = 0; !is_hash && r < k; ++r) {
         bool taken = !mine;
         for (uint s = 0; s < r; ++s) {
             taken = taken || chosen[s] == int(tid);
@@ -330,17 +336,17 @@ kernel void v4_route(device const float* logits [[buffer(0)]],
     if (tid == 0) {
         float w[kV4RouterMaxK];
         float sum = 0.0f;
-        for (uint r = 0; r < p.k; ++r) {
+        for (uint r = 0; r < k; ++r) {
             w[r] = scores[chosen[r]];
             sum += w[r];
         }
-        for (uint r = 0; r < p.k; ++r) {
+        for (uint r = 0; r < k; ++r) {
             float value = w[r];
-            if (p.score_function != 0) {
+            if (score_fn != 0) {
                 value /= sum;
             }
-            ids[t * p.k + r] = chosen[r];
-            weights[t * p.k + r] = value * p.route_scale;
+            ids[t * k + r] = chosen[r];
+            weights[t * k + r] = value * p.route_scale;
         }
     }
 }
@@ -352,19 +358,21 @@ kernel void v4_swiglu(device const float* gate_up [[buffer(0)]],
                       device float* h [[buffer(2)]],
                       constant V4SwigluParams& p [[buffer(3)]],
                       uint i [[thread_position_in_grid]]) {
-    const uint row = i / p.inter;
+    const uint inter = MACINFER_CONST_OR(kV4FcInter, p.inter);
+    const bool has_weights = MACINFER_CONST_OR(kV4FcSwigluHasWeights, p.has_weights != 0);
+    const uint row = i / inter;
     if (row >= p.rows) {
         return;
     }
-    const uint c = i % p.inter;
-    float g = gate_up[ulong(row) * 2 * p.inter + c];
-    float u = gate_up[ulong(row) * 2 * p.inter + p.inter + c];
+    const uint c = i % inter;
+    float g = gate_up[ulong(row) * 2 * inter + c];
+    float u = gate_up[ulong(row) * 2 * inter + inter + c];
     if (p.limit > 0.0f) {
         u = metal::clamp(u, -p.limit, p.limit);
         g = metal::min(g, p.limit);
     }
     float value = g / (1.0f + metal::precise::exp(-g)) * u;
-    if (p.has_weights != 0) {
+    if (has_weights) {
         value = weights[row] * value;
     }
     h[i] = value;
@@ -378,14 +386,16 @@ kernel void v4_expert_sum(device const int* ids [[buffer(0)]],
                           device float* out [[buffer(3)]],
                           constant V4ExpertSumParams& p [[buffer(4)]],
                           uint d [[thread_position_in_grid]]) {
-    if (d >= p.hidden) {
+    const uint hidden = MACINFER_CONST_OR(kV4FcHidden, p.hidden);
+    const uint k = MACINFER_CONST_OR(kV4FcExpertsK, p.k);
+    if (d >= hidden) {
         return;
     }
     uint order[kV4RouterMaxK];
-    for (uint r = 0; r < p.k; ++r) {
+    for (uint r = 0; r < k; ++r) {
         order[r] = r;
     }
-    for (uint a = 1; a < p.k; ++a) {
+    for (uint a = 1; a < k; ++a) {
         for (uint b = a; b > 0 && ids[order[b - 1]] > ids[order[b]]; --b) {
             const uint swap = order[b];
             order[b] = order[b - 1];
@@ -393,8 +403,8 @@ kernel void v4_expert_sum(device const int* ids [[buffer(0)]],
         }
     }
     float sum = 0.0f;
-    for (uint r = 0; r < p.k; ++r) {
-        sum += routed[ulong(order[r]) * p.hidden + d];
+    for (uint r = 0; r < k; ++r) {
+        sum += routed[ulong(order[r]) * hidden + d];
     }
     out[d] = sum + shared[d];
 }

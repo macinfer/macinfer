@@ -66,11 +66,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/flat_map.hpp"
 #include "core/safetensors.hpp"
 #include "experts/expert_store.hpp"
 #include "experts/memory_watch.hpp"
@@ -381,6 +381,14 @@ private:
     void dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
                   std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
                   std::size_t threads, std::string_view label = {});
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, std::size_t groups,
+                              std::size_t threads = 256, std::string_view label = {});
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                              std::size_t threads, std::string_view label = {});
     void encode_pass_attention(MTL4::ComputeCommandEncoder* encoder, int layer,
                                MTL::GPUAddress streams, std::uint32_t tokens);
     void encode_pass_compressor(MTL4::ComputeCommandEncoder* encoder, const CompressorGpu& c,
@@ -425,7 +433,8 @@ private:
     std::optional<metal::ParamArena> params_;
     NS::SharedPtr<MTL4::ArgumentTable> table_;
     std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
-    std::unordered_map<std::string, MTL::Buffer*> work_;
+    FlatMap<std::string, MTL::Buffer*> work_;
+    FlatMap<std::string, MTL::GPUAddress> work_addr_;
     std::vector<LayerGpu> layers_;
     std::unique_ptr<experts::ExpertStore> store_;
     std::optional<SafetensorsFile> fixed_;
@@ -465,7 +474,7 @@ private:
     std::uint32_t pass_expert_rows_ = 0; // the most rows of the experts' scratch of a pass
     // The pass that runs: its lent slots, its buffers' offsets in them, and its scratch rows.
     experts::SlotLoan pass_loan_;
-    std::unordered_map<std::string, std::uint64_t> pass_offsets_;
+    FlatMap<std::string, std::uint64_t> pass_offsets_;
     std::uint32_t pass_scratch_rows_ = 0;
     experts::TokenGroups pass_groups_; // the last pass hand-off's groups
     std::unique_ptr<experts::Prefetcher> prefetcher_;

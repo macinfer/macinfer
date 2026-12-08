@@ -67,6 +67,94 @@ std::size_t groups_of(std::size_t count, std::size_t size) {
     return (count + size - 1) / size;
 }
 
+// Shared Metal buffer paired with its cached GPU address to avoid repeated gpuAddress() calls.
+struct GpuBuf {
+    MTL::Buffer* buffer = nullptr;
+    Address address = 0;
+
+    GpuBuf() = default;
+    GpuBuf(MTL::Buffer* b) : buffer(b), address(b != nullptr ? b->gpuAddress() : 0) {}
+
+    operator MTL::Buffer*() const { return buffer; }
+    MTL::Buffer* operator->() const { return buffer; }
+    explicit operator bool() const { return buffer != nullptr; }
+};
+
+template <std::size_t N>
+consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& names,
+                                        std::string_view name) {
+    for (std::size_t i = 0; i < N; ++i) {
+        if (names[i] == name) {
+            return static_cast<std::uint8_t>(i);
+        }
+    }
+    throw "unknown compile-time name";
+}
+
+// Model-constant kernels resolved to flat array indices at compile time.
+constexpr std::array<std::string_view, 43> kKernelNames{{
+    "qwen4_add",
+    "qwen4_copy",
+    "qwen4_deltanet_pass",
+    "qwen4_deltanet_step",
+    "qwen4_expert_start_pass",
+    "qwen4_expert_sum_pass",
+    "qwen4_experts_down",
+    "qwen4_experts_gate_up",
+    "qwen4_gate_up_bf16",
+    "qwen4_gather_rows",
+    "qwen4_gather_rows_half",
+    "qwen4_group_key",
+    "qwen4_group_key_pass",
+    "qwen4_index_scores",
+    "qwen4_index_scores_pass",
+    "qwen4_inject",
+    "qwen4_inject_pass",
+    "qwen4_matmul_bf16",
+    "qwen4_matmul_bf16_f32",
+    "qwen4_matmul_fp8",
+    "qwen4_matmul_fp8_32",
+    "qwen4_matmul_fp8_f32",
+    "qwen4_matvec_fp8",
+    "qwen4_mix_down",
+    "qwen4_mix_up",
+    "qwen4_open_pass",
+    "qwen4_ple_gate",
+    "qwen4_ple_gate_pass",
+    "qwen4_rope",
+    "qwen4_rope_pass",
+    "qwen4_router",
+    "qwen4_router_pass",
+    "qwen4_silu_scale",
+    "qwen4_sparse_attention",
+    "qwen4_sparse_attention_pass",
+    "qwen4_split_query",
+    "qwen4_store_kv",
+    "qwen4_store_row",
+    "qwen4_stream_mix_pass",
+    "qwen4_swiglu",
+    "qwen4_to_half",
+    "qwen4_topk",
+    "qwen4_topk_pass",
+}};
+
+struct KernelId {
+    std::uint8_t index;
+    consteval KernelId(const char* name) : index(find_table_index(kKernelNames, name)) {}
+};
+
+// Prompt-pass scratch buffer names resolved to flat array indices at compile time.
+constexpr std::array<std::string_view, 31> kPassBufNames{{
+    "s",   "n",      "g",   "e",  "xh", "low", "inj_a", "inj_m", "x",    "c",  "d",
+    "ab",  "o",      "mo",  "rl", "gl", "ids", "wts",   "etok",  "erow", "sg", "su",
+    "sgl", "scores", "pos", "ng", "ex", "eg",  "eu",    "eh",    "ed",
+}};
+
+struct PassBufId {
+    std::uint8_t index;
+    consteval PassBufId(const char* name) : index(find_table_index(kPassBufNames, name)) {}
+};
+
 // A matrix in GPU memory, with its shape.
 struct GpuMatrix {
     Address address = 0;
@@ -88,24 +176,24 @@ struct GpuLayer {
     // Gated DeltaNet
     GpuMatrix in_qkv, in_z, in_b, in_a, out_proj;
     Address conv = 0, a_log = 0, dt_bias = 0, gnorm = 0;
-    MTL::Buffer* conv_state = nullptr;
-    MTL::Buffer* state = nullptr;
+    GpuBuf conv_state;
+    GpuBuf state;
     // Sparse attention
     GpuMatrix q, k, v, o, index_qk;
     Address q_norm = 0, k_norm = 0, iq_norm = 0, ik_norm = 0;
-    MTL::Buffer* keys = nullptr;
-    MTL::Buffer* values = nullptr;
-    MTL::Buffer* open = nullptr;
-    MTL::Buffer* group_keys = nullptr;
-    MTL::Buffer* scores = nullptr;
-    MTL::Buffer* positions = nullptr;
+    GpuBuf keys;
+    GpuBuf values;
+    GpuBuf open;
+    GpuBuf group_keys;
+    GpuBuf scores;
+    GpuBuf positions;
     // Experts
     GpuMatrix router, shared_gate, shared_up, shared_down, shared_expert_gate;
     // The n-gram layer
     bool has_ple = false;
     GpuMatrix ple_key, ple_value;
     Address ple_norm_key = 0, ple_norm_query = 0, ple_norm_conv = 0, ple_conv = 0;
-    MTL::Buffer* ple_state = nullptr;
+    GpuBuf ple_state;
 };
 
 // The place of each expert part inside a record of experts.bin.
@@ -120,6 +208,29 @@ struct GpuRunner::Impl {
     GpuRunnerOptions options;
     std::optional<metal::Device> device;
     std::optional<metal::PipelineCache> pipelines;
+    std::vector<metal::FunctionConstant> model_constants;
+    std::array<metal::FunctionConstant, 4> deltanet_conv_constants{};
+    std::array<metal::FunctionConstant, 4> ple_conv_constants{};
+    bool has_ple_conv_constants = false;
+    struct MatvecPipe {
+        std::uint32_t cols = 0;
+        bool wide = false;
+        MTL::ComputePipelineState* state = nullptr;
+    };
+    struct NormPipe {
+        std::uint32_t group = 0;
+        std::uint32_t weight_size = 0;
+        MTL::ComputePipelineState* state = nullptr;
+    };
+    std::array<MTL::ComputePipelineState*, kKernelNames.size()> kernel_pipes{};
+    std::vector<MatvecPipe> matvec_pipe_cache;
+    std::vector<NormPipe> norm_pipe_cache;
+    MTL::ComputePipelineState* deltanet_conv_pipe = nullptr;
+    MTL::ComputePipelineState* ple_conv_pipe = nullptr;
+    MTL::ComputePipelineState* deltanet_conv_pass_pipe = nullptr;
+    MTL::ComputePipelineState* deltanet_conv_state_pipe = nullptr;
+    MTL::ComputePipelineState* ple_conv_pass_pipe = nullptr;
+    MTL::ComputePipelineState* ple_conv_state_pipe = nullptr;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::CommandQueue> awake_queue; // the empty kernels of keep_gpu_awake
     std::optional<metal::ResidencySet> residency;
@@ -159,23 +270,23 @@ struct GpuRunner::Impl {
     int fail_after = -1;
 
     // Scratch values of one token.
-    MTL::Buffer* streams = nullptr;
-    MTL::Buffer* normed = nullptr;
-    MTL::Buffer* low = nullptr;
-    MTL::Buffer* mixed = nullptr;
-    MTL::Buffer* inject = nullptr;
-    MTL::Buffer* out = nullptr;
-    MTL::Buffer* attn_out = nullptr;
-    MTL::Buffer* experts_picked = nullptr;
-    MTL::Buffer* expert_weights = nullptr;
-    MTL::Buffer* guessed = nullptr; // the next layer's router on this layer's input
-    MTL::Buffer* guess_weights = nullptr;
-    MTL::Buffer* ngram = nullptr;
-    MTL::Buffer* logits = nullptr;
-    MTL::Buffer* inv_freq = nullptr;
-    MTL::Buffer* zeros = nullptr; // the arguments of the empty kernel
-    std::array<MTL::Buffer*, kScratch> scratch{};
-    std::array<MTL::Buffer*, 2> product_tables{};
+    GpuBuf streams;
+    GpuBuf normed;
+    GpuBuf low;
+    GpuBuf mixed;
+    GpuBuf inject;
+    GpuBuf out;
+    GpuBuf attn_out;
+    GpuBuf experts_picked;
+    GpuBuf expert_weights;
+    GpuBuf guessed; // the next layer's router on this layer's input
+    GpuBuf guess_weights;
+    GpuBuf ngram;
+    GpuBuf logits;
+    GpuBuf inv_freq;
+    GpuBuf zeros; // the arguments of the empty kernel
+    std::array<GpuBuf, kScratch> scratch{};
+    std::array<GpuBuf, 2> product_tables{};
 
     std::vector<std::int32_t> ple_context;
     std::vector<int> picked;
@@ -293,6 +404,7 @@ struct GpuRunner::Impl {
             return forward_error(made_pipelines);
         }
         pipelines.emplace(std::move(*made_pipelines));
+        init_function_constants();
         auto made_queue = metal::CommandQueue::create(*device, "qwen4");
         if (!made_queue) {
             return forward_error(made_queue);
@@ -404,7 +516,7 @@ struct GpuRunner::Impl {
         if (!list) {
             return forward_error(list);
         }
-        const Address z = zeros->gpuAddress();
+        const Address z = zeros.address;
         metal::dispatch(list->compute(), table.get(), pipeline("qwen4_add"), {z, z, z, z}, 1, 32);
         const std::uint64_t value = queue->submit(*list);
         if (!queue->wait(value, std::chrono::seconds(120))) {
@@ -503,12 +615,12 @@ struct GpuRunner::Impl {
              sz(c.experts_per_token * c.moe_intermediate_size), sz(c.moe_intermediate_size),
              sz(c.shared_intermediate_size), sz(c.num_experts),
              sz((c.index_heads + 1) * c.index_head_dim)});
-        const auto make = [&](MTL::Buffer*& to, std::size_t bytes, const char* label) -> Status {
+        const auto make = [&](GpuBuf& to, std::size_t bytes, const char* label) -> Status {
             auto made = new_buffer(bytes, label);
             if (!made) {
                 return forward_error(made);
             }
-            to = *made;
+            to = GpuBuf(*made);
             return {};
         };
         const std::size_t f = sizeof(float);
@@ -637,11 +749,108 @@ struct GpuRunner::Impl {
         return experts::read_expert_index(repack / "experts.json");
     }
 
+    void init_function_constants() {
+        using FC = metal::FunctionConstant;
+        const Qwen4Config& c = config;
+        const std::size_t hidden = sz(c.hidden_size);
+        const std::size_t inter = sz(c.moe_intermediate_size);
+        const std::uint32_t in_block_rows = u32(inter / groups_of(inter, 128));
+        const std::uint32_t in_block_cols = u32(hidden / groups_of(hidden, 128));
+        const std::uint32_t out_block_rows = u32(hidden / groups_of(hidden, 128));
+        const std::uint32_t out_block_cols = u32(inter / groups_of(inter, 128));
+
+        model_constants = {
+            FC::from_uint(MACINFER_QWEN4_FC_KEY_HEADS, u32(c.linear_key_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_VALUE_HEADS, u32(c.linear_value_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_KEY_DIM, u32(c.linear_key_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_VALUE_DIM, u32(c.linear_value_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_ATTN_HEADS, u32(c.num_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_KV_HEADS, u32(c.num_kv_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_HEAD_DIM, u32(c.head_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_ROTARY_DIM, u32(c.rotary_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_INDEX_HEADS, u32(c.index_heads)),
+            FC::from_uint(MACINFER_QWEN4_FC_INDEX_DIM, u32(c.index_head_dim)),
+            FC::from_uint(MACINFER_QWEN4_FC_COMPRESS_RATIO, u32(c.compress_ratio)),
+            FC::from_uint(MACINFER_QWEN4_FC_INDEX_PICK, u32(c.index_groups())),
+            FC::from_uint(MACINFER_QWEN4_FC_HIDDEN, u32(c.hidden_size)),
+            FC::from_uint(MACINFER_QWEN4_FC_INTER, u32(c.moe_intermediate_size)),
+            FC::from_uint(MACINFER_QWEN4_FC_EXPERTS_K, u32(c.experts_per_token)),
+            FC::from_uint(MACINFER_QWEN4_FC_NUM_EXPERTS, u32(c.num_experts)),
+            FC::from_bool(MACINFER_QWEN4_FC_NORM_TOPK, c.norm_topk_prob),
+            FC::from_uint(MACINFER_QWEN4_FC_IN_BLOCK_ROWS, in_block_rows),
+            FC::from_uint(MACINFER_QWEN4_FC_IN_BLOCK_COLS, in_block_cols),
+            FC::from_uint(MACINFER_QWEN4_FC_OUT_BLOCK_ROWS, out_block_rows),
+            FC::from_uint(MACINFER_QWEN4_FC_OUT_BLOCK_COLS, out_block_cols),
+            FC::from_uint(MACINFER_QWEN4_FC_STREAMS, u32(c.hc_count)),
+            FC::from_uint(MACINFER_QWEN4_FC_HC_RANK, u32(c.hc_lowrank)),
+            FC::from_uint(MACINFER_QWEN4_FC_SHARED_INTER, u32(c.shared_intermediate_size)),
+        };
+
+        deltanet_conv_constants = {
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_TAPS, u32(c.linear_conv_kernel)),
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_DILATION, 1u),
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_STATE_ROWS, u32(c.linear_conv_kernel - 1)),
+            FC::from_uint(MACINFER_QWEN4_FC_CONV_CHANNELS, u32(c.linear_conv_channels())),
+        };
+        if (c.ple_layer >= 0 && c.ple_conv_kernel > 1 && c.ngram_size > 0) {
+            ple_conv_constants = {
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_TAPS, u32(c.ple_conv_kernel)),
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_DILATION, u32(c.ngram_size)),
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_STATE_ROWS,
+                              u32((c.ple_conv_kernel - 1) * c.ngram_size)),
+                FC::from_uint(MACINFER_QWEN4_FC_CONV_CHANNELS, u32(c.stream_size())),
+            };
+            has_ple_conv_constants = true;
+        }
+    }
+
     // --- Encoding ----------------------------------------------------------------------
 
-    MTL::ComputePipelineState* pipeline(const char* name) {
-        auto found = pipelines->get(name);
+    MTL::ComputePipelineState* pipeline(KernelId id) {
+        if (MTL::ComputePipelineState* state = kernel_pipes[id.index]; state != nullptr) {
+            return state;
+        }
+        auto found = pipelines->get(kKernelNames[id.index], model_constants);
+        if (!found) {
+            return nullptr;
+        }
+        kernel_pipes[id.index] = *found;
+        return *found;
+    }
+    MTL::ComputePipelineState* pipeline(const char* name,
+                                        std::span<const metal::FunctionConstant> constants) {
+        auto found = pipelines->get(name, constants);
         return found ? *found : nullptr;
+    }
+    MTL::ComputePipelineState* matvec_pipeline(std::uint32_t cols, bool wide) {
+        for (const MatvecPipe& entry : matvec_pipe_cache) {
+            if (entry.cols == cols && entry.wide == wide) {
+                return entry.state;
+            }
+        }
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_MATVEC_COLS, cols)};
+        MTL::ComputePipelineState* state =
+            pipeline(wide ? "qwen4_matvec_bf16_wide" : "qwen4_matvec_bf16", fc);
+        if (state != nullptr) {
+            matvec_pipe_cache.push_back({.cols = cols, .wide = wide, .state = state});
+        }
+        return state;
+    }
+    MTL::ComputePipelineState* norm_pipeline(std::uint32_t group, std::uint32_t weight_size) {
+        for (const NormPipe& entry : norm_pipe_cache) {
+            if (entry.group == group && entry.weight_size == weight_size) {
+                return entry.state;
+            }
+        }
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_GROUP, group),
+            metal::FunctionConstant::from_uint(MACINFER_QWEN4_FC_NORM_WEIGHT_SIZE, weight_size)};
+        MTL::ComputePipelineState* state = pipeline("qwen4_rms_norm", fc);
+        if (state != nullptr) {
+            norm_pipe_cache.push_back({.group = group, .weight_size = weight_size, .state = state});
+        }
+        return state;
     }
     template <class T> Address param(const T& value) {
         auto address = params->push(value);
@@ -649,27 +858,38 @@ struct GpuRunner::Impl {
     }
     // A dispatch, then a barrier so that the next dispatch sees its output. With barrier =
     // false the next dispatch may run at the same time: for independent products of one input.
-    void step(Encoder* e, const char* name, std::initializer_list<Address> args, std::size_t groups,
+    void step(Encoder* e, KernelId id, std::initializer_list<Address> args, std::size_t groups,
               std::size_t threads, bool barrier = true) {
-        metal::dispatch(e, table.get(), pipeline(name), args, groups, threads);
+        metal::dispatch(e, table.get(), pipeline(id), args, groups, threads);
         if (barrier) {
             metal::barrier(e);
         }
     }
-    void elementwise(Encoder* e, const char* name, std::initializer_list<Address> args,
+    void elementwise(Encoder* e, KernelId id, std::initializer_list<Address> args,
                      std::size_t count) {
-        step(e, name, args, groups_of(count, kThreads), kThreads);
+        step(e, id, args, groups_of(count, kThreads), kThreads);
+    }
+    void elementwise_pipe(Encoder* e, MTL::ComputePipelineState* state,
+                          std::initializer_list<Address> args, std::size_t count) {
+        metal::dispatch(e, table.get(), state, args, groups_of(count, kThreads), kThreads);
+        metal::barrier(e);
+    }
+    MTL::ComputePipelineState* cached_pipe(MTL::ComputePipelineState*& slot, const char* name,
+                                           std::span<const metal::FunctionConstant> constants) {
+        if (slot == nullptr) {
+            slot = pipeline(name, constants);
+        }
+        return slot;
     }
     // Matrices with few rows take a threadgroup per row; the others a SIMD group per row.
     void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {
         const Qwen4MatvecParams p{.rows = u32(w.rows), .cols = u32(w.cols)};
-        if (w.rows < kWideRows) {
-            step(e, "qwen4_matvec_bf16_wide", {w.address, x, y, param(p)}, w.rows, kThreads,
-                 barrier);
-            return;
+        const bool wide = w.rows < kWideRows;
+        metal::dispatch(e, table.get(), matvec_pipeline(p.cols, wide), {w.address, x, y, param(p)},
+                        wide ? w.rows : groups_of(w.rows, kRowsPerGroup), kThreads);
+        if (barrier) {
+            metal::barrier(e);
         }
-        step(e, "qwen4_matvec_bf16", {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup),
-             kThreads, barrier);
     }
     void matvec8(Encoder* e, Address codes, Address scales, std::size_t rows, std::size_t cols,
                  Address x, Address y) {
@@ -690,15 +910,20 @@ struct GpuRunner::Impl {
                                    .rows = u32(rows),
                                    .weight_size = u32(weight_size),
                                    .eps = config.rms_norm_eps};
-        step(e, "qwen4_rms_norm", {x, w, y, param(p)}, rows, kThreads);
+        metal::dispatch(e, table.get(), norm_pipeline(p.group, p.weight_size), {x, w, y, param(p)},
+                        rows, kThreads);
+        metal::barrier(e);
     }
     void rope(Encoder* e, Address x, std::size_t heads, std::size_t head_dim, std::uint32_t at) {
         const Qwen4RopeParams p{.heads = u32(heads),
                                 .head_dim = u32(head_dim),
                                 .rotary_dim = u32(config.rotary_dim),
                                 .position = at};
-        elementwise(e, "qwen4_rope", {x, inv_freq->gpuAddress(), param(p)},
+        elementwise(e, "qwen4_rope", {x, inv_freq.address, param(p)},
                     heads * sz(config.rotary_dim) / 2);
+    }
+    static Address addr(const GpuBuf& b, std::size_t floats = 0) {
+        return b.address + floats * sizeof(float);
     }
     static Address addr(MTL::Buffer* b, std::size_t floats = 0) {
         return b->gpuAddress() + floats * sizeof(float);
@@ -726,7 +951,7 @@ struct GpuRunner::Impl {
         step(e, "qwen4_mix_up", {r.up.address, addr(low), addr(normed), addr(mixed), param(u)},
              groups_of(hidden, kRowsPerGroup), kThreads);
     }
-    void add_block(Encoder* e, MTL::Buffer* block_out) {
+    void add_block(Encoder* e, const GpuBuf& block_out) {
         const std::size_t hidden = sz(config.hidden_size);
         const std::size_t hc = sz(config.hc_count);
         const Qwen4InjectParams p{.hidden = u32(hidden), .streams = u32(hc)};
@@ -755,9 +980,12 @@ struct GpuRunner::Impl {
                                  .state_rows = u32(rows),
                                  .head = u32(static_cast<std::size_t>(position) % rows),
                                  .pad = 0};
-        elementwise(e, "qwen4_conv_step",
-                    {addr(scratch[4]), addr(g.ple_state), g.ple_conv, addr(scratch[5]), param(cp)},
-                    width);
+        const auto conv_consts = has_ple_conv_constants
+                                     ? std::span<const metal::FunctionConstant>(ple_conv_constants)
+                                     : std::span<const metal::FunctionConstant>{};
+        elementwise_pipe(
+            e, cached_pipe(ple_conv_pipe, "qwen4_conv_step", conv_consts),
+            {addr(scratch[4]), addr(g.ple_state), g.ple_conv, addr(scratch[5]), param(cp)}, width);
         const Qwen4CountParams n{.count = u32(width), .pad = 0};
         elementwise(e, "qwen4_add",
                     {addr(scratch[3]), addr(scratch[5]), addr(scratch[3]), param(n)}, width);
@@ -779,9 +1007,9 @@ struct GpuRunner::Impl {
                                  .state_rows = u32(rows),
                                  .head = u32(static_cast<std::size_t>(position) % rows),
                                  .pad = 0};
-        elementwise(e, "qwen4_conv_step",
-                    {addr(scratch[0]), addr(g.conv_state), g.conv, addr(scratch[4]), param(cp)},
-                    channels);
+        elementwise_pipe(
+            e, cached_pipe(deltanet_conv_pipe, "qwen4_conv_step", deltanet_conv_constants),
+            {addr(scratch[0]), addr(g.conv_state), g.conv, addr(scratch[4]), param(cp)}, channels);
         const Qwen4DeltaNetParams dp{.key_heads = u32(c.linear_key_heads),
                                      .value_heads = u32(c.linear_value_heads),
                                      .key_dim = u32(c.linear_key_dim),
@@ -889,7 +1117,7 @@ struct GpuRunner::Impl {
     // and up, its down product and its gate, then all routed experts in two dispatches
     // (qwen4_experts_gate_up and qwen4_experts_down). The routed experts' parts come from the
     // product table, which the CPU fills before the GPU runs this.
-    void encode_experts(Encoder* e, const GpuLayer& g, MTL::Buffer* table_buffer) {
+    void encode_experts(Encoder* e, const GpuLayer& g, const GpuBuf& table_buffer) {
         const auto& c = config;
         const std::size_t hidden = sz(c.hidden_size);
         const std::size_t inter = sz(c.moe_intermediate_size);
@@ -908,12 +1136,12 @@ struct GpuRunner::Impl {
                                    .out_block_rows = u32(hidden / groups_of(hidden, 128)),
                                    .out_block_cols = u32(inter / groups_of(inter, 128))};
         step(e, "qwen4_experts_gate_up",
-             {addr(mixed), addr(scratch[1]), table_buffer->gpuAddress(), param(ep)},
+             {addr(mixed), addr(scratch[1]), table_buffer.address, param(ep)},
              count * groups_of(inter, kRowsPerGroup), kThreads);
         matvec(e, g.shared_down, addr(scratch[3]), addr(scratch[4]));
         step(e, "qwen4_experts_down",
              {addr(scratch[1]), addr(expert_weights), addr(scratch[4]), addr(scratch[5]), addr(out),
-              table_buffer->gpuAddress(), param(ep)},
+              table_buffer.address, param(ep)},
              groups_of(hidden, kRowsPerGroup), kThreads);
         add_block(e, out);
         mark(e, DecodePart::Experts);
@@ -986,7 +1214,7 @@ struct GpuRunner::Impl {
         if (!list) {
             return;
         }
-        const Address z = zeros->gpuAddress();
+        const Address z = zeros.address;
         metal::dispatch(list->compute(), table.get(), pipeline("qwen4_add"), {z, z, z, z}, 1, 32);
         awake_queue->submit(*list);
         ++profile.awake_pings;
@@ -1284,7 +1512,7 @@ struct GpuRunner::Impl {
     // take half inputs. So a pass matches decode to rounding, not bit for bit. With
     // prompt_float_inputs every product takes float inputs, for the tests.
 
-    std::map<std::string, std::uint64_t, std::less<>> pass_offsets;
+    std::array<std::uint64_t, kPassBufNames.size()> pass_offsets{};
     experts::SlotLoan loan{};
     std::uint32_t scratch_rows = 0; // the expert rows that one chunk's scratch holds
     std::uint32_t score_stride = 0; // the groups of a token's row of index scores
@@ -1296,11 +1524,9 @@ struct GpuRunner::Impl {
     // The most bytes of index scores of a pass: a long context makes passes shorter.
     static constexpr std::uint64_t kMostScoreBytes = std::uint64_t{256} << 20;
 
-    Address pass(std::string_view name) const {
-        return loan.gpu_address + pass_offsets.find(name)->second;
-    }
-    template <class T> T* pass_data(std::string_view name) const {
-        return reinterpret_cast<T*>(loan.data + pass_offsets.find(name)->second);
+    Address pass(PassBufId id) const { return loan.gpu_address + pass_offsets[id.index]; }
+    template <class T> T* pass_data(PassBufId id) const {
+        return reinterpret_cast<T*>(loan.data + pass_offsets[id.index]);
     }
     bool half_inputs() const { return !options.prompt_float_inputs; }
     std::size_t shared_inter() const { return layers[0].shared_gate.rows; }
@@ -1328,44 +1554,43 @@ struct GpuRunner::Impl {
         scratch_rows = u32(std::min(std::max<std::size_t>(most_rows, t), t * k));
         const std::size_t rows = scratch_rows;
         const auto f32 = [&](std::size_t values) { return t * values * 4; };
-        const std::vector<std::pair<std::string, std::size_t>> sizes{
-            {"s", f32(width)},
-            {"n", f32(big)},
-            {"g", f32(big)},
-            {"e", any_ple() ? f32(width) : 0},
-            {"xh", t * big * 2},
-            {"low", f32(sz(c.hc_lowrank))},
-            {"inj_a", f32(sz(c.hc_count))},
-            {"inj_m", f32(sz(c.hc_count))},
-            {"x", f32(hidden)},
-            {"c", f32(std::max(value_size, q_size))},
-            {"d", f32(std::max(value_size, 2 * kv_size + index_q + index_k))},
-            {"ab", f32(2 * sz(c.linear_value_heads))},
-            {"o", f32(hidden)},
-            {"mo", f32(hidden)},
-            {"rl", f32(sz(c.num_experts))},
-            {"gl", options.prefetch ? f32(sz(c.num_experts)) : 0},
-            {"ids", t * k * 4},
-            {"wts", t * k * 4},
-            {"etok", t * k * 4},
-            {"erow", t * k * 4},
-            {"sg", f32(shared_inter())},
-            {"su", f32(shared_inter())},
-            {"sgl", f32(1)},
-            {"scores", t * score_stride * 4},
-            {"pos", f32(sz(c.index_groups()) * ratio + ratio - 1)},
-            {"ng", any_ple() ? f32(sz(c.ple_embed_dim)) : 0},
-            {"ex", rows * hidden * 4},
-            {"eg", rows * inter * 4},
-            {"eu", rows * inter * 4},
-            {"eh", rows * inter * 4},
-            {"ed", rows * hidden * 4},
+        const std::array<std::size_t, kPassBufNames.size()> sizes{
+            f32(width),                                                 // s
+            f32(big),                                                   // n
+            f32(big),                                                   // g
+            any_ple() ? f32(width) : 0,                                 // e
+            t * big * 2,                                                // xh
+            f32(sz(c.hc_lowrank)),                                      // low
+            f32(sz(c.hc_count)),                                        // inj_a
+            f32(sz(c.hc_count)),                                        // inj_m
+            f32(hidden),                                                // x
+            f32(std::max(value_size, q_size)),                          // c
+            f32(std::max(value_size, 2 * kv_size + index_q + index_k)), // d
+            f32(2 * sz(c.linear_value_heads)),                          // ab
+            f32(hidden),                                                // o
+            f32(hidden),                                                // mo
+            f32(sz(c.num_experts)),                                     // rl
+            options.prefetch ? f32(sz(c.num_experts)) : 0,              // gl
+            t * k * 4,                                                  // ids
+            t * k * 4,                                                  // wts
+            t * k * 4,                                                  // etok
+            t * k * 4,                                                  // erow
+            f32(shared_inter()),                                        // sg
+            f32(shared_inter()),                                        // su
+            f32(1),                                                     // sgl
+            t * score_stride * 4,                                       // scores
+            f32(sz(c.index_groups()) * ratio + ratio - 1),              // pos
+            any_ple() ? f32(sz(c.ple_embed_dim)) : 0,                   // ng
+            rows * hidden * 4,                                          // ex
+            rows * inter * 4,                                           // eg
+            rows * inter * 4,                                           // eu
+            rows * inter * 4,                                           // eh
+            rows * hidden * 4,                                          // ed
         };
-        pass_offsets.clear();
         std::uint64_t at = 0;
-        for (const auto& [name, bytes] : sizes) {
-            pass_offsets.emplace(name, at);
-            at += (bytes + kPassAlign - 1) / kPassAlign * kPassAlign;
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+            pass_offsets[i] = at;
+            at += (sizes[i] + kPassAlign - 1) / kPassAlign * kPassAlign;
         }
         return at;
     }
@@ -1467,9 +1692,10 @@ struct GpuRunner::Impl {
                                   .x_stride = u32(cols),
                                   .y_stride = u32(y_stride),
                                   .pad = 0};
-        metal::dispatch(e, table.get(),
-                        pipeline(half ? "qwen4_matmul_bf16" : "qwen4_matmul_bf16_f32"),
-                        {x, w, y, param(p)}, tiles(tokens, rows), kMatmulThreads);
+        metal::dispatch(
+            e, table.get(),
+            pipeline(half ? KernelId("qwen4_matmul_bf16") : KernelId("qwen4_matmul_bf16_f32")),
+            {x, w, y, param(p)}, tiles(tokens, rows), kMatmulThreads);
     }
     void matmul(Encoder* e, const GpuMatrix& w, Address x, bool half, Address y,
                 std::uint32_t tokens) {
@@ -1486,9 +1712,10 @@ struct GpuRunner::Impl {
                                      .y_stride = u32(rows),
                                      .scale_cols = u32(groups_of(cols, MACINFER_QWEN4_FP8_BLOCK))};
         // The float kernel always steps 32 inputs; the half kernel 64 when the columns allow.
-        const char* kernel = !half_inputs()                            ? "qwen4_matmul_fp8_f32"
-                             : cols % MACINFER_QWEN4_MATMUL_BLOCK == 0 ? "qwen4_matmul_fp8"
-                                                                       : "qwen4_matmul_fp8_32";
+        const KernelId kernel = !half_inputs() ? KernelId("qwen4_matmul_fp8_f32")
+                                : cols % MACINFER_QWEN4_MATMUL_BLOCK == 0
+                                    ? KernelId("qwen4_matmul_fp8")
+                                    : KernelId("qwen4_matmul_fp8_32");
         metal::dispatch(e, table.get(), pipeline(kernel), {x, codes, scales, y, param(p)},
                         tiles(tokens, rows), kMatmulThreads);
     }
@@ -1511,23 +1738,25 @@ struct GpuRunner::Impl {
                                     .rotary_dim = u32(config.rotary_dim),
                                     .first = u32(static_cast<std::size_t>(position)),
                                     .pad = 0};
-        elementwise(e, "qwen4_rope_pass", {x, inv_freq->gpuAddress(), param(p)},
+        elementwise(e, "qwen4_rope_pass", {x, inv_freq.address, param(p)},
                     std::size_t{tokens} * heads * sz(config.rotary_dim) / 2);
     }
 
-    void conv_pass(Encoder* e, Address x, MTL::Buffer* ring, Address weight, Address result,
-                   std::uint32_t tokens, std::size_t channels, int taps, int dilation) {
+    void conv_pass(Encoder* e, Address x, const GpuBuf& ring, Address weight, Address result,
+                   std::uint32_t tokens, std::size_t channels, int taps, int dilation,
+                   MTL::ComputePipelineState*& pass_pipe, MTL::ComputePipelineState*& state_pipe,
+                   std::span<const metal::FunctionConstant> constants) {
         const Qwen4ConvPassParams p{.tokens = tokens,
                                     .channels = u32(channels),
                                     .taps = u32(taps),
                                     .dilation = u32(dilation),
                                     .state_rows = u32((taps - 1) * dilation),
                                     .first = u32(static_cast<std::size_t>(position))};
-        elementwise(e, "qwen4_conv_pass", {x, addr(ring), weight, result, param(p)},
-                    std::size_t{tokens} * channels);
+        elementwise_pipe(e, cached_pipe(pass_pipe, "qwen4_conv_pass", constants),
+                         {x, addr(ring), weight, result, param(p)}, std::size_t{tokens} * channels);
         // Every token read the ring: now the pass's last inputs go into it.
-        elementwise(e, "qwen4_conv_state_pass", {x, addr(ring), param(p)},
-                    std::size_t{tokens} * channels);
+        elementwise_pipe(e, cached_pipe(state_pipe, "qwen4_conv_state_pass", constants),
+                         {x, addr(ring), param(p)}, std::size_t{tokens} * channels);
     }
 
     // The gated residual for all tokens: the block input into x, the injection logits into
@@ -1585,8 +1814,11 @@ struct GpuRunner::Impl {
         step(e, "qwen4_ple_gate_pass", {pass("g"), pass("n"), pass("x"), pass("n"), param(gp)},
              rows, kThreads);
         norm(e, pass("n"), g.ple_norm_conv, pass("g"), hidden, rows, width);
+        const auto conv_consts = has_ple_conv_constants
+                                     ? std::span<const metal::FunctionConstant>(ple_conv_constants)
+                                     : std::span<const metal::FunctionConstant>{};
         conv_pass(e, pass("g"), g.ple_state, g.ple_conv, pass("e"), t, width, c.ple_conv_kernel,
-                  c.ngram_size);
+                  c.ngram_size, ple_conv_pass_pipe, ple_conv_state_pipe, conv_consts);
         const Qwen4CountParams n{.count = u32(std::size_t{t} * width), .pad = 0};
         elementwise(e, "qwen4_add", {pass("n"), pass("e"), pass("n"), param(n)},
                     std::size_t{t} * width);
@@ -1609,7 +1841,8 @@ struct GpuRunner::Impl {
         matmul(e, g.in_b, pass("x"), false, b, t);
         metal::barrier(e);
         conv_pass(e, pass("g"), g.conv_state, g.conv, pass("n"), t, sz(c.linear_conv_channels()),
-                  c.linear_conv_kernel, 1);
+                  c.linear_conv_kernel, 1, deltanet_conv_pass_pipe, deltanet_conv_state_pipe,
+                  deltanet_conv_constants);
         const Qwen4DeltaNetPassParams dp{.tokens = t,
                                          .key_heads = u32(c.linear_key_heads),
                                          .value_heads = u32(c.linear_value_heads),
@@ -1667,8 +1900,8 @@ struct GpuRunner::Impl {
         // each other, so they are one row of t * kv_size values at the pass's first position.
         const Qwen4StoreKvParams kp{.size = u32(std::size_t{t} * kv_size), .position = 0};
         elementwise(e, "qwen4_store_kv",
-                    {keys_in, values_in, g.keys->gpuAddress() + at * kv_size * 2,
-                     g.values->gpuAddress() + at * kv_size * 2, param(kp)},
+                    {keys_in, values_in, g.keys.address + at * kv_size * 2,
+                     g.values.address + at * kv_size * 2, param(kp)},
                     std::size_t{t} * kv_size);
         norm(e, index_q, g.iq_norm, index_q, idim, std::size_t{t} * iheads, idim);
         rope_pass(e, index_q, t, iheads, idim);
@@ -1821,8 +2054,9 @@ struct GpuRunner::Impl {
                                  .cols = u32(hidden),
                                  .src_stride = u32(hidden),
                                  .dst_stride = u32(hidden)};
-        elementwise(e, half_inputs() ? "qwen4_gather_rows_half" : "qwen4_gather_rows",
-                    {pass("x"), pass("etok") + row0 * 4, pass("ex"), param(gp)}, rows * hidden);
+        elementwise(
+            e, half_inputs() ? KernelId("qwen4_gather_rows_half") : KernelId("qwen4_gather_rows"),
+            {pass("x"), pass("etok") + row0 * 4, pass("ex"), param(gp)}, rows * hidden);
         const auto& o = layout.offsets;
         // The groups write separate rows, so their products need no barrier between them.
         for (std::size_t i = first; i < end; ++i) {

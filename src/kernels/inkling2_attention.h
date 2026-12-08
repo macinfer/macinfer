@@ -30,17 +30,23 @@ kernel void inkling2_attention(device const float* q [[buffer(0)]],
                                uint h [[threadgroup_position_in_grid]],
                                uint simdgroup [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
-    if (h >= p.heads) {
+    const uint heads = INKLING2_CONST_OR(kInkling2FcHeads, p.heads);
+    const uint kv_heads = INKLING2_CONST_OR(kInkling2FcKvHeads, p.kv_heads);
+    const uint head_dim = INKLING2_CONST_OR(kInkling2FcHeadDim, p.head_dim);
+    const uint rel_dim = INKLING2_CONST_OR(kInkling2FcRelDim, p.rel_dim);
+    const uint extent = INKLING2_CONST_OR(kInkling2FcExtent, p.extent);
+    const uint ring = INKLING2_CONST_OR(kInkling2FcRing, p.ring);
+    if (h >= heads) {
         return;
     }
-    const uint kv = h / (p.heads / p.kv_heads);
-    const uint row_size = p.kv_heads * p.head_dim;
+    const uint kv = h / (heads / kv_heads);
+    const uint row_size = kv_heads * head_dim;
     float query[kInkling2LaneValues];
     for (uint k = 0; k < kInkling2LaneValues; ++k) {
         const uint i = lane + 32 * k;
-        query[k] = i < p.head_dim ? q[h * p.head_dim + i] : 0.0f;
+        query[k] = i < head_dim ? q[h * head_dim + i] : 0.0f;
     }
-    const float rel_value = lane < p.rel_dim ? rel[h * p.rel_dim + lane] : 0.0f;
+    const float rel_value = lane < rel_dim ? rel[h * rel_dim + lane] : 0.0f;
 
     float top = -FLT_MAX;
     float total = 0.0f;
@@ -48,22 +54,22 @@ kernel void inkling2_attention(device const float* q [[buffer(0)]],
     const uint first = p.position + 1 - p.count;
     for (uint j = simdgroup; j < p.count; j += kInkling2SimdGroups) {
         const uint position = first + j;
-        const ulong row = p.ring > 0 ? position % p.ring : position;
-        device const bfloat* key = keys + row * row_size + kv * p.head_dim;
-        device const bfloat* value = values + row * row_size + kv * p.head_dim;
+        const ulong row = ring > 0 ? position % ring : position;
+        device const bfloat* key = keys + row * row_size + kv * head_dim;
+        device const bfloat* value = values + row * row_size + kv * head_dim;
         float dot = 0.0f;
         for (uint k = 0; k < kInkling2LaneValues; ++k) {
             const uint i = lane + 32 * k;
-            if (i < p.head_dim) {
+            if (i < head_dim) {
                 dot += query[k] * float(key[i]);
             }
         }
         dot = metal::simd_sum(dot);
         const uint distance = p.position - position;
         float bias = 0.0f;
-        if (distance < p.extent) {
-            bias = metal::simd_sum(lane < p.rel_dim
-                                       ? rel_value * rel_proj[lane * p.extent + distance]
+        if (distance < extent) {
+            bias = metal::simd_sum(lane < rel_dim
+                                       ? rel_value * rel_proj[lane * extent + distance]
                                        : 0.0f);
         }
         const float score = dot * p.scaling + bias;
@@ -73,7 +79,7 @@ kernel void inkling2_attention(device const float* q [[buffer(0)]],
         total = total * keep + weight;
         for (uint k = 0; k < kInkling2LaneValues; ++k) {
             const uint i = lane + 32 * k;
-            acc[k] = acc[k] * keep + (i < p.head_dim ? weight * float(value[i]) : 0.0f);
+            acc[k] = acc[k] * keep + (i < head_dim ? weight * float(value[i]) : 0.0f);
         }
         top = new_top;
     }
@@ -87,7 +93,7 @@ kernel void inkling2_attention(device const float* q [[buffer(0)]],
     }
     for (uint k = 0; k < kInkling2LaneValues; ++k) {
         const uint i = lane + 32 * k;
-        if (i < p.head_dim) {
+        if (i < head_dim) {
             sums[simdgroup][i] = acc[k];
         }
     }
@@ -110,12 +116,12 @@ kernel void inkling2_attention(device const float* q [[buffer(0)]],
     }
     for (uint k = 0; k < kInkling2LaneValues; ++k) {
         const uint i = lane + 32 * k;
-        if (i < p.head_dim) {
+        if (i < head_dim) {
             float mixed = 0.0f;
             for (uint g = 0; g < kInkling2SimdGroups; ++g) {
                 mixed += sums[g][i] * factors[g];
             }
-            const uint at = h * p.head_dim + i;
+            const uint at = h * head_dim + i;
             out[at] = mixed / sum * inkling2_sigmoid(gate[at]);
         }
     }

@@ -21,6 +21,18 @@
 // SIMD group, 8 SIMD groups of 32 threads.
 #define MACINFER_INKLING2_ROWS_PER_GROUP 8
 
+// Function constant indices for Metal pipeline specialization.
+// Inkling-2 uses the 250..289 range inside engine.metallib.
+#define MACINFER_INKLING2_FC_HEADS 250
+#define MACINFER_INKLING2_FC_KV_HEADS 251
+#define MACINFER_INKLING2_FC_REL_DIM 252
+#define MACINFER_INKLING2_FC_EXTENT 253
+#define MACINFER_INKLING2_FC_RING 254
+#define MACINFER_INKLING2_FC_HIDDEN 255
+#define MACINFER_INKLING2_FC_NORM_NO_WEIGHT 256
+#define MACINFER_INKLING2_FC_EXPERTS_K 257
+#define MACINFER_INKLING2_FC_HEAD_DIM 258
+
 MACINFER_KERNEL_NAMESPACE_BEGIN
 
 // out[i] = x[i] for count values, or out[i] = a[i] + b[i].

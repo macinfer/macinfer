@@ -99,27 +99,22 @@ void dot_bf16_count(std::size_t count, const std::uint16_t* w, const float* x, s
 // 1.5 instructions for four values, where the int8 path before (a lookup, two widenings
 // and an int-to-float conversion) took 3.5.
 struct Fp4Tables {
-    std::array<std::uint8_t, 16> byte2{}; // byte 2 of each code's float32
-    std::array<std::uint8_t, 16> byte3{}; // byte 3: the sign and most of the exponent
-    std::array<float, 256> scale{};       // E8M0 byte s: 2^(s - 127), NaN for 0xFF
+    alignas(16) std::array<std::uint8_t, 16> byte2{}; // byte 2 of each code's float32
+    alignas(16) std::array<std::uint8_t, 16> byte3{}; // byte 3: the sign and most of the exponent
 };
 
-// Built from the core decoders, which the quant tests check against ml_dtypes.
-const Fp4Tables& fp4_tables() {
-    static const Fp4Tables tables = [] {
-        Fp4Tables t;
-        for (std::uint8_t code = 0; code < 16; ++code) {
-            const auto bits = std::bit_cast<std::uint32_t>(fp4_e2m1_to_float(code));
-            t.byte2[code] = static_cast<std::uint8_t>(bits >> 16);
-            t.byte3[code] = static_cast<std::uint8_t>(bits >> 24);
-        }
-        for (int s = 0; s < 256; ++s) {
-            t.scale[static_cast<std::size_t>(s)] = e8m0_to_float(static_cast<std::uint8_t>(s));
-        }
-        return t;
-    }();
-    return tables;
+// Built at compile time from the core decoders, which the quant tests check against ml_dtypes.
+consteval Fp4Tables make_fp4_tables() {
+    Fp4Tables t;
+    for (std::uint8_t code = 0; code < 16; ++code) {
+        const auto bits = std::bit_cast<std::uint32_t>(fp4_e2m1_to_float(code));
+        t.byte2[code] = static_cast<std::uint8_t>(bits >> 16U);
+        t.byte3[code] = static_cast<std::uint8_t>(bits >> 24U);
+    }
+    return t;
 }
+
+constexpr Fp4Tables kFp4Tables = make_fp4_tables();
 
 // Indices for the second lookup, whose table is {byte 2 of 16 values, byte 3 of the same}.
 // Lane k of float32 vector j takes value 4j + k: index 4j + k gives its byte 2, and
@@ -151,9 +146,8 @@ void split_even_odd(const float* x, std::size_t cols, float* out) {
 template <std::size_t Rows>
 void dot_mxfp4_rows(const std::uint8_t* blocks, const std::uint8_t* scales, std::size_t groups,
                     const float* x_split, float* out) {
-    const Fp4Tables& tables = fp4_tables();
-    const uint8x16_t byte2 = vld1q_u8(tables.byte2.data());
-    const uint8x16_t byte3 = vld1q_u8(tables.byte3.data());
+    const uint8x16_t byte2 = vld1q_u8(kFp4Tables.byte2.data());
+    const uint8x16_t byte3 = vld1q_u8(kFp4Tables.byte3.data());
     const std::array<uint8x16_t, 4> spread = {vld1q_u8(kSpread[0]), vld1q_u8(kSpread[1]),
                                               vld1q_u8(kSpread[2]), vld1q_u8(kSpread[3])};
     const uint8x16_t low_mask = vdupq_n_u8(0x0F);
@@ -184,7 +178,7 @@ void dot_mxfp4_rows(const std::uint8_t* blocks, const std::uint8_t* scales, std:
                                  xv[4 * h + 3]);
             }
             total[r] =
-                vfmaq_n_f32(total[r], vaddq_f32(sum0, sum1), tables.scale[scales[r * groups + g]]);
+                vfmaq_n_f32(total[r], vaddq_f32(sum0, sum1), kE8M0Table[scales[r * groups + g]]);
         }
     }
     for (std::size_t r = 0; r < Rows; ++r) {
@@ -200,9 +194,8 @@ void dot_mxfp4_rows(const std::uint8_t* blocks, const std::uint8_t* scales, std:
 template <std::size_t T>
 void dot_mxfp4_tokens(const std::uint8_t* blocks, const std::uint8_t* scales, std::size_t groups,
                       const float* x_split, std::size_t x_stride, float* out) {
-    const Fp4Tables& tables = fp4_tables();
-    const uint8x16_t byte2 = vld1q_u8(tables.byte2.data());
-    const uint8x16_t byte3 = vld1q_u8(tables.byte3.data());
+    const uint8x16_t byte2 = vld1q_u8(kFp4Tables.byte2.data());
+    const uint8x16_t byte3 = vld1q_u8(kFp4Tables.byte3.data());
     const std::array<uint8x16_t, 4> spread = {vld1q_u8(kSpread[0]), vld1q_u8(kSpread[1]),
                                               vld1q_u8(kSpread[2]), vld1q_u8(kSpread[3])};
     const uint8x16_t low_mask = vdupq_n_u8(0x0F);
@@ -221,7 +214,7 @@ void dot_mxfp4_tokens(const std::uint8_t* blocks, const std::uint8_t* scales, st
                 w[4 * h + j] = vreinterpretq_f32_u8(vqtbl2q_u8(parts, spread[j]));
             }
         }
-        const float scale = tables.scale[scales[g]];
+        const float scale = kE8M0Table[scales[g]];
         for (std::size_t t = 0; t < T; ++t) {
             const float* xt = x_split + t * x_stride + g * 32;
             float32x4_t sum0 = vdupq_n_f32(0);
@@ -317,17 +310,30 @@ void matmul_bf16(std::span<const Bf16Product> products, std::size_t cols, std::s
             const std::size_t stop = std::min(end, starts[p + 1]);
             // Token groups outside, rows inside: the x of 4 tokens stays in the L1 cache
             // while the range's weight rows pass, and the range's rows stay in L2.
-            for (std::size_t t0 = 0; t0 < tokens; t0 += 4) {
-                const std::size_t count = std::min<std::size_t>(4, tokens - t0);
-                const float* x = product.x.data() + t0 * cols;
-                for (std::size_t r = begin - starts[p]; r < stop - starts[p]; ++r) {
-                    std::array<float, 4> sums{};
-                    dot_bf16_count(count, product.w + r * cols, x, cols, cols, sums.data());
-                    for (std::size_t i = 0; i < count; ++i) {
-                        product.y[(t0 + i) * rows + r] =
-                            product.bias.empty() ? sums[i] : sums[i] + bf16(product.bias[r]);
+            const auto run_bf16 = [&]<bool HasBias>() {
+                for (std::size_t t0 = 0; t0 < tokens; t0 += 4) {
+                    const std::size_t count = std::min<std::size_t>(4, tokens - t0);
+                    const float* x = product.x.data() + t0 * cols;
+                    for (std::size_t r = begin - starts[p]; r < stop - starts[p]; ++r) {
+                        std::array<float, 4> sums{};
+                        dot_bf16_count(count, product.w + r * cols, x, cols, cols, sums.data());
+                        if constexpr (HasBias) {
+                            const float b = bf16(product.bias[r]);
+                            for (std::size_t i = 0; i < count; ++i) {
+                                product.y[(t0 + i) * rows + r] = sums[i] + b;
+                            }
+                        } else {
+                            for (std::size_t i = 0; i < count; ++i) {
+                                product.y[(t0 + i) * rows + r] = sums[i];
+                            }
+                        }
                     }
                 }
+            };
+            if (product.bias.empty()) {
+                run_bf16.template operator()<false>();
+            } else {
+                run_bf16.template operator()<true>();
             }
             begin = stop;
         }
@@ -381,12 +387,17 @@ void matmul_mxfp4(std::span<const Mxfp4Tokens> products, std::size_t rows, std::
     const std::size_t* starts = first.data();
 
     // Rows first_row..last_row of one product, for all its tokens.
-    auto run_rows = [&](std::size_t p, std::size_t first_row, std::size_t last_row) {
+    auto run_rows_impl = [&]<bool HasBias>(std::size_t p, std::size_t first_row,
+                                           std::size_t last_row) {
         const Mxfp4Tokens& product = products[p];
         const float* xs = split + starts[p] * cols;
         const std::size_t tokens = product.x.size();
         auto store = [&](std::size_t t, std::size_t r, float value) {
-            product.y[t][r] = product.bias.empty() ? value : value + bf16(product.bias[r]);
+            if constexpr (HasBias) {
+                product.y[t][r] = value + bf16(product.bias[r]);
+            } else {
+                product.y[t][r] = value;
+            }
         };
         if (tokens == 1) {
             // Pairs of rows share each load of x, then an odd last row alone (ADR-007).
@@ -415,10 +426,24 @@ void matmul_mxfp4(std::span<const Mxfp4Tokens> products, std::size_t rows, std::
                 dot_mxfp4_count(count, product.blocks + r * groups * 16,
                                 product.scales + r * groups, groups, xs + t0 * cols, cols,
                                 sums.data());
-                for (std::size_t i = 0; i < count; ++i) {
-                    store(t0 + i, r, sums[i]);
+                if constexpr (HasBias) {
+                    const float b = bf16(product.bias[r]);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        product.y[t0 + i][r] = sums[i] + b;
+                    }
+                } else {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        product.y[t0 + i][r] = sums[i];
+                    }
                 }
             }
+        }
+    };
+    auto run_rows = [&](std::size_t p, std::size_t first_row, std::size_t last_row) {
+        if (products[p].bias.empty()) {
+            run_rows_impl.template operator()<false>(p, first_row, last_row);
+        } else {
+            run_rows_impl.template operator()<true>(p, first_row, last_row);
         }
     };
     // One index space over the rows of all products: index i is row i % rows of product

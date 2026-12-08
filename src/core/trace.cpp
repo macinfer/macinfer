@@ -74,24 +74,6 @@ void end_signpost(Phase phase, os_signpost_id_t id) {
 
 } // namespace
 
-std::string_view phase_name(Phase phase) {
-    switch (phase) {
-    case Phase::Tokenize:
-        return "tokenize";
-    case Phase::Sample:
-        return "sample";
-    case Phase::CachePolicy:
-        return "cache_policy";
-    case Phase::ExpertWait:
-        return "expert_wait";
-    case Phase::Prefetch:
-        return "prefetch";
-    case Phase::Encode:
-        return "encode";
-    }
-    return "?";
-}
-
 Interval::Interval(Phase phase) : phase_(phase), start_(std::chrono::steady_clock::now()) {
     if (os_signpost_enabled(points_of_interest())) {
         signpost_id_ = os_signpost_id_generate(points_of_interest());

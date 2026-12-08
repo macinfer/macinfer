@@ -16,14 +16,16 @@ kernel void kv_write(device const float* k [[buffer(0)]],
                      device float* values [[buffer(3)]],
                      constant KvWriteParams& p [[buffer(4)]],
                      uint i [[thread_position_in_grid]]) {
-    const uint t = i / p.row_floats;
+    const uint row_floats = MACINFER_CONST_OR(kGptOssFcKvRowFloats, p.row_floats);
+    const ulong capacity = kGptOssFcCapacity_defined ? ulong(kGptOssFcCapacity) : p.capacity;
+    const uint t = i / row_floats;
     if (t >= p.tokens) {
         return;
     }
-    const uint c = i % p.row_floats;
-    const ulong row = (p.start_position + t) % p.capacity;
-    keys[row * p.row_floats + c] = k[i];
-    values[row * p.row_floats + c] = v[i];
+    const uint c = i % row_floats;
+    const ulong row = (p.start_position + t) % capacity;
+    keys[row * row_floats + c] = k[i];
+    values[row * row_floats + c] = v[i];
 }
 
 constant constexpr uint kAttentionSimdGroups = 8;
@@ -52,19 +54,23 @@ kernel void attention(device const float* q [[buffer(0)]],
                       uint group [[threadgroup_position_in_grid]],
                       uint simdgroup [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
-    const uint head = group % p.heads;
-    const uint t = group / p.heads;
+    const uint heads = MACINFER_CONST_OR(kGptOssFcHeads, p.heads);
+    const uint kv_heads = MACINFER_CONST_OR(kGptOssFcKvHeads, p.kv_heads);
+    const uint head_dim = MACINFER_CONST_OR(kGptOssFcHeadDim, p.head_dim);
+    const ulong capacity = kGptOssFcCapacity_defined ? ulong(kGptOssFcCapacity) : p.capacity;
+    const ulong window = kGptOssFcWindow_defined ? ulong(kGptOssFcWindow) : p.window;
+    const uint head = group % heads;
+    const uint t = group / heads;
     if (t >= p.tokens) {
         return; // the whole threadgroup leaves before the barrier below
     }
     const ulong position = p.start_position + t;
-    const ulong first =
-        p.window == 0 || position + 1 <= p.window ? 0 : position + 1 - p.window;
-    const uint dims = p.head_dim / 32; // per lane
-    const uint row_floats = p.kv_heads * p.head_dim;
-    const uint kv_head = head / (p.heads / p.kv_heads);
+    const ulong first = window == 0 || position + 1 <= window ? 0 : position + 1 - window;
+    const uint dims = head_dim / 32; // per lane
+    const uint row_floats = kv_heads * head_dim;
+    const uint kv_head = head / (heads / kv_heads);
 
-    device const float* qh = q + (ulong(t) * p.heads + head) * p.head_dim;
+    device const float* qh = q + (ulong(t) * heads + head) * head_dim;
     float qv[kAttentionMaxDim / 32];
     float acc[kAttentionMaxDim / 32];
     for (uint d = 0; d < dims; ++d) {
@@ -74,7 +80,7 @@ kernel void attention(device const float* q [[buffer(0)]],
     float m = -INFINITY;
     float l = 0.0f;
     for (ulong pos = first + simdgroup; pos <= position; pos += kAttentionSimdGroups) {
-        const ulong offset = pos % p.capacity * row_floats + kv_head * p.head_dim;
+        const ulong offset = pos % capacity * row_floats + kv_head * head_dim;
         float dot = 0.0f;
         for (uint d = 0; d < dims; ++d) {
             dot += qv[d] * keys[offset + lane + 32 * d];
@@ -122,7 +128,7 @@ kernel void attention(device const float* q [[buffer(0)]],
             result[d] += group_acc[g][lane + 32 * d] * factor;
         }
     }
-    device float* oh = out + (ulong(t) * p.heads + head) * p.head_dim;
+    device float* oh = out + (ulong(t) * heads + head) * head_dim;
     for (uint d = 0; d < dims; ++d) {
         oh[lane + 32 * d] = result[d] / total;
     }

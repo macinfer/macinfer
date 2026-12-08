@@ -11,6 +11,52 @@ constant constexpr uint kQwen4Threads = MACINFER_QWEN4_THREADS;
 constant constexpr uint kQwen4SimdGroups = kQwen4Threads / 32;
 constant constexpr uint kQwen4RowsPerGroup = MACINFER_QWEN4_ROWS_PER_GROUP;
 
+// Compile-time specialization constants bound when pipelines compile for a loaded model.
+// When a test builds a pipeline without constants, is_function_constant_defined() is false
+// and each kernel falls back to its runtime parameter struct.
+#define QWEN4_FC_UINT(name, idx)                                                                   \
+    constant uint name [[function_constant(idx)]];                                                 \
+    constant bool name##_defined = is_function_constant_defined(name)
+
+#define QWEN4_FC_BOOL(name, idx)                                                                   \
+    constant bool name [[function_constant(idx)]];                                                 \
+    constant bool name##_defined = is_function_constant_defined(name)
+
+#define QWEN4_CONST_OR(fc, fallback) ((fc##_defined) ? (fc) : (fallback))
+
+QWEN4_FC_UINT(kQwen4FcKeyHeads, MACINFER_QWEN4_FC_KEY_HEADS);
+QWEN4_FC_UINT(kQwen4FcValueHeads, MACINFER_QWEN4_FC_VALUE_HEADS);
+QWEN4_FC_UINT(kQwen4FcKeyDim, MACINFER_QWEN4_FC_KEY_DIM);
+QWEN4_FC_UINT(kQwen4FcValueDim, MACINFER_QWEN4_FC_VALUE_DIM);
+QWEN4_FC_UINT(kQwen4FcAttnHeads, MACINFER_QWEN4_FC_ATTN_HEADS);
+QWEN4_FC_UINT(kQwen4FcKvHeads, MACINFER_QWEN4_FC_KV_HEADS);
+QWEN4_FC_UINT(kQwen4FcHeadDim, MACINFER_QWEN4_FC_HEAD_DIM);
+QWEN4_FC_UINT(kQwen4FcRotaryDim, MACINFER_QWEN4_FC_ROTARY_DIM);
+QWEN4_FC_UINT(kQwen4FcIndexHeads, MACINFER_QWEN4_FC_INDEX_HEADS);
+QWEN4_FC_UINT(kQwen4FcIndexDim, MACINFER_QWEN4_FC_INDEX_DIM);
+QWEN4_FC_UINT(kQwen4FcCompressRatio, MACINFER_QWEN4_FC_COMPRESS_RATIO);
+QWEN4_FC_UINT(kQwen4FcIndexPick, MACINFER_QWEN4_FC_INDEX_PICK);
+QWEN4_FC_UINT(kQwen4FcHidden, MACINFER_QWEN4_FC_HIDDEN);
+QWEN4_FC_UINT(kQwen4FcInter, MACINFER_QWEN4_FC_INTER);
+QWEN4_FC_UINT(kQwen4FcExpertsK, MACINFER_QWEN4_FC_EXPERTS_K);
+QWEN4_FC_UINT(kQwen4FcNumExperts, MACINFER_QWEN4_FC_NUM_EXPERTS);
+QWEN4_FC_BOOL(kQwen4FcNormTopk, MACINFER_QWEN4_FC_NORM_TOPK);
+QWEN4_FC_UINT(kQwen4FcInBlockRows, MACINFER_QWEN4_FC_IN_BLOCK_ROWS);
+QWEN4_FC_UINT(kQwen4FcInBlockCols, MACINFER_QWEN4_FC_IN_BLOCK_COLS);
+QWEN4_FC_UINT(kQwen4FcOutBlockRows, MACINFER_QWEN4_FC_OUT_BLOCK_ROWS);
+QWEN4_FC_UINT(kQwen4FcOutBlockCols, MACINFER_QWEN4_FC_OUT_BLOCK_COLS);
+QWEN4_FC_UINT(kQwen4FcStreams, MACINFER_QWEN4_FC_STREAMS);
+QWEN4_FC_UINT(kQwen4FcHcRank, MACINFER_QWEN4_FC_HC_RANK);
+QWEN4_FC_UINT(kQwen4FcConvTaps, MACINFER_QWEN4_FC_CONV_TAPS);
+QWEN4_FC_UINT(kQwen4FcConvDilation, MACINFER_QWEN4_FC_CONV_DILATION);
+QWEN4_FC_UINT(kQwen4FcConvStateRows, MACINFER_QWEN4_FC_CONV_STATE_ROWS);
+QWEN4_FC_UINT(kQwen4FcConvChannels, MACINFER_QWEN4_FC_CONV_CHANNELS);
+QWEN4_FC_UINT(kQwen4FcMatvecCols, MACINFER_QWEN4_FC_MATVEC_COLS);
+QWEN4_FC_UINT(kQwen4FcNormGroup, MACINFER_QWEN4_FC_NORM_GROUP);
+QWEN4_FC_UINT(kQwen4FcNormWeightSize, MACINFER_QWEN4_FC_NORM_WEIGHT_SIZE);
+QWEN4_FC_UINT(kQwen4FcSharedInter, MACINFER_QWEN4_FC_SHARED_INTER);
+QWEN4_FC_BOOL(kQwen4FcUseGate, MACINFER_QWEN4_FC_USE_GATE);
+
 inline float4 qwen4_bf16x4(ushort4 v) {
     return as_type<float4>(uint4(v) << 16);
 }

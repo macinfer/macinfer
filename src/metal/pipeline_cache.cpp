@@ -52,7 +52,13 @@ Result<PipelineCache> PipelineCache::from_library(const Device& device,
 }
 
 Result<MTL::ComputePipelineState*> PipelineCache::get(std::string_view function_name) {
-    if (const auto it = pipelines_.find(function_name); it != pipelines_.end()) {
+    return get(function_name, {});
+}
+
+Result<MTL::ComputePipelineState*> PipelineCache::get(std::string_view function_name,
+                                                      std::span<const FunctionConstant> constants) {
+    const CacheKeyView view{function_name, constants};
+    if (const auto it = pipelines_.find(view); it != pipelines_.end()) {
         return it->second.get();
     }
     const auto names = function_names();
@@ -64,8 +70,21 @@ Result<MTL::ComputePipelineState*> PipelineCache::get(std::string_view function_
     auto function = NS::TransferPtr(MTL4::LibraryFunctionDescriptor::alloc()->init());
     function->setLibrary(library_.get());
     function->setName(to_ns_string(function_name).get());
+
     auto descriptor = NS::TransferPtr(MTL4::ComputePipelineDescriptor::alloc()->init());
-    descriptor->setComputeFunctionDescriptor(function.get());
+    auto values = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
+    for (const FunctionConstant& c : constants) {
+        if (c.type == MTL::DataTypeBool) {
+            const bool flag = c.bits != 0;
+            values->setConstantValue(&flag, MTL::DataTypeBool, c.index);
+        } else {
+            values->setConstantValue(&c.bits, c.type, c.index);
+        }
+    }
+    auto specialized = NS::TransferPtr(MTL4::SpecializedFunctionDescriptor::alloc()->init());
+    specialized->setFunctionDescriptor(function.get());
+    specialized->setConstantValues(values.get());
+    descriptor->setComputeFunctionDescriptor(specialized.get());
 
     NS::Error* error = nullptr;
     auto pipeline =
@@ -75,7 +94,9 @@ Result<MTL::ComputePipelineState*> PipelineCache::get(std::string_view function_
                     error_text(error));
     }
     auto* raw = pipeline.get();
-    pipelines_.emplace(std::string(function_name), std::move(pipeline));
+    CacheKey key{.name = std::string(function_name),
+                 .constants = std::vector<FunctionConstant>(constants.begin(), constants.end())};
+    pipelines_.emplace(std::move(key), std::move(pipeline));
     return raw;
 }
 

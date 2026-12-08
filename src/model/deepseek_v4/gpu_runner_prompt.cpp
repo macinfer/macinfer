@@ -74,19 +74,30 @@ void GpuRunner::dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view 
     stamp(encoder, label.empty() ? kernel : label);
 }
 
+void GpuRunner::dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                                     std::span<const metal::FunctionConstant> constants,
+                                     std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                                     std::size_t threads, std::string_view label) {
+    auto pipeline = pipelines_->get(kernel, constants);
+    metal::dispatch(encoder, table_.get(), pipeline ? *pipeline : nullptr, args, groups, threads);
+    stamp(encoder, label.empty() ? kernel : label);
+}
+
 void GpuRunner::encode_round(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress x, std::uint32_t rows,
                              std::uint32_t stride, std::uint32_t count, std::uint32_t block,
                              std::uint32_t format) {
-    dispatch(e, "round_trip",
-             {x, param(RoundTripParams{.rows = rows,
-                                       .row_stride = stride,
-                                       .count = count,
-                                       .block = block,
-                                       .format = format,
-                                       .pad0 = 0,
-                                       .pad1 = 0,
-                                       .pad2 = 0})},
-             groups_of(std::size_t{rows} * (count / block), 8));
+    const std::array fc = {metal::FunctionConstant::from_uint(MACINFER_V4_FC_ROUND_BLOCK, block),
+                           metal::FunctionConstant::from_uint(MACINFER_V4_FC_ROUND_FORMAT, format)};
+    dispatch_specialized(e, "round_trip", fc,
+                         {x, param(RoundTripParams{.rows = rows,
+                                                   .row_stride = stride,
+                                                   .count = count,
+                                                   .block = block,
+                                                   .format = format,
+                                                   .pad0 = 0,
+                                                   .pad1 = 0,
+                                                   .pad2 = 0})},
+                         groups_of(std::size_t{rows} * (count / block), 8));
 }
 
 void GpuRunner::encode_half(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress x, MTL::GPUAddress out,
@@ -101,17 +112,20 @@ void GpuRunner::encode_matmul_fp8(MTL4::ComputeCommandEncoder* e, MTL::GPUAddres
                                   MTL::GPUAddress x, MTL::GPUAddress low, MTL::GPUAddress y,
                                   std::uint32_t tokens, std::uint32_t x_stride,
                                   std::uint32_t y_stride) {
-    dispatch(e, "matmul_fp8",
-             {x, low != 0 ? low : x, codes, scales, y,
-              param(V4MatmulParams{.tokens = tokens,
-                                   .rows = rows,
-                                   .cols = cols,
-                                   .x_stride = x_stride,
-                                   .y_stride = y_stride,
-                                   .has_low = low != 0 ? 1U : 0U,
-                                   .pad0 = 0,
-                                   .pad1 = 0})},
-             tiles(tokens, rows), kMatmulThreads, std::format("matmul_fp8 {}x{}", rows, cols));
+    const std::array fc = {
+        metal::FunctionConstant::from_bool(MACINFER_V4_FC_MATMUL_HAS_LOW, low != 0)};
+    dispatch_specialized(e, "matmul_fp8", fc,
+                         {x, low != 0 ? low : x, codes, scales, y,
+                          param(V4MatmulParams{.tokens = tokens,
+                                               .rows = rows,
+                                               .cols = cols,
+                                               .x_stride = x_stride,
+                                               .y_stride = y_stride,
+                                               .has_low = low != 0 ? 1U : 0U,
+                                               .pad0 = 0,
+                                               .pad1 = 0})},
+                         tiles(tokens, rows), kMatmulThreads,
+                         std::format("matmul_fp8 {}x{}", rows, cols));
 }
 
 void GpuRunner::encode_matmul_bf16(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress w,
@@ -595,25 +609,33 @@ void GpuRunner::encode_pass_attention(MTL4::ComputeCommandEncoder* e, int layer,
         metal::barrier(e);
         // The attention writes each token's output over its q, which only its own
         // threadgroup reads.
-        dispatch(e, "v4_attention_pass",
-                 {pass_address("pass_q"), g.ring, pass_address("pass_kv"),
-                  g.compressor.entries != 0 ? g.compressor.entries : g.ring,
-                  pass_address("pass_chosen"), g.sink, pass_address("pass_q"),
-                  param(V4AttentionPassParams{
-                      .heads = heads,
-                      .dim = dim,
-                      .window = u32(c.sliding_window),
-                      .start = start,
-                      .tokens = n,
-                      .ratio = g.kind == AttentionKind::Window ? 0U : g.compressor.ratio,
-                      .use_chosen = csa ? 1U : 0U,
-                      .topk = topk,
-                      .softmax_scale = 1.0f / std::sqrt(static_cast<float>(dim)),
-                      .first = first,
-                      .pad0 = 0,
-                      .pad1 = 0})},
-                 MTL::Size{(heads + kPassHeadsPerGroup - 1) / kPassHeadsPerGroup, n, 1},
-                 std::size_t{32} * std::min(heads, kPassHeadsPerGroup / 2));
+        const std::uint32_t ratio = g.kind == AttentionKind::Window ? 0U : g.compressor.ratio;
+        const std::array attn_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_V4_FC_ATTN_HEADS, heads),
+            metal::FunctionConstant::from_uint(MACINFER_V4_FC_HEAD_DIM, dim),
+            metal::FunctionConstant::from_uint(MACINFER_V4_FC_WINDOW, u32(c.sliding_window)),
+            metal::FunctionConstant::from_uint(MACINFER_V4_FC_INDEX_TOPK, topk),
+            metal::FunctionConstant::from_uint(MACINFER_V4_FC_COMPRESS_RATIO, ratio),
+            metal::FunctionConstant::from_bool(MACINFER_V4_FC_USE_CHOSEN, csa)};
+        dispatch_specialized(
+            e, "v4_attention_pass", attn_fc,
+            {pass_address("pass_q"), g.ring, pass_address("pass_kv"),
+             g.compressor.entries != 0 ? g.compressor.entries : g.ring, pass_address("pass_chosen"),
+             g.sink, pass_address("pass_q"),
+             param(V4AttentionPassParams{.heads = heads,
+                                         .dim = dim,
+                                         .window = u32(c.sliding_window),
+                                         .start = start,
+                                         .tokens = n,
+                                         .ratio = ratio,
+                                         .use_chosen = csa ? 1U : 0U,
+                                         .topk = topk,
+                                         .softmax_scale = 1.0f / std::sqrt(static_cast<float>(dim)),
+                                         .first = first,
+                                         .pad0 = 0,
+                                         .pad1 = 0})},
+            MTL::Size{(heads + kPassHeadsPerGroup - 1) / kPassHeadsPerGroup, n, 1},
+            std::size_t{32} * std::min(heads, kPassHeadsPerGroup / 2));
         metal::barrier(e);
         rotate(pass_address("pass_q"), n, heads, dim, nope, position, true);
         metal::barrier(e);
@@ -645,10 +667,13 @@ void GpuRunner::encode_pass_attention(MTL4::ComputeCommandEncoder* e, int layer,
         metal::barrier(e);
     }
     const std::uint32_t window = u32(c.sliding_window);
-    dispatch(e, "v4_ring_store",
-             {pass_address("pass_kv"), g.ring,
-              param(V4RingStoreParams{.dim = dim, .window = window, .start = start, .tokens = t})},
-             groups_of(std::size_t{std::min(t, window)} * dim));
+    const std::array ring_fc = {metal::FunctionConstant::from_uint(MACINFER_V4_FC_HEAD_DIM, dim),
+                                metal::FunctionConstant::from_uint(MACINFER_V4_FC_WINDOW, window)};
+    dispatch_specialized(
+        e, "v4_ring_store", ring_fc,
+        {pass_address("pass_kv"), g.ring,
+         param(V4RingStoreParams{.dim = dim, .window = window, .start = start, .tokens = t})},
+        groups_of(std::size_t{std::min(t, window)} * dim));
     dispatch(e, "hc_post",
              {pass_address("pass_attn_out"), streams, pass_address("pass_post_attn"),
               pass_address("pass_comb_attn"), pass_address("pass_mid"),
@@ -777,21 +802,29 @@ void GpuRunner::encode_pass_ffn(MTL4::ComputeCommandEncoder* e, int layer, std::
     const auto score = c.score_function == ScoreFunction::Softmax   ? 0U
                        : c.score_function == ScoreFunction::Sigmoid ? 1U
                                                                     : 2U;
-    dispatch(e, "v4_route",
-             {pass_address("pass_router_logits"),
-              g.hash ? pass_address("pass_router_logits") : g.gate_bias,
-              g.hash ? g.tid2eid : pass_address("pass_router_logits"), pass_address("pass_tokens"),
-              pass_address("pass_ids"), pass_address("pass_weights"),
-              param(V4RouteParams{.tokens = t,
-                                  .experts = u32(c.num_experts),
-                                  .k = u32(c.experts_per_token),
-                                  .score_function = score,
-                                  .hash = g.hash ? 1U : 0U,
-                                  .has_bias = g.hash ? 0U : 1U,
-                                  .route_scale = c.routed_scaling_factor,
-                                  .has_bonus = 0}),
-              pass_address("pass_router_logits")},
-             t, kThreads);
+    const std::array route_fc = {
+        metal::FunctionConstant::from_uint(MACINFER_V4_FC_NUM_EXPERTS, u32(c.num_experts)),
+        metal::FunctionConstant::from_uint(MACINFER_V4_FC_EXPERTS_K, u32(c.experts_per_token)),
+        metal::FunctionConstant::from_uint(MACINFER_V4_FC_SCORE_FN, score),
+        metal::FunctionConstant::from_bool(MACINFER_V4_FC_ROUTE_HASH, g.hash),
+        metal::FunctionConstant::from_bool(MACINFER_V4_FC_ROUTE_HAS_BIAS, !g.hash),
+        metal::FunctionConstant::from_bool(MACINFER_V4_FC_ROUTE_HAS_BONUS, false)};
+    dispatch_specialized(e, "v4_route", route_fc,
+                         {pass_address("pass_router_logits"),
+                          g.hash ? pass_address("pass_router_logits") : g.gate_bias,
+                          g.hash ? g.tid2eid : pass_address("pass_router_logits"),
+                          pass_address("pass_tokens"), pass_address("pass_ids"),
+                          pass_address("pass_weights"),
+                          param(V4RouteParams{.tokens = t,
+                                              .experts = u32(c.num_experts),
+                                              .k = u32(c.experts_per_token),
+                                              .score_function = score,
+                                              .hash = g.hash ? 1U : 0U,
+                                              .has_bias = g.hash ? 0U : 1U,
+                                              .route_scale = c.routed_scaling_factor,
+                                              .has_bonus = 0}),
+                          pass_address("pass_router_logits")},
+                         t, kThreads);
     metal::barrier(e);
     // The shared expert: w1 and w3 into [gate][up] rows, the SwiGLU, the FP8 rounding, w2.
     const auto fp8 = [&](const LayerGpu::Fp8& w, MTL::GPUAddress x, MTL::GPUAddress y,
@@ -802,12 +835,16 @@ void GpuRunner::encode_pass_ffn(MTL4::ComputeCommandEncoder* e, int layer, std::
     fp8(g.shared_w3, pass_address("pass_xfr_half"),
         pass_address("pass_shared_gate_up") + std::uint64_t{inter} * 4, 2 * inter);
     metal::barrier(e);
-    dispatch(e, "v4_swiglu",
-             {pass_address("pass_shared_gate_up"), pass_address("pass_weights"),
-              pass_address("pass_shared_h"),
-              param(V4SwigluParams{
-                  .rows = t, .inter = inter, .has_weights = 0, .limit = c.swiglu_limit})},
-             groups_of(std::size_t{t} * inter));
+    const std::array shared_swiglu_fc = {
+        metal::FunctionConstant::from_uint(MACINFER_V4_FC_INTER, inter),
+        metal::FunctionConstant::from_bool(MACINFER_V4_FC_SWIGLU_HAS_WEIGHTS, false)};
+    dispatch_specialized(
+        e, "v4_swiglu", shared_swiglu_fc,
+        {pass_address("pass_shared_gate_up"), pass_address("pass_weights"),
+         pass_address("pass_shared_h"),
+         param(
+             V4SwigluParams{.rows = t, .inter = inter, .has_weights = 0, .limit = c.swiglu_limit})},
+        groups_of(std::size_t{t} * inter));
     metal::barrier(e);
     encode_round(e, pass_address("pass_shared_h"), t, inter, inter, 128, 0);
     metal::barrier(e);

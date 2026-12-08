@@ -381,6 +381,14 @@ private:
     void dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
                   std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
                   std::size_t threads, std::string_view label = {});
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, std::size_t groups,
+                              std::size_t threads = 256, std::string_view label = {});
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                              std::size_t threads, std::string_view label = {});
     void encode_pass_attention(MTL4::ComputeCommandEncoder* encoder, int layer,
                                MTL::GPUAddress streams, std::uint32_t tokens);
     void encode_pass_compressor(MTL4::ComputeCommandEncoder* encoder, const CompressorGpu& c,

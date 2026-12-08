@@ -267,25 +267,29 @@ kernel void v4_attention(device const float* q [[buffer(0)]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint simdgroup [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    if (head >= p.heads) {
+    const uint heads = MACINFER_CONST_OR(kV4FcAttnHeads, p.heads);
+    const uint dim = MACINFER_CONST_OR(kV4FcHeadDim, p.dim);
+    const uint window = MACINFER_CONST_OR(kV4FcWindow, p.window);
+    const bool use_chosen = MACINFER_CONST_OR(kV4FcUseChosen, p.use_chosen != 0);
+    if (head >= heads) {
         return;
     }
-    const uint first = p.position + 1 > p.window ? p.position + 1 - p.window : 0;
+    const uint first = p.position + 1 > window ? p.position + 1 - window : 0;
     const uint window_keys = p.position + 1 - first;
     const uint total = window_keys + p.compressed;
-    device const float* qh = q + ulong(head) * p.dim;
+    device const float* qh = q + ulong(head) * dim;
     // A key's row: in the window ring, or among the compressed entries (the top bit set).
     const auto key_row_index = [&](uint j) -> uint {
         if (j < window_keys) {
-            return (first + j) % p.window;
+            return (first + j) % window;
         }
-        const uint entry = p.use_chosen != 0 ? uint(chosen[j - window_keys]) : j - window_keys;
+        const uint entry = use_chosen ? uint(chosen[j - window_keys]) : j - window_keys;
         return entry | kAttentionEntryBit;
     };
     const auto row = [&](uint index) -> device const bfloat* {
         return (index & kAttentionEntryBit) != 0
-                   ? entries + ulong(index & ~kAttentionEntryBit) * p.dim
-                   : ring + ulong(index) * p.dim;
+                   ? entries + ulong(index & ~kAttentionEntryBit) * dim
+                   : ring + ulong(index) * dim;
     };
 
     threadgroup float step_scores[kAttentionKeysPerStep];
@@ -303,7 +307,7 @@ kernel void v4_attention(device const float* q [[buffer(0)]],
             // them in the order of v4_attention_pass.
             device const bfloat* k = row(index);
             float dot = 0.0f;
-            for (uint d = 4 * lane; d < p.dim; d += 128) {
+            for (uint d = 4 * lane; d < dim; d += 128) {
                 const float4 kv = float4(*(device const bfloat4*)(k + d));
                 const float4 qv = *(device const float4*)(qh + d);
                 dot += qv.x * kv.x;
@@ -333,7 +337,7 @@ kernel void v4_attention(device const float* q [[buffer(0)]],
         // The values of 8 keys load first, then add up in key order: the loads wait for
         // memory together instead of one after the other. Thread i takes values 2i and 2i + 1
         // as one bfloat2 (ADR-082). Each value adds its keys in the same order as before.
-        const bool has0 = 2 * tid < p.dim;
+        const bool has0 = 2 * tid < dim;
         const bool has1 = has0;
         uint j = 0;
         for (; j + kAttentionLoadsAhead <= count; j += kAttentionLoadsAhead) {
@@ -369,8 +373,8 @@ kernel void v4_attention(device const float* q [[buffer(0)]],
         m = best;
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
-    device float* oh = out + ulong(head) * p.dim;
-    if (2 * tid < p.dim) {
+    device float* oh = out + ulong(head) * dim;
+    if (2 * tid < dim) {
         oh[2 * tid] = o0 / l;
         oh[2 * tid + 1] = o1 / l;
     }

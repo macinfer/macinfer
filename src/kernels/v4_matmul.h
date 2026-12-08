@@ -72,7 +72,7 @@ void tile(device X* x, thread W& w, device float* y, constant V4MatmulParams& p,
 
 // One tile of Y = X W^T for an FP8 W with one scale per 128 x 128 values: per block of 128
 // inputs, the product of the bare codes, times the block's scale, into the sum.
-inline void tile_fp8(device half* x, device half* x_low, thread Fp8Tensor& w,
+inline void tile_fp8(device half* x, device half* x_low, bool has_low, thread Fp8Tensor& w,
                      device const uchar* scales, device float* y, constant V4MatmulParams& p,
                      uint2 group) {
     constexpr int kBlock = 128;
@@ -84,13 +84,11 @@ inline void tile_fp8(device half* x, device half* x_low, thread Fp8Tensor& w,
         /*transpose_left=*/false, /*transpose_right=*/true, /*relaxed_precision=*/false,
         kAccumulate);
     matmul2d<multiply, execution_simdgroups<MACINFER_MATMUL_SIMDGROUPS>> op;
-    matmul2d<accumulate, execution_simdgroups<MACINFER_MATMUL_SIMDGROUPS>> add_op;
 
     const int token = int(group.y) * MACINFER_MATMUL_TILE_TOKENS;
     const int output = int(group.x) * MACINFER_MATMUL_TILE_OUTPUTS;
     const metal::array<int32_t, 2> x_strides{1, int(p.x_stride)};
     Tensor<half> xt(x, Extents(int(p.cols), int(p.tokens)), x_strides);
-    Tensor<half> lt(x_low != nullptr ? x_low : x, Extents(int(p.cols), int(p.tokens)), x_strides);
     auto first_x = xt.template slice<kBlock, dynamic_extent>(0, token);
     auto first_w = w.template slice<kBlock, dynamic_extent>(0, output);
     // The running sum and each block's product, in the same layout.
@@ -110,7 +108,9 @@ inline void tile_fp8(device half* x, device half* x_low, thread Fp8Tensor& w,
         auto w_block = w.template slice<kBlock, dynamic_extent>(b * kBlock, output);
         auto x_block = xt.template slice<kBlock, dynamic_extent>(b * kBlock, token);
         op.run(x_block, w_block, block);
-        if (x_low != nullptr) {
+        if (has_low) {
+            matmul2d<accumulate, execution_simdgroups<MACINFER_MATMUL_SIMDGROUPS>> add_op;
+            Tensor<half> lt(x_low, Extents(int(p.cols), int(p.tokens)), x_strides);
             auto low_block = lt.template slice<kBlock, dynamic_extent>(b * kBlock, token);
             add_op.run(low_block, w_block, block);
         }
@@ -139,10 +139,10 @@ kernel void matmul_fp8(device half* x [[buffer(0)]],
                        constant V4MatmulParams& p [[buffer(5)]],
                        uint2 group [[threadgroup_position_in_grid]]) {
     using namespace v4_matmul_detail;
+    const bool has_low = MACINFER_CONST_OR(kV4FcMatmulHasLow, p.has_low != 0);
     Fp8Tensor wt(codes, Extents(int(p.cols), int(p.rows)),
                  metal::array<int32_t, 2>{1, int(p.cols)});
-    tile_fp8(x, p.has_low != 0 ? x_low : static_cast<device half*>(nullptr), wt, scales, y, p,
-             group);
+    tile_fp8(x, has_low ? x_low : x, has_low, wt, scales, y, p, group);
 }
 
 kernel void matmul_bf16_f32(device float* x [[buffer(0)]],

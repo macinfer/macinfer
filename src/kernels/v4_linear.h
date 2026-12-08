@@ -38,24 +38,26 @@ kernel void round_trip(device float* x [[buffer(0)]],
                        uint group [[threadgroup_position_in_grid]],
                        uint simdgroup [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    const uint blocks_per_row = p.count / p.block;
+    const uint block_size = MACINFER_CONST_OR(kV4FcRoundBlock, p.block);
+    const uint format = MACINFER_CONST_OR(kV4FcRoundFormat, p.format);
+    const uint blocks_per_row = p.count / block_size;
     const uint block = group * (kRoundTripThreads / 32) + simdgroup;
     if (block >= p.rows * blocks_per_row) {
         return;
     }
     device float* values =
-        x + ulong(block / blocks_per_row) * p.row_stride + (block % blocks_per_row) * p.block;
+        x + ulong(block / blocks_per_row) * p.row_stride + (block % blocks_per_row) * block_size;
     float amax = 0.0f;
-    for (uint i = lane; i < p.block; i += 32) {
+    for (uint i = lane; i < block_size; i += 32) {
         amax = metal::max(amax, metal::abs(values[i]));
     }
     amax = metal::simd_max(amax);
-    const bool fp8 = p.format == 0;
+    const bool fp8 = format == 0;
     const float min_amax = fp8 ? 1e-4f : 6.0f * as_type<float>(0x00800000u); // 6 * 2^-126
     const float inverse_limit = fp8 ? 1.0f / 448.0f : 1.0f / 6.0f;
     const float limit = fp8 ? 448.0f : 6.0f;
     const float scale = pow2_ceil(metal::max(amax, min_amax) * inverse_limit);
-    for (uint i = lane; i < p.block; i += 32) {
+    for (uint i = lane; i < block_size; i += 32) {
         const float v = metal::clamp(values[i] / scale, -limit, limit);
         const float a =
             fp8 ? round_to_grid(metal::abs(v), 3, -6) : round_to_grid(metal::abs(v), 1, 0);

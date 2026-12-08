@@ -237,31 +237,37 @@ kernel void v4_attention_pass(device const float* q [[buffer(0)]],
         return; // the whole threadgroup returns
     }
     uint head[hs];
+    const uint heads = MACINFER_CONST_OR(kV4FcAttnHeads, p.heads);
+    const uint dim = MACINFER_CONST_OR(kV4FcHeadDim, p.dim);
+    const uint window = MACINFER_CONST_OR(kV4FcWindow, p.window);
+    const uint topk = MACINFER_CONST_OR(kV4FcIndexTopk, p.topk);
+    const uint ratio = MACINFER_CONST_OR(kV4FcCompressRatio, p.ratio);
+    const bool use_chosen = MACINFER_CONST_OR(kV4FcUseChosen, p.use_chosen != 0);
     bool active[hs];
     for (uint h = 0; h < hs; ++h) {
         head[h] = group.x * kPassHeadsPerGroup + h * kPassSimdgroups + simdgroup;
-        active[h] = head[h] < p.heads; // the other SIMD groups only help to load keys
+        active[h] = head[h] < heads; // the other SIMD groups only help to load keys
     }
     const uint position = p.start + p.first + t;
-    const uint first_key = position + 1 > p.window ? position + 1 - p.window : 0;
+    const uint first_key = position + 1 > window ? position + 1 - window : 0;
     const uint window_keys = position + 1 - first_key;
     uint compressed = 0;
-    if (p.ratio != 0) {
-        compressed = (position + 1) / p.ratio;
-        if (p.use_chosen != 0) {
-            compressed = metal::min(compressed, p.topk);
+    if (ratio != 0) {
+        compressed = (position + 1) / ratio;
+        if (use_chosen) {
+            compressed = metal::min(compressed, topk);
         }
     }
     const uint total = window_keys + compressed;
-    device const int* token_chosen = chosen + ulong(t) * p.topk;
-    const uint per_lane = p.dim / 32;
+    device const int* token_chosen = chosen + ulong(t) * topk;
+    const uint per_lane = dim / 32;
     // Value i of this lane: values 4 * lane to 4 * lane + 3 of every 128, as v4_attention reads
     // them with one bfloat4.
     const auto lane_value = [&](uint i) { return (i / 4) * 128 + 4 * lane + i % 4; };
     float qv[hs][kPassMaxValuesPerLane];
     float o[hs][kPassMaxValuesPerLane];
     for (uint h = 0; h < hs; ++h) {
-        device const float* qh = q + (ulong(t) * p.heads + (active[h] ? head[h] : 0)) * p.dim;
+        device const float* qh = q + (ulong(t) * heads + (active[h] ? head[h] : 0)) * dim;
         for (uint i = 0; i < kPassMaxValuesPerLane; ++i) {
             qv[h][i] = i < per_lane ? qh[lane_value(i)] : 0.0f;
             o[h][i] = 0.0f;
@@ -279,7 +285,7 @@ kernel void v4_attention_pass(device const float* q [[buffer(0)]],
     // entries (ADR-082). A row has dim / 4 groups of 4, at least 32, so the threads of a SIMD
     // group share one row and take the same branch.
     const auto load_tile = [&](uint from, uint n) {
-        const uint quads = p.dim / 4;
+        const uint quads = dim / 4;
         for (uint i = tid; i < n * quads; i += group_size.x) {
             const uint row = i / quads;
             const uint d = (i % quads) * 4;
@@ -288,14 +294,14 @@ kernel void v4_attention_pass(device const float* q [[buffer(0)]],
             if (j < window_keys) {
                 const uint at = first_key + j;
                 v = at >= p.start
-                        ? *(device const float4*)(pass_kv + ulong(at - p.start) * p.dim + d)
-                        : float4(*(device const bfloat4*)(ring + ulong(at % p.window) * p.dim + d));
+                        ? *(device const float4*)(pass_kv + ulong(at - p.start) * dim + d)
+                        : float4(*(device const bfloat4*)(ring + ulong(at % window) * dim + d));
             } else {
-                const uint entry =
-                    p.use_chosen != 0 ? uint(token_chosen[j - window_keys]) : j - window_keys;
-                v = float4(*(device const bfloat4*)(entries + ulong(entry) * p.dim + d));
+                const uint entry = use_chosen ? uint(token_chosen[j - window_keys])
+                                              : j - window_keys;
+                v = float4(*(device const bfloat4*)(entries + ulong(entry) * dim + d));
             }
-            *(threadgroup float4*)(tile + row * p.dim + d) = v;
+            *(threadgroup float4*)(tile + row * dim + d) = v;
         }
     };
 
@@ -318,7 +324,7 @@ kernel void v4_attention_pass(device const float* q [[buffer(0)]],
                 }
                 for (uint i = 0; i < kPassMaxValuesPerLane; ++i) {
                     if (i < per_lane) {
-                        const float k = tile[j * p.dim + lane_value(i)];
+                        const float k = tile[j * dim + lane_value(i)];
                         for (uint h = 0; h < hs; ++h) {
                             dot[h] += qv[h][i] * k;
                         }
@@ -359,7 +365,7 @@ kernel void v4_attention_pass(device const float* q [[buffer(0)]],
                 }
                 for (uint i = 0; i < kPassMaxValuesPerLane; ++i) {
                     if (i < per_lane) {
-                        const float k = tile[j * p.dim + lane_value(i)];
+                        const float k = tile[j * dim + lane_value(i)];
                         for (uint h = 0; h < hs; ++h) {
                             o[h][i] += weight[h] * k;
                         }
@@ -374,9 +380,11 @@ kernel void v4_attention_pass(device const float* q [[buffer(0)]],
     }
     for (uint h = 0; h < hs; ++h) {
         if (active[h]) {
-            device float* oh = out + (ulong(t) * p.heads + head[h]) * p.dim;
-            for (uint i = 0; i < per_lane; ++i) {
-                oh[lane_value(i)] = o[h][i] / l[h];
+            device float* oh = out + (ulong(t) * heads + head[h]) * dim;
+            for (uint i = 0; i < kPassMaxValuesPerLane; ++i) {
+                if (i < per_lane) {
+                    oh[lane_value(i)] = o[h][i] / l[h];
+                }
             }
         }
     }
@@ -389,14 +397,16 @@ kernel void v4_ring_store(device const float* pass_kv [[buffer(0)]],
                           device bfloat* ring [[buffer(1)]],
                           constant V4RingStoreParams& p [[buffer(2)]],
                           uint i [[thread_position_in_grid]]) {
-    const uint kept = metal::min(p.tokens, p.window);
-    const uint j = i / p.dim;
+    const uint dim = MACINFER_CONST_OR(kV4FcHeadDim, p.dim);
+    const uint window = MACINFER_CONST_OR(kV4FcWindow, p.window);
+    const uint kept = metal::min(p.tokens, window);
+    const uint j = i / dim;
     if (j >= kept) {
         return;
     }
     const uint t = p.tokens - kept + j;
-    ring[ulong((p.start + t) % p.window) * p.dim + i % p.dim] =
-        bfloat(pass_kv[ulong(t) * p.dim + i % p.dim]);
+    ring[ulong((p.start + t) % window) * dim + i % dim] =
+        bfloat(pass_kv[ulong(t) * dim + i % dim]);
 }
 
 // ----- Experts ---------------------------------------------------------------------------

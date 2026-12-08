@@ -80,6 +80,19 @@ struct GpuFp8Matrix {
     std::size_t scale_cols = 0;
 };
 
+// Shared Metal buffer paired with its cached GPU address to avoid repeated gpuAddress() calls.
+struct GpuBuf {
+    MTL::Buffer* buffer = nullptr;
+    Address address = 0;
+
+    GpuBuf() = default;
+    GpuBuf(MTL::Buffer* b) : buffer(b), address(b != nullptr ? b->gpuAddress() : 0) {}
+
+    operator MTL::Buffer*() const { return buffer; }
+    MTL::Buffer* operator->() const { return buffer; }
+    explicit operator bool() const { return buffer != nullptr; }
+};
+
 struct GpuHc {
     GpuMatrix fn;
     Address base = 0;
@@ -96,20 +109,20 @@ struct GpuLayer {
     GpuMatrix q_proj, k_proj, v_proj, o_proj, b_proj;
     GpuMatrix f_a_proj, f_b_proj, g_a_proj, g_b_proj;
     Address conv = 0, a_log = 0, dt_bias = 0, o_norm = 0;
-    MTL::Buffer* conv_state = nullptr;
-    MTL::Buffer* kda_state = nullptr;
+    GpuBuf conv_state;
+    GpuBuf kda_state;
 
     // DSA
     GpuFp8Matrix dsa_q_a, dsa_q_b, dsa_kv_a, dsa_o;
     GpuMatrix dsa_kv_b, idx_wq_b, idx_wk, idx_weights_proj, idx_compress_gate;
     Address q_a_layernorm = 0, kv_a_layernorm = 0;
     Address idx_k_norm_weight = 0, idx_k_norm_bias = 0, idx_compress_ape = 0;
-    MTL::Buffer* c_cache = nullptr;
-    MTL::Buffer* open_k = nullptr;
-    MTL::Buffer* open_gate = nullptr;
-    MTL::Buffer* group_keys = nullptr;
-    MTL::Buffer* scores = nullptr;
-    MTL::Buffer* positions = nullptr;
+    GpuBuf c_cache;
+    GpuBuf open_k;
+    GpuBuf open_gate;
+    GpuBuf group_keys;
+    GpuBuf scores;
+    GpuBuf positions;
 
     // Dense MLP
     GpuFp8Matrix dense_gate, dense_up, dense_down;
@@ -147,9 +160,14 @@ struct GpuRunner::Impl {
         bool layer = false;
         MTL::ComputePipelineState* state = nullptr;
     };
+    struct GateUpPipe {
+        std::uint32_t cols = 0;
+        MTL::ComputePipelineState* state = nullptr;
+    };
     std::unordered_map<std::string_view, MTL::ComputePipelineState*> model_pipe_cache;
     std::vector<MatvecPipe> matvec_pipe_cache;
     std::vector<NormPipe> norm_pipe_cache;
+    std::vector<GateUpPipe> gate_up_pipe_cache;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::ResidencySet> residency;
     std::optional<metal::ParamArena> params;
@@ -177,39 +195,39 @@ struct GpuRunner::Impl {
     std::size_t pass_scratch_rows = 0;
 
     // Scratch buffers for one token.
-    MTL::Buffer* streams_a = nullptr;
-    MTL::Buffer* streams_b = nullptr;
-    MTL::Buffer* hc_mixes = nullptr;
-    MTL::Buffer* hc_post_buf = nullptr;
-    MTL::Buffer* hc_comb_buf = nullptr;
-    MTL::Buffer* collapsed = nullptr;
-    MTL::Buffer* normed = nullptr;
-    MTL::Buffer* block_out = nullptr;
-    MTL::Buffer* shared_y = nullptr;
-    std::array<MTL::Buffer*, 7> scratch{};
-    MTL::Buffer* experts_picked = nullptr;
-    MTL::Buffer* expert_weights = nullptr;
-    MTL::Buffer* guessed_picked = nullptr;
-    MTL::Buffer* guessed_weights = nullptr;
-    MTL::Buffer* products_buf = nullptr;
-    MTL::Buffer* logits = nullptr;
-    MTL::Buffer* zeros = nullptr;
+    GpuBuf streams_a;
+    GpuBuf streams_b;
+    GpuBuf hc_mixes;
+    GpuBuf hc_post_buf;
+    GpuBuf hc_comb_buf;
+    GpuBuf collapsed;
+    GpuBuf normed;
+    GpuBuf block_out;
+    GpuBuf shared_y;
+    std::array<GpuBuf, 7> scratch{};
+    GpuBuf experts_picked;
+    GpuBuf expert_weights;
+    GpuBuf guessed_picked;
+    GpuBuf guessed_weights;
+    GpuBuf products_buf;
+    GpuBuf logits;
+    GpuBuf zeros;
 
     // Scratch buffers for batched prompt prefill (allocated when max_pass_tokens > 1).
-    MTL::Buffer* pass_streams_a = nullptr;
-    MTL::Buffer* pass_streams_b = nullptr;
-    MTL::Buffer* pass_normed = nullptr;
-    MTL::Buffer* pass_shared_y = nullptr;
-    MTL::Buffer* pass_block_out = nullptr;
-    MTL::Buffer* pass_hc_post = nullptr;
-    MTL::Buffer* pass_hc_comb = nullptr;
-    MTL::Buffer* pass_ids = nullptr;
-    MTL::Buffer* pass_weights = nullptr;
-    MTL::Buffer* pass_erow = nullptr;
-    MTL::Buffer* pass_rows = nullptr;
-    MTL::Buffer* pass_products = nullptr;
-    MTL::Buffer* pass_eh = nullptr;
-    MTL::Buffer* pass_ed = nullptr;
+    GpuBuf pass_streams_a;
+    GpuBuf pass_streams_b;
+    GpuBuf pass_normed;
+    GpuBuf pass_shared_y;
+    GpuBuf pass_block_out;
+    GpuBuf pass_hc_post;
+    GpuBuf pass_hc_comb;
+    GpuBuf pass_ids;
+    GpuBuf pass_weights;
+    GpuBuf pass_erow;
+    GpuBuf pass_rows;
+    GpuBuf pass_products;
+    GpuBuf pass_eh;
+    GpuBuf pass_ed;
 
     std::vector<int> picked;
     std::vector<int> guesses;
@@ -218,6 +236,9 @@ struct GpuRunner::Impl {
     DecodeProfile profile;
     metal::QueueStats profile_start;
 
+    static Address addr(const GpuBuf& b, std::size_t floats = 0) {
+        return b.address + floats * sizeof(float);
+    }
     static Address addr(MTL::Buffer* b, std::size_t floats = 0) {
         return b->gpuAddress() + floats * sizeof(float);
     }
@@ -630,6 +651,22 @@ struct GpuRunner::Impl {
         matvec_fp8(e, g.dsa_o, addr(scratch[2]), out_addr);
     }
 
+    MTL::ComputePipelineState* gate_up_fp8_pipeline(std::uint32_t cols) {
+        for (const GateUpPipe& entry : gate_up_pipe_cache) {
+            if (entry.cols == cols) {
+                return entry.state;
+            }
+        }
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, cols),
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK, u32(kFp8Block))};
+        MTL::ComputePipelineState* state = pipeline("glm5_next_gate_up_fp8", fc);
+        if (state != nullptr) {
+            gate_up_pipe_cache.push_back({.cols = cols, .state = state});
+        }
+        return state;
+    }
+
     void encode_fp8_mlp(Encoder* e, const GpuFp8Matrix& gate, const GpuFp8Matrix& up,
                         const GpuFp8Matrix& down, Address x, Address out) {
         const Glm5NextGateUpFp8Params gp{
@@ -640,11 +677,8 @@ struct GpuRunner::Impl {
             .scale_cols = u32(gate.scale_cols),
             .limit = config.swiglu_limit,
         };
-        const std::array fc = {
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, u32(gate.cols)),
-            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK, u32(kFp8Block))};
         metal::dispatch(
-            e, table.get(), pipeline("glm5_next_gate_up_fp8", fc),
+            e, table.get(), gate_up_fp8_pipeline(u32(gate.cols)),
             {gate.codes, gate.scales, up.codes, up.scales, x, addr(scratch[0]), param(gp)},
             groups_of(gate.rows, kRowsPerGroup), kThreads);
         metal::barrier(e);
@@ -749,7 +783,7 @@ struct GpuRunner::Impl {
             return forward_error(list);
         }
         const Glm5NextHcPostParams p{.dim = 0, .hc = 1};
-        const Address z = zeros->gpuAddress();
+        const Address z = zeros.address;
         metal::dispatch(list->compute(), table.get(), pipeline("glm5_next_hc_head"),
                         {z, z, param(p)}, 1, 32);
         const std::uint64_t value = queue->submit(*list);
@@ -874,12 +908,12 @@ struct GpuRunner::Impl {
         const std::size_t max_groups = std::max<std::size_t>(1, ctx / kpool);
         const std::size_t max_pos = sz(c.index_topk) + kpool;
 
-        const auto alloc = [&](MTL::Buffer*& dst, std::size_t bytes, const char* label) -> Status {
+        const auto alloc = [&](GpuBuf& dst, std::size_t bytes, const char* label) -> Status {
             auto b = new_buffer(bytes, label);
             if (!b) {
                 return forward_error(b);
             }
-            dst = *b;
+            dst = GpuBuf(*b);
             return {};
         };
 
@@ -961,7 +995,7 @@ struct GpuRunner::Impl {
         if (auto s = alloc(shared_y, hidden * sizeof(float), "glm5_next shared_y"); !s) {
             return s;
         }
-        for (MTL::Buffer*& buf : scratch) {
+        for (GpuBuf& buf : scratch) {
             if (auto s = alloc(buf, big * sizeof(float), "glm5_next scratch"); !s) {
                 return s;
             }
@@ -1201,8 +1235,8 @@ struct GpuRunner::Impl {
         const std::size_t hc = sz(config.hc_mult);
         embed_tokens(std::span(&token, 1), static_cast<float*>(streams_a->contents()));
 
-        MTL::Buffer* cur = streams_a;
-        MTL::Buffer* next = streams_b;
+        GpuBuf cur = streams_a;
+        GpuBuf next = streams_b;
         params->reset();
 
         auto list = queue->begin("glm5_next decode");
@@ -1407,8 +1441,8 @@ struct GpuRunner::Impl {
 
         embed_tokens(tokens, static_cast<float*>(pass_streams_a->contents()));
 
-        MTL::Buffer* cur = pass_streams_a;
-        MTL::Buffer* next = pass_streams_b;
+        GpuBuf cur = pass_streams_a;
+        GpuBuf next = pass_streams_b;
         std::vector<std::int32_t> ids_i32(T * k_count);
         std::vector<int> wanted;
         std::vector<int> next_wanted;
@@ -1470,8 +1504,7 @@ struct GpuRunner::Impl {
                     encode_fp8_mlp(enc, g.shared_gate, g.shared_up, g.shared_down, normed_t,
                                    addr(pass_shared_y, t * hidden));
                     matvec(enc, g.router, normed_t, addr(scratch[1]));
-                    const Address ids_t =
-                        pass_ids->gpuAddress() + t * k_count * sizeof(std::uint32_t);
+                    const Address ids_t = pass_ids.address + t * k_count * sizeof(std::uint32_t);
                     const Address wts_t = addr(pass_weights, t * k_count);
                     step(enc, "glm5_next_router",
                          {addr(scratch[1]), g.router_bias, ids_t, wts_t, param(rp)}, 1,
@@ -1603,8 +1636,8 @@ struct GpuRunner::Impl {
                     .pad = 0,
                 };
                 step(cenc, "glm5_next_expert_gate_up_pass",
-                     {addr(pass_normed), addr(pass_eh), pass_products->gpuAddress(),
-                      pass_rows->gpuAddress(), param(gu_p)},
+                     {addr(pass_normed), addr(pass_eh), pass_products.address, pass_rows.address,
+                      param(gu_p)},
                      chunk_rows * gu_groups, kThreads);
 
                 const std::size_t dn_groups = groups_of(hidden, kRowsPerGroup);
@@ -1619,8 +1652,8 @@ struct GpuRunner::Impl {
                     .pad = 0,
                 };
                 step(cenc, "glm5_next_expert_down_pass",
-                     {addr(pass_eh), addr(pass_ed), pass_products->gpuAddress(),
-                      pass_rows->gpuAddress(), param(dn_p)},
+                     {addr(pass_eh), addr(pass_ed), pass_products.address, pass_rows.address,
+                      param(dn_p)},
                      chunk_rows * dn_groups, kThreads);
 
                 const Glm5NextPassSumParams sum_p{
@@ -1632,7 +1665,7 @@ struct GpuRunner::Impl {
                     .pad = 0,
                 };
                 elementwise(cenc, "glm5_next_expert_sum_pass",
-                            {pass_erow->gpuAddress(), addr(pass_weights), addr(pass_ed),
+                            {pass_erow.address, addr(pass_weights), addr(pass_ed),
                              addr(pass_shared_y), addr(pass_block_out), param(sum_p)},
                             T * hidden);
 

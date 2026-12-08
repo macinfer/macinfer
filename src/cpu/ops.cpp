@@ -310,17 +310,30 @@ void matmul_bf16(std::span<const Bf16Product> products, std::size_t cols, std::s
             const std::size_t stop = std::min(end, starts[p + 1]);
             // Token groups outside, rows inside: the x of 4 tokens stays in the L1 cache
             // while the range's weight rows pass, and the range's rows stay in L2.
-            for (std::size_t t0 = 0; t0 < tokens; t0 += 4) {
-                const std::size_t count = std::min<std::size_t>(4, tokens - t0);
-                const float* x = product.x.data() + t0 * cols;
-                for (std::size_t r = begin - starts[p]; r < stop - starts[p]; ++r) {
-                    std::array<float, 4> sums{};
-                    dot_bf16_count(count, product.w + r * cols, x, cols, cols, sums.data());
-                    for (std::size_t i = 0; i < count; ++i) {
-                        product.y[(t0 + i) * rows + r] =
-                            product.bias.empty() ? sums[i] : sums[i] + bf16(product.bias[r]);
+            const auto run_bf16 = [&]<bool HasBias>() {
+                for (std::size_t t0 = 0; t0 < tokens; t0 += 4) {
+                    const std::size_t count = std::min<std::size_t>(4, tokens - t0);
+                    const float* x = product.x.data() + t0 * cols;
+                    for (std::size_t r = begin - starts[p]; r < stop - starts[p]; ++r) {
+                        std::array<float, 4> sums{};
+                        dot_bf16_count(count, product.w + r * cols, x, cols, cols, sums.data());
+                        if constexpr (HasBias) {
+                            const float b = bf16(product.bias[r]);
+                            for (std::size_t i = 0; i < count; ++i) {
+                                product.y[(t0 + i) * rows + r] = sums[i] + b;
+                            }
+                        } else {
+                            for (std::size_t i = 0; i < count; ++i) {
+                                product.y[(t0 + i) * rows + r] = sums[i];
+                            }
+                        }
                     }
                 }
+            };
+            if (product.bias.empty()) {
+                run_bf16.template operator()<false>();
+            } else {
+                run_bf16.template operator()<true>();
             }
             begin = stop;
         }
@@ -374,12 +387,17 @@ void matmul_mxfp4(std::span<const Mxfp4Tokens> products, std::size_t rows, std::
     const std::size_t* starts = first.data();
 
     // Rows first_row..last_row of one product, for all its tokens.
-    auto run_rows = [&](std::size_t p, std::size_t first_row, std::size_t last_row) {
+    auto run_rows_impl = [&]<bool HasBias>(std::size_t p, std::size_t first_row,
+                                           std::size_t last_row) {
         const Mxfp4Tokens& product = products[p];
         const float* xs = split + starts[p] * cols;
         const std::size_t tokens = product.x.size();
         auto store = [&](std::size_t t, std::size_t r, float value) {
-            product.y[t][r] = product.bias.empty() ? value : value + bf16(product.bias[r]);
+            if constexpr (HasBias) {
+                product.y[t][r] = value + bf16(product.bias[r]);
+            } else {
+                product.y[t][r] = value;
+            }
         };
         if (tokens == 1) {
             // Pairs of rows share each load of x, then an odd last row alone (ADR-007).
@@ -408,10 +426,24 @@ void matmul_mxfp4(std::span<const Mxfp4Tokens> products, std::size_t rows, std::
                 dot_mxfp4_count(count, product.blocks + r * groups * 16,
                                 product.scales + r * groups, groups, xs + t0 * cols, cols,
                                 sums.data());
-                for (std::size_t i = 0; i < count; ++i) {
-                    store(t0 + i, r, sums[i]);
+                if constexpr (HasBias) {
+                    const float b = bf16(product.bias[r]);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        product.y[t0 + i][r] = sums[i] + b;
+                    }
+                } else {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        product.y[t0 + i][r] = sums[i];
+                    }
                 }
             }
+        }
+    };
+    auto run_rows = [&](std::size_t p, std::size_t first_row, std::size_t last_row) {
+        if (products[p].bias.empty()) {
+            run_rows_impl.template operator()<false>(p, first_row, last_row);
+        } else {
+            run_rows_impl.template operator()<true>(p, first_row, last_row);
         }
     };
     // One index space over the rows of all products: index i is row i % rows of product

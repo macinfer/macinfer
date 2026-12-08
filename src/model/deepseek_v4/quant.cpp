@@ -14,14 +14,17 @@ namespace {
 // grid step stays 2^(min_exponent - mantissa_bits): the subnormal numbers. a / step is
 // exact, because step is a power of two, so std::nearbyint gives the round to nearest,
 // ties to even of the hardware casts.
-float round_to_grid(float a, int mantissa_bits, int min_exponent) {
+template <int MantissaBits, int MinExponent> float round_to_grid(float a) noexcept {
     if (a == 0.0f) {
         return 0.0f;
     }
-    int exponent = 0;
-    std::frexp(a, &exponent); // a = m * 2^exponent with m in [0.5, 1)
-    exponent = std::max(exponent - 1, min_exponent);
-    const float step = std::ldexp(1.0f, exponent - mantissa_bits);
+    // For positive float32 values, the biased exponent field minus 127 equals floor(log2(a))
+    // for normals and -127 for subnormals (which clamps to MinExponent below).
+    const auto bits = std::bit_cast<std::uint32_t>(a);
+    const int raw_exp = static_cast<int>((bits >> 23U) & 0xFFU) - 127;
+    const int exponent = std::max(raw_exp, MinExponent);
+    const float step =
+        std::bit_cast<float>(static_cast<std::uint32_t>(exponent - MantissaBits + 127) << 23U);
     return std::nearbyint(a / step) * step;
 }
 
@@ -42,22 +45,14 @@ void round_trip_block(std::span<float> block, float min_amax, float inverse_limi
 
 } // namespace
 
-float pow2_ceil(float x) noexcept {
-    const auto bits = std::bit_cast<std::uint32_t>(x);
-    const auto exponent = static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 127;
-    const bool exact = (bits & 0x7FFFFFU) == 0;
-    const auto result = static_cast<std::uint32_t>(exponent + (exact ? 0 : 1) + 127) << 23U;
-    return std::bit_cast<float>(result);
-}
-
 float round_to_e4m3(float x) noexcept {
     // E4M3: 3 mantissa bits, smallest normal 2^-6, largest value 448.
-    return std::copysign(std::min(round_to_grid(std::fabs(x), 3, -6), 448.0f), x);
+    return std::copysign(std::min(round_to_grid<3, -6>(std::fabs(x)), 448.0f), x);
 }
 
 float round_to_e2m1(float x) noexcept {
     // E2M1: 1 mantissa bit, smallest normal 2^0, largest value 6.
-    return std::copysign(std::min(round_to_grid(std::fabs(x), 1, 0), 6.0f), x);
+    return std::copysign(std::min(round_to_grid<1, 0>(std::fabs(x)), 6.0f), x);
 }
 
 void fp8_round_trip(std::span<float> x, std::size_t block) {
@@ -70,9 +65,10 @@ void fp8_round_trip(std::span<float> x, std::size_t block) {
 void fp4_round_trip(std::span<float> x) {
     constexpr std::size_t kBlock = 32;
     assert(x.size() % kBlock == 0);
-    const float min_amax = 6.0f * std::ldexp(1.0f, -126);
+    // 6 * 2^-126, where 0x00800000 is the IEEE-754 float32 bit pattern for 2^-126.
+    constexpr float kMinAmax = 6.0f * std::bit_cast<float>(0x00800000U);
     for (std::size_t begin = 0; begin < x.size(); begin += kBlock) {
-        round_trip_block(x.subspan(begin, kBlock), min_amax, 1.0f / 6.0f, 6.0f, round_to_e2m1);
+        round_trip_block(x.subspan(begin, kBlock), kMinAmax, 1.0f / 6.0f, 6.0f, round_to_e2m1);
     }
 }
 

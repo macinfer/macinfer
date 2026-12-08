@@ -16,7 +16,8 @@ kernel void glm5_next_matvec_bf16(device const ushort4* w [[buffer(0)]],
     if (row >= p.rows) {
         return;
     }
-    const uint quads = p.cols / 4;
+    const uint cols = GLM5_CONST_OR(kGlm5FcMatvecCols, p.cols);
+    const uint quads = cols / 4;
     device const ushort4* w_row = w + ulong(row) * quads;
     float sum = 0.0f;
     for (uint q = lane; q < quads; q += 32) {
@@ -41,7 +42,8 @@ kernel void glm5_next_matvec_bf16_wide(device const ushort4* w [[buffer(0)]],
     if (row >= p.rows) {
         return;
     }
-    const uint quads = p.cols / 4;
+    const uint cols = GLM5_CONST_OR(kGlm5FcMatvecCols, p.cols);
+    const uint quads = cols / 4;
     device const ushort4* w_row = w + ulong(row) * quads;
     float sum = 0.0f;
     for (uint q = tid; q < quads; q += kGlm5Threads) {
@@ -75,10 +77,16 @@ kernel void glm5_next_matvec_fp8(device const uchar4* w [[buffer(0)]],
     if (row >= p.rows) {
         return;
     }
-    const uint quads = p.cols / 4;
-    const uint quads_per_block = p.block_cols / 4;
+    const uint cols = GLM5_CONST_OR(kGlm5FcMatvecCols, p.cols);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
+    const uint scale_cols = (kGlm5FcMatvecCols_defined && kGlm5FcFp8Block_defined)
+                                ? ((cols + block_cols - 1) / block_cols)
+                                : p.scale_cols;
+    const uint quads = cols / 4;
+    const uint quads_per_block = block_cols / 4;
     device const uchar4* w_row = w + ulong(row) * quads;
-    device const float* row_scales = scales + ulong(row / p.block_rows) * p.scale_cols;
+    device const float* row_scales = scales + ulong(row / block_rows) * scale_cols;
     float sum = 0.0f;
     for (uint q = lane; q < quads; q += 32) {
         const float scale = row_scales[q / quads_per_block];
@@ -103,10 +111,16 @@ kernel void glm5_next_matvec_fp8_wide(device const uchar4* w [[buffer(0)]],
     if (row >= p.rows) {
         return;
     }
-    const uint quads = p.cols / 4;
-    const uint quads_per_block = p.block_cols / 4;
+    const uint cols = GLM5_CONST_OR(kGlm5FcMatvecCols, p.cols);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
+    const uint scale_cols = (kGlm5FcMatvecCols_defined && kGlm5FcFp8Block_defined)
+                                ? ((cols + block_cols - 1) / block_cols)
+                                : p.scale_cols;
+    const uint quads = cols / 4;
+    const uint quads_per_block = block_cols / 4;
     device const uchar4* w_row = w + ulong(row) * quads;
-    device const float* row_scales = scales + ulong(row / p.block_rows) * p.scale_cols;
+    device const float* row_scales = scales + ulong(row / block_rows) * scale_cols;
     float sum = 0.0f;
     for (uint q = tid; q < quads; q += kGlm5Threads) {
         const float scale = row_scales[q / quads_per_block];
@@ -135,14 +149,15 @@ kernel void glm5_next_rms_norm(device const float* x [[buffer(0)]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint simdgroup [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
+    const uint size = GLM5_CONST_OR(kGlm5FcNormSize, p.size);
     float squares = 0.0f;
-    for (uint c = tid; c < p.size; c += kGlm5Threads) {
+    for (uint c = tid; c < size; c += kGlm5Threads) {
         squares += x[c] * x[c];
     }
     threadgroup float partial[kGlm5SimdGroups];
     const float total = glm5_group_sum(squares, partial, kGlm5Threads, simdgroup, lane);
-    const float scale = 1.0f / metal::precise::sqrt(total / float(p.size) + p.eps);
-    for (uint c = tid; c < p.size; c += kGlm5Threads) {
+    const float scale = 1.0f / metal::precise::sqrt(total / float(size) + p.eps);
+    for (uint c = tid; c < size; c += kGlm5Threads) {
         out[c] = x[c] * scale * weight[c];
     }
 }
@@ -156,20 +171,21 @@ kernel void glm5_next_layer_norm(device const float* x [[buffer(0)]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint simdgroup [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint size = GLM5_CONST_OR(kGlm5FcNormSize, p.size);
     threadgroup float partial[kGlm5SimdGroups];
     float sum = 0.0f;
-    for (uint c = tid; c < p.size; c += kGlm5Threads) {
+    for (uint c = tid; c < size; c += kGlm5Threads) {
         sum += x[c];
     }
-    const float mean = glm5_group_sum(sum, partial, kGlm5Threads, simdgroup, lane) / float(p.size);
+    const float mean = glm5_group_sum(sum, partial, kGlm5Threads, simdgroup, lane) / float(size);
     float var = 0.0f;
-    for (uint c = tid; c < p.size; c += kGlm5Threads) {
+    for (uint c = tid; c < size; c += kGlm5Threads) {
         const float d = x[c] - mean;
         var += d * d;
     }
     const float total_var = glm5_group_sum(var, partial, kGlm5Threads, simdgroup, lane);
-    const float inv = 1.0f / metal::precise::sqrt(total_var / float(p.size) + p.eps);
-    for (uint c = tid; c < p.size; c += kGlm5Threads) {
+    const float inv = 1.0f / metal::precise::sqrt(total_var / float(size) + p.eps);
+    for (uint c = tid; c < size; c += kGlm5Threads) {
         out[c] = (x[c] - mean) * inv * weight[c] + bias[c];
     }
 }
@@ -184,10 +200,13 @@ kernel void glm5_next_hc_mixes(device const float* streams [[buffer(0)]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint simdgroup [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
-    if (m >= p.mixes) {
+    const uint hc = GLM5_CONST_OR(kGlm5FcHc, p.hc);
+    const uint dim = GLM5_CONST_OR(kGlm5FcHidden, p.dim);
+    const uint mix_count = kGlm5FcHc_defined ? ((2 + hc) * hc) : p.mixes;
+    if (m >= mix_count) {
         return;
     }
-    const uint width = p.hc * p.dim;
+    const uint width = hc * dim;
     const uint quads = width / 4;
     device const float4* x = reinterpret_cast<device const float4*>(streams);
     device const ushort4* row = fn + ulong(m) * quads;
@@ -254,7 +273,8 @@ kernel void glm5_next_hc_pre(device const float* streams [[buffer(0)]],
                 c[j * hc + k] = c[j * hc + k] / sum + p.hc_eps;
             }
         }
-        for (uint it = 0; it < p.sinkhorn_iters; ++it) {
+        const uint sinkhorn_iters = GLM5_CONST_OR(kGlm5FcSinkhornIters, p.sinkhorn_iters);
+        for (uint it = 0; it < sinkhorn_iters; ++it) {
             if (it > 0) {
                 for (uint j = 0; j < hc; ++j) {
                     float sum = 0.0f;
@@ -281,10 +301,11 @@ kernel void glm5_next_hc_pre(device const float* streams [[buffer(0)]],
         }
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    for (uint d = tid; d < p.dim; d += kGlm5Threads) {
+    const uint dim = GLM5_CONST_OR(kGlm5FcHidden, p.dim);
+    for (uint d = tid; d < dim; d += kGlm5Threads) {
         float sum = 0.0f;
         for (uint j = 0; j < hc; ++j) {
-            sum += pre[j] * streams[j * p.dim + d];
+            sum += pre[j] * streams[j * dim + d];
         }
         collapsed[d] = sum;
     }
@@ -298,15 +319,17 @@ kernel void glm5_next_hc_post(device const float* layer_out [[buffer(0)]],
                               device float* out [[buffer(4)]],
                               constant Glm5NextHcPostParams& p [[buffer(5)]],
                               uint i [[thread_position_in_grid]]) {
-    const uint width = p.hc * p.dim;
+    const uint hc = GLM5_CONST_OR(kGlm5FcHc, p.hc);
+    const uint dim = GLM5_CONST_OR(kGlm5FcHidden, p.dim);
+    const uint width = hc * dim;
     if (i >= width) {
         return;
     }
-    const uint j = i / p.dim;
-    const uint d = i % p.dim;
+    const uint j = i / dim;
+    const uint d = i % dim;
     float mixed = 0.0f;
-    for (uint k = 0; k < p.hc; ++k) {
-        mixed += comb[k * p.hc + j] * streams[k * p.dim + d];
+    for (uint k = 0; k < hc; ++k) {
+        mixed += comb[k * hc + j] * streams[k * dim + d];
     }
     out[i] = post[j] * layer_out[d] + mixed;
 }
@@ -316,14 +339,16 @@ kernel void glm5_next_hc_head(device const float* streams [[buffer(0)]],
                               device float* out [[buffer(1)]],
                               constant Glm5NextHcPostParams& p [[buffer(2)]],
                               uint d [[thread_position_in_grid]]) {
-    if (d >= p.dim) {
+    const uint hc = GLM5_CONST_OR(kGlm5FcHc, p.hc);
+    const uint dim = GLM5_CONST_OR(kGlm5FcHidden, p.dim);
+    if (d >= dim) {
         return;
     }
     float sum = 0.0f;
-    for (uint j = 0; j < p.hc; ++j) {
-        sum += streams[j * p.dim + d];
+    for (uint j = 0; j < hc; ++j) {
+        sum += streams[j * dim + d];
     }
-    out[d] = sum / float(p.hc);
+    out[d] = sum / float(hc);
 }
 
 // Fused FP8 gate_proj + up_proj + clamped SwiGLU (for dense MLPs and shared experts).
@@ -341,12 +366,18 @@ kernel void glm5_next_gate_up_fp8(device const uchar4* gate [[buffer(0)]],
     if (row >= p.rows) {
         return;
     }
-    const uint quads = p.cols / 4;
-    const uint quads_per_block = p.block_cols / 4;
+    const uint cols = GLM5_CONST_OR(kGlm5FcMatvecCols, p.cols);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
+    const uint scale_cols = (kGlm5FcMatvecCols_defined && kGlm5FcFp8Block_defined)
+                                ? ((cols + block_cols - 1) / block_cols)
+                                : p.scale_cols;
+    const uint quads = cols / 4;
+    const uint quads_per_block = block_cols / 4;
     device const uchar4* g_row = gate + ulong(row) * quads;
     device const uchar4* u_row = up + ulong(row) * quads;
-    device const float* gs = gate_scales + ulong(row / p.block_rows) * p.scale_cols;
-    device const float* us = up_scales + ulong(row / p.block_rows) * p.scale_cols;
+    device const float* gs = gate_scales + ulong(row / block_rows) * scale_cols;
+    device const float* us = up_scales + ulong(row / block_rows) * scale_cols;
     float g_sum = 0.0f;
     float u_sum = 0.0f;
     for (uint q = lane; q < quads; q += 32) {
@@ -381,7 +412,13 @@ kernel void glm5_next_router(device const float* logits [[buffer(0)]],
     threadgroup uint best_idx[kGroups];
     threadgroup uint picked[MACINFER_GLM5_NEXT_MAX_TOP_K];
 
-    const bool valid = tid < p.experts;
+    const uint num_experts = GLM5_CONST_OR(kGlm5FcNumExperts, p.experts);
+    const uint top_k = GLM5_CONST_OR(kGlm5FcExpertsK, p.top_k);
+    const uint n_group = GLM5_CONST_OR(kGlm5FcNGroup, p.n_group);
+    const uint topk_group = GLM5_CONST_OR(kGlm5FcTopkGroup, p.topk_group);
+    const bool norm_topk = GLM5_CONST_OR(kGlm5FcNormTopk, p.norm_topk_prob != 0);
+
+    const bool valid = tid < num_experts;
     if (valid) {
         const float s = glm5_sigmoid(logits[tid]);
         scores[tid] = s;
@@ -393,11 +430,11 @@ kernel void glm5_next_router(device const float* logits [[buffer(0)]],
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
     // Optional group top-k masking (matching moe.cpp when n_group > 1 and topk_group < n_group).
-    if (tid == 0 && p.n_group > 1 && p.topk_group < p.n_group) {
-        const uint gsize = p.experts / p.n_group;
+    if (tid == 0 && n_group > 1 && topk_group < n_group) {
+        const uint gsize = num_experts / n_group;
         float gscore[64];
         bool gkeep[64];
-        for (uint g = 0; g < p.n_group; ++g) {
+        for (uint g = 0; g < n_group; ++g) {
             float top1 = -FLT_MAX;
             float top2 = -FLT_MAX;
             for (uint i = 0; i < gsize; ++i) {
@@ -412,10 +449,10 @@ kernel void glm5_next_router(device const float* logits [[buffer(0)]],
             gscore[g] = gsize >= 2 ? (top1 + top2) : top1;
             gkeep[g] = false;
         }
-        for (uint k = 0; k < p.topk_group; ++k) {
+        for (uint k = 0; k < topk_group; ++k) {
             float best = -FLT_MAX;
             uint win = 0;
-            for (uint g = 0; g < p.n_group; ++g) {
+            for (uint g = 0; g < n_group; ++g) {
                 if (!gkeep[g] && gscore[g] > best) {
                     best = gscore[g];
                     win = g;
@@ -423,7 +460,7 @@ kernel void glm5_next_router(device const float* logits [[buffer(0)]],
             }
             gkeep[win] = true;
         }
-        for (uint g = 0; g < p.n_group; ++g) {
+        for (uint g = 0; g < n_group; ++g) {
             if (!gkeep[g]) {
                 for (uint i = 0; i < gsize; ++i) {
                     biased[g * gsize + i] = -FLT_MAX;
@@ -434,7 +471,7 @@ kernel void glm5_next_router(device const float* logits [[buffer(0)]],
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
     bool taken = !valid;
-    for (uint k = 0; k < p.top_k; ++k) {
+    for (uint k = 0; k < top_k; ++k) {
         const float cand = taken ? -FLT_MAX : biased[tid];
         const float gbest = metal::simd_max(cand);
         const uint gidx = metal::simd_min(cand == gbest ? tid : 0xffffffffu);
@@ -460,11 +497,11 @@ kernel void glm5_next_router(device const float* logits [[buffer(0)]],
 
     if (tid == 0) {
         float sum = 0.0f;
-        for (uint k = 0; k < p.top_k; ++k) {
+        for (uint k = 0; k < top_k; ++k) {
             sum += scores[picked[k]];
         }
-        const float denom = p.norm_topk_prob != 0 ? (sum + 1e-20f) : 1.0f;
-        for (uint k = 0; k < p.top_k; ++k) {
+        const float denom = norm_topk ? (sum + 1e-20f) : 1.0f;
+        for (uint k = 0; k < top_k; ++k) {
             experts[k] = picked[k];
             weights[k] = (scores[picked[k]] / denom) * p.routed_scaling_factor;
         }
@@ -479,19 +516,27 @@ kernel void glm5_next_experts_gate_up(device const float4* x [[buffer(0)]],
                                       uint group [[threadgroup_position_in_grid]],
                                       uint simdgroup [[simdgroup_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]]) {
-    const uint k = group / p.groups_per_product;
-    const uint row = (group % p.groups_per_product) * kGlm5RowsPerGroup + simdgroup;
-    if (k >= p.products || row >= p.inter) {
+    const uint hidden = GLM5_CONST_OR(kGlm5FcHidden, p.hidden);
+    const uint inter = GLM5_CONST_OR(kGlm5FcMoeInter, p.inter);
+    const uint products_count = GLM5_CONST_OR(kGlm5FcExpertsK, p.products);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
+    const uint groups_per_product = kGlm5FcMoeInter_defined
+                                        ? ((inter + kGlm5RowsPerGroup - 1) / kGlm5RowsPerGroup)
+                                        : p.groups_per_product;
+    const uint k = group / groups_per_product;
+    const uint row = (group % groups_per_product) * kGlm5RowsPerGroup + simdgroup;
+    if (k >= products_count || row >= inter) {
         return;
     }
     const Glm5NextExpertProduct e = products[k];
-    const uint quads = p.hidden / 4;
-    const uint quads_per_block = p.block_cols / 4;
-    const uint scale_cols = (p.hidden + p.block_cols - 1) / p.block_cols;
+    const uint quads = hidden / 4;
+    const uint quads_per_block = block_cols / 4;
+    const uint scale_cols = (hidden + block_cols - 1) / block_cols;
     device const uchar4* g = reinterpret_cast<device const uchar4*>(e.gate) + ulong(row) * quads;
     device const uchar4* u = reinterpret_cast<device const uchar4*>(e.up) + ulong(row) * quads;
-    device const float* gs = e.gate_scales + (row / p.block_rows) * scale_cols;
-    device const float* us = e.up_scales + (row / p.block_rows) * scale_cols;
+    device const float* gs = e.gate_scales + (row / block_rows) * scale_cols;
+    device const float* us = e.up_scales + (row / block_rows) * scale_cols;
     float g_sum = 0.0f;
     float u_sum = 0.0f;
     for (uint q = lane; q < quads; q += 32) {
@@ -503,7 +548,7 @@ kernel void glm5_next_experts_gate_up(device const float4* x [[buffer(0)]],
     g_sum = metal::simd_sum(g_sum);
     u_sum = metal::simd_sum(u_sum);
     if (lane == 0) {
-        h[k * p.inter + row] = glm5_clamped_swiglu(g_sum, u_sum, p.limit);
+        h[k * inter + row] = glm5_clamped_swiglu(g_sum, u_sum, p.limit);
     }
 }
 
@@ -517,20 +562,25 @@ kernel void glm5_next_experts_down(device const float* h [[buffer(0)]],
                                    uint group [[threadgroup_position_in_grid]],
                                    uint simdgroup [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]]) {
+    const uint hidden = GLM5_CONST_OR(kGlm5FcHidden, p.hidden);
+    const uint inter = GLM5_CONST_OR(kGlm5FcMoeInter, p.inter);
+    const uint products_count = GLM5_CONST_OR(kGlm5FcExpertsK, p.products);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
     const uint row = group * kGlm5RowsPerGroup + simdgroup;
-    if (row >= p.hidden) {
+    if (row >= hidden) {
         return;
     }
-    const uint quads = p.inter / 4;
-    const uint quads_per_block = p.block_cols / 4;
-    const uint scale_cols = (p.inter + p.block_cols - 1) / p.block_cols;
+    const uint quads = inter / 4;
+    const uint quads_per_block = block_cols / 4;
+    const uint scale_cols = (inter + block_cols - 1) / block_cols;
     float total = 0.0f;
-    for (uint k = 0; k < p.products; ++k) {
+    for (uint k = 0; k < products_count; ++k) {
         const Glm5NextExpertProduct e = products[k];
         device const uchar4* d =
             reinterpret_cast<device const uchar4*>(e.down) + ulong(row) * quads;
-        device const float* ds = e.down_scales + (row / p.block_rows) * scale_cols;
-        device const float4* hk = reinterpret_cast<device const float4*>(h + k * p.inter);
+        device const float* ds = e.down_scales + (row / block_rows) * scale_cols;
+        device const float4* hk = reinterpret_cast<device const float4*>(h + k * inter);
         float sum = 0.0f;
         for (uint q = lane; q < quads; q += 32) {
             sum += metal::dot(glm5_e4m3x4(d[q]) * ds[q / quads_per_block], hk[q]);
@@ -552,21 +602,28 @@ kernel void glm5_next_expert_gate_up_pass(device const float4* x_all [[buffer(0)
                                           uint group [[threadgroup_position_in_grid]],
                                           uint simdgroup [[simdgroup_index_in_threadgroup]],
                                           uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_idx = group / p.groups_per_row;
-    const uint row = (group % p.groups_per_row) * kGlm5RowsPerGroup + simdgroup;
-    if (row_idx >= p.rows || row >= p.inter) {
+    const uint hidden = GLM5_CONST_OR(kGlm5FcHidden, p.hidden);
+    const uint inter = GLM5_CONST_OR(kGlm5FcMoeInter, p.inter);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
+    const uint groups_per_row = kGlm5FcMoeInter_defined
+                                    ? ((inter + kGlm5RowsPerGroup - 1) / kGlm5RowsPerGroup)
+                                    : p.groups_per_row;
+    const uint row_idx = group / groups_per_row;
+    const uint row = (group % groups_per_row) * kGlm5RowsPerGroup + simdgroup;
+    if (row_idx >= p.rows || row >= inter) {
         return;
     }
     const Glm5NextPassRow r = pass_rows[row_idx];
     const Glm5NextExpertProduct e = products[r.product];
-    const uint quads = p.hidden / 4;
-    const uint quads_per_block = p.block_cols / 4;
-    const uint scale_cols = (p.hidden + p.block_cols - 1) / p.block_cols;
+    const uint quads = hidden / 4;
+    const uint quads_per_block = block_cols / 4;
+    const uint scale_cols = (hidden + block_cols - 1) / block_cols;
     device const float4* x = x_all + ulong(r.token) * quads;
     device const uchar4* g = reinterpret_cast<device const uchar4*>(e.gate) + ulong(row) * quads;
     device const uchar4* u = reinterpret_cast<device const uchar4*>(e.up) + ulong(row) * quads;
-    device const float* gs = e.gate_scales + (row / p.block_rows) * scale_cols;
-    device const float* us = e.up_scales + (row / p.block_rows) * scale_cols;
+    device const float* gs = e.gate_scales + (row / block_rows) * scale_cols;
+    device const float* us = e.up_scales + (row / block_rows) * scale_cols;
     float g_sum = 0.0f;
     float u_sum = 0.0f;
     for (uint q = lane; q < quads; q += 32) {
@@ -578,7 +635,7 @@ kernel void glm5_next_expert_gate_up_pass(device const float4* x_all [[buffer(0)
     g_sum = metal::simd_sum(g_sum);
     u_sum = metal::simd_sum(u_sum);
     if (lane == 0) {
-        h_out[ulong(row_idx) * p.inter + row] = glm5_clamped_swiglu(g_sum, u_sum, p.limit);
+        h_out[ulong(row_idx) * inter + row] = glm5_clamped_swiglu(g_sum, u_sum, p.limit);
     }
 }
 
@@ -591,26 +648,33 @@ kernel void glm5_next_expert_down_pass(device const float4* h_all [[buffer(0)]],
                                        uint group [[threadgroup_position_in_grid]],
                                        uint simdgroup [[simdgroup_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_idx = group / p.groups_per_row;
-    const uint row = (group % p.groups_per_row) * kGlm5RowsPerGroup + simdgroup;
-    if (row_idx >= p.rows || row >= p.hidden) {
+    const uint hidden = GLM5_CONST_OR(kGlm5FcHidden, p.hidden);
+    const uint inter = GLM5_CONST_OR(kGlm5FcMoeInter, p.inter);
+    const uint block_rows = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_rows);
+    const uint block_cols = GLM5_CONST_OR(kGlm5FcFp8Block, p.block_cols);
+    const uint groups_per_row = kGlm5FcHidden_defined
+                                    ? ((hidden + kGlm5RowsPerGroup - 1) / kGlm5RowsPerGroup)
+                                    : p.groups_per_row;
+    const uint row_idx = group / groups_per_row;
+    const uint row = (group % groups_per_row) * kGlm5RowsPerGroup + simdgroup;
+    if (row_idx >= p.rows || row >= hidden) {
         return;
     }
     const Glm5NextPassRow r = pass_rows[row_idx];
     const Glm5NextExpertProduct e = products[r.product];
-    const uint quads = p.inter / 4;
-    const uint quads_per_block = p.block_cols / 4;
-    const uint scale_cols = (p.inter + p.block_cols - 1) / p.block_cols;
+    const uint quads = inter / 4;
+    const uint quads_per_block = block_cols / 4;
+    const uint scale_cols = (inter + block_cols - 1) / block_cols;
     device const float4* h = h_all + ulong(row_idx) * quads;
     device const uchar4* d = reinterpret_cast<device const uchar4*>(e.down) + ulong(row) * quads;
-    device const float* ds = e.down_scales + (row / p.block_rows) * scale_cols;
+    device const float* ds = e.down_scales + (row / block_rows) * scale_cols;
     float sum = 0.0f;
     for (uint q = lane; q < quads; q += 32) {
         sum += metal::dot(glm5_e4m3x4(d[q]) * ds[q / quads_per_block], h[q]);
     }
     sum = metal::simd_sum(sum);
     if (lane == 0) {
-        ed_out[ulong(row_idx) * p.hidden + row] = sum;
+        ed_out[ulong(row_idx) * hidden + row] = sum;
     }
 }
 
@@ -622,18 +686,20 @@ kernel void glm5_next_expert_sum_pass(device const uint* erow [[buffer(0)]],
                                       device float* out [[buffer(4)]],
                                       constant Glm5NextPassSumParams& p [[buffer(5)]],
                                       uint i [[thread_position_in_grid]]) {
-    const uint total_elems = p.tokens * p.hidden;
+    const uint hidden = GLM5_CONST_OR(kGlm5FcHidden, p.hidden);
+    const uint k = GLM5_CONST_OR(kGlm5FcExpertsK, p.k);
+    const uint total_elems = p.tokens * hidden;
     if (i >= total_elems) {
         return;
     }
-    const uint tok = i / p.hidden;
-    const uint d = i % p.hidden;
+    const uint tok = i / hidden;
+    const uint d = i % hidden;
     float acc = p.row0 == 0 ? shared_y[i] : out[i];
-    const uint base = tok * p.k;
-    for (uint j = 0; j < p.k; ++j) {
+    const uint base = tok * k;
+    for (uint j = 0; j < k; ++j) {
         const uint r = erow[base + j];
         if (r >= p.row0 && r < p.row0 + p.rows) {
-            acc += weights[base + j] * ed[ulong(r - p.row0) * p.hidden + d];
+            acc += weights[base + j] * ed[ulong(r - p.row0) * hidden + d];
         }
     }
     out[i] = acc;
@@ -648,23 +714,28 @@ kernel void glm5_next_conv_step(device const float* q_raw [[buffer(0)]],
                                 device float* out [[buffer(5)]],
                                 constant Glm5NextConvParams& p [[buffer(6)]],
                                 uint c [[thread_position_in_grid]]) {
-    const uint channels = 3 * p.qkv_dim;
+    const uint qkv_dim = (kGlm5FcKdaHeads_defined && kGlm5FcKdaDim_defined)
+                             ? (kGlm5FcKdaHeads * kGlm5FcKdaDim)
+                             : p.qkv_dim;
+    const uint taps = GLM5_CONST_OR(kGlm5FcConvTaps, p.taps);
+    const uint state_rows = GLM5_CONST_OR(kGlm5FcConvStateRows, p.state_rows);
+    const uint channels = 3 * qkv_dim;
     if (c >= channels) {
         return;
     }
     float x_val = 0.0f;
-    if (c < p.qkv_dim) {
+    if (c < qkv_dim) {
         x_val = q_raw[c];
-    } else if (c < 2 * p.qkv_dim) {
-        x_val = k_raw[c - p.qkv_dim];
+    } else if (c < 2 * qkv_dim) {
+        x_val = k_raw[c - qkv_dim];
     } else {
-        x_val = v_raw[c - 2 * p.qkv_dim];
+        x_val = v_raw[c - 2 * qkv_dim];
     }
-    float sum = weight[c * p.taps + p.taps - 1] * x_val;
-    for (uint k = 0; k + 1 < p.taps; ++k) {
-        const uint back = p.taps - 1 - k;
-        const uint row = (p.head + p.state_rows - back) % p.state_rows;
-        sum += weight[c * p.taps + k] * state[ulong(row) * channels + c];
+    float sum = weight[c * taps + taps - 1] * x_val;
+    for (uint k = 0; k + 1 < taps; ++k) {
+        const uint back = taps - 1 - k;
+        const uint row = (p.head + state_rows - back) % state_rows;
+        sum += weight[c * taps + k] * state[ulong(row) * channels + c];
     }
     out[c] = glm5_silu(sum);
     state[ulong(p.head) * channels + c] = x_val;

@@ -133,6 +133,7 @@ struct GpuRunner::Impl {
     GpuRunnerOptions options;
     std::optional<metal::Device> device;
     std::optional<metal::PipelineCache> pipelines;
+    std::vector<metal::FunctionConstant> model_constants;
     std::optional<metal::CommandQueue> queue;
     std::optional<metal::ResidencySet> residency;
     std::optional<metal::ParamArena> params;
@@ -279,8 +280,47 @@ struct GpuRunner::Impl {
         return GpuHc{.fn = *fn, .base = *base, .scale = *scale};
     }
 
+    void init_function_constants() {
+        using FC = metal::FunctionConstant;
+        const Glm5NextConfig& c = config;
+        model_constants = {
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_HIDDEN, u32(c.hidden_size)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_HC, u32(c.hc_mult)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_SINKHORN_ITERS, u32(c.hc_sinkhorn_iters)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_KDA_HEADS, u32(c.linear_num_heads)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_KDA_DIM, u32(c.linear_head_dim)),
+            FC::from_bool(MACINFER_GLM5_NEXT_FC_KDA_HAS_LOWER_BOUND,
+                          c.linear_lower_bound.has_value()),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_CONV_TAPS, u32(c.linear_conv_kernel)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_CONV_STATE_ROWS,
+                          u32(std::max(1, c.linear_conv_kernel - 1))),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_ATTN_HEADS, u32(c.num_heads)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_QK_DIM, u32(c.qk_nope_head_dim)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_V_DIM, u32(c.v_head_dim)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_KV_LORA_RANK, u32(c.kv_lora_rank)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_INDEX_HEADS, u32(c.index_heads)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_INDEX_DIM, u32(c.index_head_dim)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_INDEX_KPOOL, u32(c.index_kpool)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_INDEX_PICK, u32(c.index_groups())),
+            FC::from_bool(MACINFER_GLM5_NEXT_FC_INDEX_TAIL, c.index_kpool_always_select_tail),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_MOE_INTER, u32(c.moe_intermediate_size)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_EXPERTS_K, u32(c.experts_per_token)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_NUM_EXPERTS, u32(c.num_experts)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_N_GROUP, u32(c.n_group)),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_TOPK_GROUP, u32(c.topk_group)),
+            FC::from_bool(MACINFER_GLM5_NEXT_FC_NORM_TOPK, c.norm_topk_prob),
+            FC::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK, u32(kFp8Block)),
+        };
+    }
+
     MTL::ComputePipelineState* pipeline(const char* name) {
-        auto found = pipelines->get(name);
+        auto found = pipelines->get(name, model_constants);
+        return found ? *found : nullptr;
+    }
+
+    MTL::ComputePipelineState* pipeline(const char* name,
+                                        std::span<const metal::FunctionConstant> constants) {
+        auto found = pipelines->get(name, constants);
         return found ? *found : nullptr;
     }
 
@@ -304,13 +344,21 @@ struct GpuRunner::Impl {
 
     void matvec(Encoder* e, const GpuMatrix& w, Address x, Address y, bool barrier = true) {
         const Glm5NextMatvecParams p{.rows = u32(w.rows), .cols = u32(w.cols)};
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, u32(w.cols))};
         if (w.rows < kWideRows) {
-            step(e, "glm5_next_matvec_bf16_wide", {w.address, x, y, param(p)}, w.rows, kThreads,
-                 barrier);
+            metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_bf16_wide", fc),
+                            {w.address, x, y, param(p)}, w.rows, kThreads);
+            if (barrier) {
+                metal::barrier(e);
+            }
             return;
         }
-        step(e, "glm5_next_matvec_bf16", {w.address, x, y, param(p)},
-             groups_of(w.rows, kRowsPerGroup), kThreads, barrier);
+        metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_bf16", fc),
+                        {w.address, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup), kThreads);
+        if (barrier) {
+            metal::barrier(e);
+        }
     }
 
     void matvec_fp8(Encoder* e, const GpuFp8Matrix& w, Address x, Address y, bool barrier = true) {
@@ -322,24 +370,42 @@ struct GpuRunner::Impl {
             .scale_cols = u32(w.scale_cols),
             .pad = 0,
         };
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, u32(w.cols)),
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK, u32(kFp8Block))};
         if (w.rows < kWideRows) {
-            step(e, "glm5_next_matvec_fp8_wide", {w.codes, w.scales, x, y, param(p)}, w.rows,
-                 kThreads, barrier);
+            metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_fp8_wide", fc),
+                            {w.codes, w.scales, x, y, param(p)}, w.rows, kThreads);
+            if (barrier) {
+                metal::barrier(e);
+            }
             return;
         }
-        step(e, "glm5_next_matvec_fp8", {w.codes, w.scales, x, y, param(p)},
-             groups_of(w.rows, kRowsPerGroup), kThreads, barrier);
+        metal::dispatch(e, table.get(), pipeline("glm5_next_matvec_fp8", fc),
+                        {w.codes, w.scales, x, y, param(p)}, groups_of(w.rows, kRowsPerGroup),
+                        kThreads);
+        if (barrier) {
+            metal::barrier(e);
+        }
     }
 
     void rms_norm(Encoder* e, Address x, Address weight, Address out, std::size_t size, float eps) {
         const Glm5NextRmsNormParams p{.size = u32(size), .eps = eps};
-        step(e, "glm5_next_rms_norm", {x, weight, out, param(p)}, 1, kThreads);
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_NORM_SIZE, u32(size))};
+        metal::dispatch(e, table.get(), pipeline("glm5_next_rms_norm", fc),
+                        {x, weight, out, param(p)}, 1, kThreads);
+        metal::barrier(e);
     }
 
     void layer_norm(Encoder* e, Address x, Address weight, Address bias, Address out,
                     std::size_t size, float eps) {
         const Glm5NextLayerNormParams p{.size = u32(size), .eps = eps};
-        step(e, "glm5_next_layer_norm", {x, weight, bias, out, param(p)}, 1, kThreads);
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_NORM_SIZE, u32(size))};
+        metal::dispatch(e, table.get(), pipeline("glm5_next_layer_norm", fc),
+                        {x, weight, bias, out, param(p)}, 1, kThreads);
+        metal::barrier(e);
     }
 
     void encode_hc_pre(Encoder* e, const GpuHc& hc, Address cur_streams, Address collapsed_out,
@@ -532,9 +598,14 @@ struct GpuRunner::Impl {
             .scale_cols = u32(gate.scale_cols),
             .limit = config.swiglu_limit,
         };
-        step(e, "glm5_next_gate_up_fp8",
-             {gate.codes, gate.scales, up.codes, up.scales, x, addr(scratch[0]), param(gp)},
-             groups_of(gate.rows, kRowsPerGroup), kThreads);
+        const std::array fc = {
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_MATVEC_COLS, u32(gate.cols)),
+            metal::FunctionConstant::from_uint(MACINFER_GLM5_NEXT_FC_FP8_BLOCK, u32(kFp8Block))};
+        metal::dispatch(
+            e, table.get(), pipeline("glm5_next_gate_up_fp8", fc),
+            {gate.codes, gate.scales, up.codes, up.scales, x, addr(scratch[0]), param(gp)},
+            groups_of(gate.rows, kRowsPerGroup), kThreads);
+        metal::barrier(e);
         matvec_fp8(e, down, addr(scratch[0]), out);
     }
 
@@ -550,6 +621,7 @@ struct GpuRunner::Impl {
             return forward_error(made_pipelines);
         }
         pipelines.emplace(std::move(*made_pipelines));
+        init_function_constants();
         auto made_queue = metal::CommandQueue::create(*device, "glm5_next");
         if (!made_queue) {
             return forward_error(made_queue);

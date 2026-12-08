@@ -16,6 +16,26 @@ constant constexpr uint kInkling2MaxSources = MACINFER_INKLING2_MAX_SOURCES;
 constant constexpr uint kInkling2MaxHeadDim = MACINFER_INKLING2_MAX_HEAD_DIM;
 constant constexpr uint kInkling2LaneValues = kInkling2MaxHeadDim / 32;
 
+// Compile-time specialization constants bound when pipelines compile for a loaded model.
+#define INKLING2_FC_UINT(name, idx)                                                                \
+    constant uint name [[function_constant(idx)]];                                                 \
+    constant bool name##_defined = is_function_constant_defined(name)
+
+#define INKLING2_FC_BOOL(name, idx)                                                                \
+    constant bool name [[function_constant(idx)]];                                                 \
+    constant bool name##_defined = is_function_constant_defined(name)
+
+#define INKLING2_CONST_OR(fc, fallback) ((fc##_defined) ? (fc) : (fallback))
+
+INKLING2_FC_UINT(kInkling2FcHeads, MACINFER_INKLING2_FC_HEADS);
+INKLING2_FC_UINT(kInkling2FcKvHeads, MACINFER_INKLING2_FC_KV_HEADS);
+INKLING2_FC_UINT(kInkling2FcRelDim, MACINFER_INKLING2_FC_REL_DIM);
+INKLING2_FC_UINT(kInkling2FcExtent, MACINFER_INKLING2_FC_EXTENT);
+INKLING2_FC_UINT(kInkling2FcRing, MACINFER_INKLING2_FC_RING);
+INKLING2_FC_UINT(kInkling2FcHidden, MACINFER_INKLING2_FC_HIDDEN);
+INKLING2_FC_BOOL(kInkling2FcNormNoWeight, MACINFER_INKLING2_FC_NORM_NO_WEIGHT);
+INKLING2_FC_UINT(kInkling2FcExpertsK, MACINFER_INKLING2_FC_EXPERTS_K);
+
 // Four BF16 values to float32. A BF16 value is the upper half of a float32.
 inline float4 inkling2_bf16x4(ushort4 v) {
     return as_type<float4>(uint4(v) << 16);

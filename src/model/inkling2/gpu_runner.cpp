@@ -91,6 +91,22 @@ void GpuRunner::dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view 
     metal::dispatch(encoder, table_.get(), pipeline ? *pipeline : nullptr, args, groups, threads);
 }
 
+void GpuRunner::dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                                     std::span<const metal::FunctionConstant> constants,
+                                     std::initializer_list<MTL::GPUAddress> args,
+                                     std::size_t groups, std::size_t threads) {
+    auto pipeline = pipelines_->get(kernel, constants);
+    metal::dispatch(encoder, table_.get(), pipeline ? *pipeline : nullptr, args, groups, threads);
+}
+
+void GpuRunner::dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                                     std::span<const metal::FunctionConstant> constants,
+                                     std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                                     std::size_t threads) {
+    auto pipeline = pipelines_->get(kernel, constants);
+    metal::dispatch(encoder, table_.get(), pipeline ? *pipeline : nullptr, args, groups, threads);
+}
+
 Status GpuRunner::load(const std::filesystem::path& repack_dir) {
     const Inkling2Config& c = config_;
     // The limits of the kernels in kernels/inkling2_*.h.
@@ -1076,13 +1092,16 @@ void GpuRunner::encode_matvec(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress w,
 void GpuRunner::encode_norm(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress x,
                             MTL::GPUAddress weight, MTL::GPUAddress out, std::uint32_t rows,
                             float eps) {
-    dispatch(e, "inkling2_rms_norm",
-             {x, weight != 0 ? weight : x, out,
-              param(Inkling2RmsNormParams{.cols = u32(config_.hidden_size),
-                                          .rows = rows,
-                                          .eps = eps,
-                                          .no_weight = weight != 0 ? 0U : 1U})},
-             rows);
+    const std::array fc = {
+        metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_HIDDEN, u32(config_.hidden_size)),
+        metal::FunctionConstant::from_bool(MACINFER_INKLING2_FC_NORM_NO_WEIGHT, weight == 0)};
+    dispatch_specialized(e, "inkling2_rms_norm", fc,
+                         {x, weight != 0 ? weight : x, out,
+                          param(Inkling2RmsNormParams{.cols = u32(config_.hidden_size),
+                                                      .rows = rows,
+                                                      .eps = eps,
+                                                      .no_weight = weight != 0 ? 0U : 1U})},
+                         rows);
 }
 
 // A message gate of the loop (ops.cpp: message_gate) on the row x with its message: the two
@@ -1323,25 +1342,34 @@ void GpuRunner::encode_attention(MTL4::ComputeCommandEncoder* e, int run) {
         const auto most = static_cast<std::uint32_t>(attention_chunks());
         const std::uint32_t chunk = (((count + most - 1) / most) + 31) / 32 * 32;
         const std::uint32_t chunks = (count + chunk - 1) / chunk;
-        dispatch(e, "inkling2_attention_split",
-                 {work("q"), r.keys, r.values, work("rel"), g.rel_profiles, work("attn_partials"),
-                  param(Inkling2SplitAttentionParams{.heads = heads,
-                                                     .kv_heads = kv_heads,
-                                                     .rel_dim = rel_dim,
-                                                     .extent = extent,
-                                                     .count = count,
-                                                     .position = u32(position_),
-                                                     .ring = ring,
-                                                     .chunk = chunk,
-                                                     .chunks = chunks,
-                                                     .scaling = scaling})},
-                 MTL::Size{kv_heads, chunks, 1},
-                 std::size_t{32} * MACINFER_INKLING2_SPLIT_SIMDGROUPS);
+        const std::array split_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_HEADS, heads),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_KV_HEADS, kv_heads),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_REL_DIM, rel_dim),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_EXTENT, extent),
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_RING, ring)};
+        dispatch_specialized(
+            e, "inkling2_attention_split", split_fc,
+            {work("q"), r.keys, r.values, work("rel"), g.rel_profiles, work("attn_partials"),
+             param(Inkling2SplitAttentionParams{.heads = heads,
+                                                .kv_heads = kv_heads,
+                                                .rel_dim = rel_dim,
+                                                .extent = extent,
+                                                .count = count,
+                                                .position = u32(position_),
+                                                .ring = ring,
+                                                .chunk = chunk,
+                                                .chunks = chunks,
+                                                .scaling = scaling})},
+            MTL::Size{kv_heads, chunks, 1}, std::size_t{32} * MACINFER_INKLING2_SPLIT_SIMDGROUPS);
         metal::barrier(e);
-        dispatch(e, "inkling2_attention_merge",
-                 {work("attn_partials"), work("sinks"), work("gate"), work("attn_mix"),
-                  param(Inkling2AttentionMergeParams{.heads = heads, .chunks = chunks})},
-                 MTL::Size{heads, 1, 1}, 32);
+        const std::array merge_fc = {
+            metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_HEADS, heads)};
+        dispatch_specialized(
+            e, "inkling2_attention_merge", merge_fc,
+            {work("attn_partials"), work("sinks"), work("gate"), work("attn_mix"),
+             param(Inkling2AttentionMergeParams{.heads = heads, .chunks = chunks})},
+            MTL::Size{heads, 1, 1}, 32);
     } else {
         dispatch(e, "inkling2_attention",
                  {work("q"), r.keys, r.values, work("rel"), g.rel_proj, work("sinks"), work("gate"),
@@ -1459,10 +1487,13 @@ void GpuRunner::encode_routed(MTL4::ComputeCommandEncoder* e, int run) {
              .rows = hidden, .cols = inter, .products = k, .groups_per_product = down_groups})},
         std::size_t{k} * down_groups);
     metal::barrier(e);
-    dispatch(e, "inkling2_expert_sum",
-             {work("ids"), work("weights"), work("routed"), work("moe_out"),
-              param(Inkling2ExpertSumParams{.k = k, .hidden = hidden})},
-             groups_of(hidden));
+    const std::array sum_fc = {
+        metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_HIDDEN, hidden),
+        metal::FunctionConstant::from_uint(MACINFER_INKLING2_FC_EXPERTS_K, k)};
+    dispatch_specialized(e, "inkling2_expert_sum", sum_fc,
+                         {work("ids"), work("weights"), work("routed"), work("moe_out"),
+                          param(Inkling2ExpertSumParams{.k = k, .hidden = hidden})},
+                         groups_of(hidden));
     metal::barrier(e);
     dispatch(
         e, "inkling2_short_conv",

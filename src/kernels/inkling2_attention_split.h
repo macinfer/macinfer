@@ -45,13 +45,18 @@ kernel void inkling2_attention_split(device const float* q [[buffer(0)]],
                                      uint2 tg [[threadgroup_position_in_grid]],
                                      uint simdgroup [[simdgroup_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint heads = INKLING2_CONST_OR(kInkling2FcHeads, p.heads);
+    const uint kv_heads = INKLING2_CONST_OR(kInkling2FcKvHeads, p.kv_heads);
+    const uint rel_dim = INKLING2_CONST_OR(kInkling2FcRelDim, p.rel_dim);
+    const uint extent = INKLING2_CONST_OR(kInkling2FcExtent, p.extent);
+    const uint ring = INKLING2_CONST_OR(kInkling2FcRing, p.ring);
     const uint kv = tg.x;
     const uint chunk = tg.y;
-    if (kv >= p.kv_heads || chunk >= p.chunks) {
+    if (kv >= kv_heads || chunk >= p.chunks) {
         return;
     }
-    const uint group = p.heads / p.kv_heads;
-    const uint row_size = p.kv_heads * kInkling2SplitDim;
+    const uint group = heads / kv_heads;
+    const uint row_size = kv_heads * kInkling2SplitDim;
 
     // The running softmax of each query head of the group. The arrays have a fixed size, so
     // they stay in registers. A group of fewer heads skips the rest.
@@ -65,7 +70,7 @@ kernel void inkling2_attention_split(device const float* q [[buffer(0)]],
         query[g] = g < group
                        ? *(device const float4*)(q + h * kInkling2SplitDim + 4 * lane) * p.scaling
                        : float4(0.0f);
-        rel_value[g] = g < group && lane < p.rel_dim ? rel[h * p.rel_dim + lane] : 0.0f;
+        rel_value[g] = g < group && lane < rel_dim ? rel[h * rel_dim + lane] : 0.0f;
         top[g] = -FLT_MAX;
         total[g] = 0.0f;
         acc[g] = float4(0.0f);
@@ -86,7 +91,7 @@ kernel void inkling2_attention_split(device const float* q [[buffer(0)]],
             const uint index = j + u;
             valid[u] = index < end;
             const uint position = first + metal::min(index, end - 1);
-            const ulong row = p.ring > 0 ? position % p.ring : position;
+            const ulong row = ring > 0 ? position % ring : position;
             const ulong at = row * row_size + kv * kInkling2SplitDim + 4 * lane;
             key[u] = float4(*(device const bfloat4*)(keys + at));
             value[u] = float4(*(device const bfloat4*)(values + at));
@@ -100,8 +105,8 @@ kernel void inkling2_attention_split(device const float* q [[buffer(0)]],
             float best = top[g];
             for (uint u = 0; u < kInkling2SplitUnroll; ++u) {
                 float part = metal::dot(query[g], key[u]);
-                if (distance[u] < p.extent && lane < p.rel_dim) {
-                    part += rel_value[g] * rel_profiles[distance[u] * p.rel_dim + lane];
+                if (distance[u] < extent && lane < rel_dim) {
+                    part += rel_value[g] * rel_profiles[distance[u] * rel_dim + lane];
                 }
                 score[u] = metal::simd_sum(part);
                 if (valid[u]) {
@@ -173,7 +178,8 @@ kernel void inkling2_attention_merge(device const float* partials [[buffer(0)]],
                                      constant Inkling2AttentionMergeParams& p [[buffer(4)]],
                                      uint h [[threadgroup_position_in_grid]],
                                      uint lane [[thread_index_in_simdgroup]]) {
-    if (h >= p.heads) {
+    const uint heads = INKLING2_CONST_OR(kInkling2FcHeads, p.heads);
+    if (h >= heads) {
         return;
     }
     device const float* head = partials + ulong(h) * p.chunks * kInkling2SplitStride;

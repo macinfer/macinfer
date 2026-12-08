@@ -72,9 +72,11 @@ kernel void inkling2_rms_norm(device const float* x [[buffer(0)]],
     if (row >= p.rows) {
         return;
     }
-    device const float* xr = x + ulong(row) * p.cols;
+    const uint cols = INKLING2_CONST_OR(kInkling2FcHidden, p.cols);
+    const bool no_weight = INKLING2_CONST_OR(kInkling2FcNormNoWeight, p.no_weight != 0);
+    device const float* xr = x + ulong(row) * cols;
     float squares = 0.0f;
-    for (uint c = tid; c < p.cols; c += kInkling2Threads) {
+    for (uint c = tid; c < cols; c += kInkling2Threads) {
         squares += xr[c] * xr[c];
     }
     threadgroup float partial[kInkling2SimdGroups];
@@ -87,10 +89,10 @@ kernel void inkling2_rms_norm(device const float* x [[buffer(0)]],
     for (uint g = 0; g < kInkling2SimdGroups; ++g) {
         total += partial[g];
     }
-    const float scale = 1.0f / metal::precise::sqrt(total / float(p.cols) + p.eps);
-    device float* outr = out + ulong(row) * p.cols;
-    for (uint c = tid; c < p.cols; c += kInkling2Threads) {
-        outr[c] = xr[c] * scale * (p.no_weight != 0 ? 1.0f : inkling2_bf16(weight[c]));
+    const float scale = 1.0f / metal::precise::sqrt(total / float(cols) + p.eps);
+    device float* outr = out + ulong(row) * cols;
+    for (uint c = tid; c < cols; c += kInkling2Threads) {
+        outr[c] = xr[c] * scale * (no_weight ? 1.0f : inkling2_bf16(weight[c]));
     }
 }
 
@@ -324,14 +326,16 @@ kernel void inkling2_expert_sum(device const int* ids [[buffer(0)]],
                                 device float* out [[buffer(3)]],
                                 constant Inkling2ExpertSumParams& p [[buffer(4)]],
                                 uint d [[thread_position_in_grid]]) {
-    if (d >= p.hidden) {
+    const uint hidden = INKLING2_CONST_OR(kInkling2FcHidden, p.hidden);
+    const uint k = INKLING2_CONST_OR(kInkling2FcExpertsK, p.k);
+    if (d >= hidden) {
         return;
     }
     uint order[MACINFER_INKLING2_MAX_TOP_K];
-    for (uint r = 0; r < p.k; ++r) {
+    for (uint r = 0; r < k; ++r) {
         order[r] = r;
     }
-    for (uint a = 1; a < p.k; ++a) {
+    for (uint a = 1; a < k; ++a) {
         for (uint b = a; b > 0 && ids[order[b - 1]] > ids[order[b]]; --b) {
             const uint t = order[b];
             order[b] = order[b - 1];
@@ -339,8 +343,8 @@ kernel void inkling2_expert_sum(device const int* ids [[buffer(0)]],
         }
     }
     float sum = 0.0f;
-    for (uint r = 0; r < p.k; ++r) {
-        sum += routed[ulong(order[r]) * p.hidden + d] * weights[order[r]];
+    for (uint r = 0; r < k; ++r) {
+        sum += routed[ulong(order[r]) * hidden + d] * weights[order[r]];
     }
     out[d] = sum;
 }

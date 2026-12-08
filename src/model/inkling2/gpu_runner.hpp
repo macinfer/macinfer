@@ -310,6 +310,14 @@ private:
     void dispatch(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
                   std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
                   std::size_t threads);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, std::size_t groups,
+                              std::size_t threads = 256);
+    void dispatch_specialized(MTL4::ComputeCommandEncoder* encoder, std::string_view kernel,
+                              std::span<const metal::FunctionConstant> constants,
+                              std::initializer_list<MTL::GPUAddress> args, MTL::Size groups,
+                              std::size_t threads);
 
     // The steps of a token (gpu_runner.cpp explains each).
     void encode_copy(MTL4::ComputeCommandEncoder* e, MTL::GPUAddress from, MTL::GPUAddress to,

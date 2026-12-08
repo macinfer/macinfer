@@ -66,11 +66,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/flat_map.hpp"
 #include "core/safetensors.hpp"
 #include "experts/expert_store.hpp"
 #include "experts/memory_watch.hpp"
@@ -433,14 +433,8 @@ private:
     std::optional<metal::ParamArena> params_;
     NS::SharedPtr<MTL4::ArgumentTable> table_;
     std::vector<NS::SharedPtr<MTL::Buffer>> buffers_;
-    struct StringHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
-    std::unordered_map<std::string, MTL::Buffer*, StringHash, std::equal_to<>> work_;
-    std::unordered_map<std::string, MTL::GPUAddress, StringHash, std::equal_to<>> work_addr_;
+    FlatMap<std::string, MTL::Buffer*> work_;
+    FlatMap<std::string, MTL::GPUAddress> work_addr_;
     std::vector<LayerGpu> layers_;
     std::unique_ptr<experts::ExpertStore> store_;
     std::optional<SafetensorsFile> fixed_;
@@ -480,7 +474,7 @@ private:
     std::uint32_t pass_expert_rows_ = 0; // the most rows of the experts' scratch of a pass
     // The pass that runs: its lent slots, its buffers' offsets in them, and its scratch rows.
     experts::SlotLoan pass_loan_;
-    std::unordered_map<std::string, std::uint64_t, StringHash, std::equal_to<>> pass_offsets_;
+    FlatMap<std::string, std::uint64_t> pass_offsets_;
     std::uint32_t pass_scratch_rows_ = 0;
     experts::TokenGroups pass_groups_; // the last pass hand-off's groups
     std::unique_ptr<experts::Prefetcher> prefetcher_;

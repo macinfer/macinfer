@@ -7,6 +7,7 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <algorithm>
 #include <bit>
 #include <compare>
 #include <cstdint>
@@ -14,10 +15,10 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/flat_map.hpp"
 #include "metal/device.hpp"
 
 namespace macinfer::metal {
@@ -85,54 +86,32 @@ private:
         std::span<const FunctionConstant> constants;
     };
 
-    struct CacheKeyHash {
+    struct CacheKeyLess {
         using is_transparent = void;
 
-        static std::size_t hash_key(std::string_view name,
-                                    std::span<const FunctionConstant> constants) noexcept {
-            std::size_t h = std::hash<std::string_view>{}(name);
-            for (const FunctionConstant& c : constants) {
-                h ^=
-                    static_cast<std::size_t>(c.index) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                h ^= static_cast<std::size_t>(c.type) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                h ^= static_cast<std::size_t>(c.bits) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        static bool less(std::string_view a_name, std::span<const FunctionConstant> a_consts,
+                         std::string_view b_name,
+                         std::span<const FunctionConstant> b_consts) noexcept {
+            if (a_name != b_name) {
+                return a_name < b_name;
             }
-            return h;
-        }
-
-        std::size_t operator()(const CacheKey& k) const noexcept {
-            return hash_key(k.name, k.constants);
-        }
-        std::size_t operator()(const CacheKeyView& k) const noexcept {
-            return hash_key(k.name, k.constants);
-        }
-    };
-
-    struct CacheKeyEqual {
-        using is_transparent = void;
-
-        static bool equal(std::string_view a_name, std::span<const FunctionConstant> a_consts,
-                          std::string_view b_name,
-                          std::span<const FunctionConstant> b_consts) noexcept {
-            if (a_name != b_name || a_consts.size() != b_consts.size()) {
-                return false;
-            }
-            for (std::size_t i = 0; i < a_consts.size(); ++i) {
+            const std::size_t common = std::min(a_consts.size(), b_consts.size());
+            for (std::size_t i = 0; i < common; ++i) {
                 if (a_consts[i] != b_consts[i]) {
-                    return false;
+                    return a_consts[i] < b_consts[i];
                 }
             }
-            return true;
+            return a_consts.size() < b_consts.size();
         }
 
         bool operator()(const CacheKey& a, const CacheKey& b) const noexcept {
-            return equal(a.name, a.constants, b.name, b.constants);
+            return less(a.name, a.constants, b.name, b.constants);
         }
         bool operator()(const CacheKey& a, const CacheKeyView& b) const noexcept {
-            return equal(a.name, a.constants, b.name, b.constants);
+            return less(a.name, a.constants, b.name, b.constants);
         }
         bool operator()(const CacheKeyView& a, const CacheKey& b) const noexcept {
-            return equal(a.name, a.constants, b.name, b.constants);
+            return less(a.name, a.constants, b.name, b.constants);
         }
     };
 
@@ -141,9 +120,7 @@ private:
 
     NS::SharedPtr<MTL::Library> library_;
     NS::SharedPtr<MTL4::Compiler> compiler_;
-    std::unordered_map<CacheKey, NS::SharedPtr<MTL::ComputePipelineState>, CacheKeyHash,
-                       CacheKeyEqual>
-        pipelines_;
+    FlatMap<CacheKey, NS::SharedPtr<MTL::ComputePipelineState>, CacheKeyLess> pipelines_;
 };
 
 } // namespace macinfer::metal

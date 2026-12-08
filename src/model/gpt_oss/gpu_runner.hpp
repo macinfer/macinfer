@@ -42,11 +42,11 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/flat_map.hpp"
 #include "experts/expert_store.hpp"
 #include "experts/prefetcher.hpp"
 #include "experts/routing_trace.hpp"
@@ -296,13 +296,6 @@ private:
     metal::ParamArena params_;
     NS::SharedPtr<MTL4::ArgumentTable> table_;
     metal::ResidencySet residency_;
-    struct StringHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
-
     std::size_t order_bit(std::string_view name);
     void clear_order();
 
@@ -311,8 +304,8 @@ private:
         MTL::GPUAddress address = 0;
         std::size_t length = 0;
     };
-    std::unordered_map<std::string, BufferEntry, StringHash, std::equal_to<>> buffers_;
-    std::unordered_map<std::string, std::size_t, StringHash, std::equal_to<>> order_ids_;
+    FlatMap<std::string, BufferEntry> buffers_;
+    FlatMap<std::string, std::size_t> order_ids_;
     std::array<std::uint64_t, 2> written_bits_{}; // since the last barrier
     std::array<std::uint64_t, 2> read_bits_{};
     std::set<std::string, std::less<>> written_overflow_;

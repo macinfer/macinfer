@@ -18,6 +18,46 @@ TEST(Sampler, ArgmaxTakesTheFirstOfEqualValuesAndSkipsNaN) {
     EXPECT_EQ(argmax(std::vector<float>{nan}), -1);
 }
 
+TEST(Sampler, ArgmaxVectorizedEdgeCases) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // All NaNs across multiple SIMD blocks and tail.
+    EXPECT_EQ(argmax(std::vector<float>(37, nan)), -1);
+
+    // Single -infinity surrounded by NaNs must win.
+    for (std::size_t pos : {std::size_t{0}, std::size_t{15}, std::size_t{16}, std::size_t{36}}) {
+        std::vector<float> v(37, nan);
+        v[pos] = -inf;
+        EXPECT_EQ(argmax(v), static_cast<std::int32_t>(pos));
+    }
+
+    // -0.0f before +0.0f keeps the earlier index because IEEE 754 treats them as equal.
+    std::vector<float> zeros(40, -1.0f);
+    zeros[17] = -0.0f;
+    zeros[25] = +0.0f;
+    EXPECT_EQ(argmax(zeros), 17);
+
+    // Ties at every offset inside a 16-wide SIMD block and in the scalar tail.
+    for (std::size_t n = 1; n <= 35; ++n) {
+        for (std::size_t first = 0; first < n; ++first) {
+            std::vector<float> v(n, -10.0f);
+            v[first] = 4.25f;
+            if (first + 1 < n) {
+                v[n - 1] = 4.25f;
+            }
+            EXPECT_EQ(argmax(v), static_cast<std::int32_t>(first));
+        }
+    }
+
+    // Full Qwen 4 vocabulary size (248,320 logits) with maximum near the end.
+    std::vector<float> vocab(248320, -2.5f);
+    vocab[12345] = nan;
+    vocab[248317] = 19.75f;
+    vocab[248319] = 19.75f;
+    EXPECT_EQ(argmax(vocab), 248317);
+}
+
 TEST(Sampler, GreedyAtTemperatureZero) {
     Sampler sampler({.temperature = 0.0f});
     for (int i = 0; i < 10; ++i) {

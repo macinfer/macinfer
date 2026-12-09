@@ -345,6 +345,76 @@ void Qwen4Kernels::sparse_attention(std::size_t count) {
     const auto out = view<float>(ob).first(heads * dim);
     test::expect_close(std::vector<float>(out.begin(), out.end()), expected, 1e-5f,
                        "attention over " + std::to_string(count) + " positions");
+
+    // Verify the GQA-shared split-KV decode kernels produce the same output.
+    constexpr std::size_t splits = 16;
+    auto* split_out = buffer(heads * splits * dim * sizeof(float));
+    auto* split_meta = buffer(heads * splits * 2 * sizeof(float));
+    auto* gqa_out = buffer(heads * dim * sizeof(float));
+    const Qwen4AttentionGqaSplitParams sp{.heads = heads,
+                                          .kv_heads = kv_heads,
+                                          .head_dim = dim,
+                                          .count = u32(count),
+                                          .scale = scale,
+                                          .splits = splits};
+    run([&](auto* encoder, auto* table) {
+        metal::dispatch(encoder, table, pipeline("qwen4_sparse_attention_gqa_split"),
+                        {qb->gpuAddress(), kb->gpuAddress(), vb->gpuAddress(), pb->gpuAddress(),
+                         split_out->gpuAddress(), split_meta->gpuAddress(), param(sp)},
+                        MTL::Size{kv_heads, splits, 1}, (heads / kv_heads) * 32);
+        metal::barrier(encoder);
+        metal::dispatch(encoder, table, pipeline("qwen4_sparse_attention_gqa_reduce"),
+                        {split_out->gpuAddress(), split_meta->gpuAddress(), gb->gpuAddress(),
+                         gqa_out->gpuAddress(), param(sp)},
+                        heads, dim / 4);
+    });
+    const auto gqa_res = view<float>(gqa_out).first(heads * dim);
+    test::expect_close(std::vector<float>(gqa_res.begin(), gqa_res.end()), expected, 1e-5f,
+                       "gqa split attention over " + std::to_string(count) + " positions");
+}
+
+TEST_F(Qwen4Kernels, RouterBonusChangesChoiceWithoutChangingWeights) {
+    constexpr std::size_t num_experts = 256;
+    constexpr std::size_t top_k = 4;
+    std::vector<float> logits(num_experts, -5.0f);
+    logits[10] = 3.0f;
+    logits[20] = 2.9f;
+    logits[30] = 2.8f;
+    logits[40] = 2.7f;
+    logits[50] = 2.5f; // would be 5th without bonus, becomes 3rd with +0.5 bonus
+
+    std::vector<float> bonus(num_experts, 0.0f);
+    bonus[50] = 0.5f;
+
+    auto* lb = upload(logits);
+    auto* bb = upload(bonus);
+    auto* eb = buffer(top_k * sizeof(std::uint32_t));
+    auto* wb = buffer(top_k * sizeof(float));
+    const Qwen4RouterParams p{.experts = num_experts, .top_k = top_k, .normalize = 1, .pad = 0};
+    run([&](auto* encoder, auto* table) {
+        metal::dispatch(
+            encoder, table, pipeline("qwen4_router_bonus"),
+            {lb->gpuAddress(), eb->gpuAddress(), wb->gpuAddress(), bb->gpuAddress(), param(p)}, 1,
+            MACINFER_QWEN4_ROUTER_THREADS);
+    });
+    const auto picked = view<std::uint32_t>(eb).first(top_k);
+    const auto weights = view<float>(wb).first(top_k);
+    // Selection order by logit + bonus: 10 (3.0), 50 (3.0, tie -> 10 first), 20 (2.9), 30 (2.8).
+    EXPECT_EQ(picked[0], 10u);
+    EXPECT_EQ(picked[1], 50u);
+    EXPECT_EQ(picked[2], 20u);
+    EXPECT_EQ(picked[3], 30u);
+
+    // Weights must come from unmodified softmax(logits), normalized over the chosen 4.
+    const double e10 = std::exp(3.0 - 3.0);
+    const double e50 = std::exp(2.5 - 3.0);
+    const double e20 = std::exp(2.9 - 3.0);
+    const double e30 = std::exp(2.8 - 3.0);
+    const double sum = e10 + e50 + e20 + e30;
+    EXPECT_NEAR(weights[0], static_cast<float>(e10 / sum), 1e-5f);
+    EXPECT_NEAR(weights[1], static_cast<float>(e50 / sum), 1e-5f);
+    EXPECT_NEAR(weights[2], static_cast<float>(e20 / sum), 1e-5f);
+    EXPECT_NEAR(weights[3], static_cast<float>(e30 / sum), 1e-5f);
 }
 
 } // namespace

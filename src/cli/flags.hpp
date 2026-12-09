@@ -29,9 +29,9 @@ inline constexpr std::array<std::string_view, 12> kDeepseekWithValue = {
 inline constexpr std::array<std::string_view, 10> kInkling2WithValue = {
     "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
     "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
-inline constexpr std::array<std::string_view, 10> kQwen4WithValue = {
-    "--system", "--effort", "--max-tokens", "--temperature", "--top-p",
-    "--top-k",  "--seed",   "--context",    "--cache-gb",    "--prefill-chunk"};
+inline constexpr std::array<std::string_view, 11> kQwen4WithValue = {
+    "--system", "--effort",  "--max-tokens", "--temperature",   "--top-p",      "--top-k",
+    "--seed",   "--context", "--cache-gb",   "--prefill-chunk", "--cache-bonus"};
 inline constexpr std::array<std::string_view, 10> kGlm5NextWithValue = {
     "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
     "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
@@ -65,9 +65,9 @@ inline constexpr std::array<std::string_view, 11> kGenerateInkling2WithValue = {
     "--context", "--cache-gb", "--prefetch-guesses", "--prefill-chunk", "--prompt-file"};
 inline constexpr std::array<std::string_view, 3> kGenerateInkling2Alone = {
     "--show-reasoning", "--fixed-cache", "--no-prefetch"};
-inline constexpr std::array<std::string_view, 11> kGenerateQwen4WithValue = {
-    "--system", "--effort",  "--max-tokens", "--temperature",   "--top-p",      "--top-k",
-    "--seed",   "--context", "--cache-gb",   "--prefill-chunk", "--prompt-file"};
+inline constexpr std::array<std::string_view, 12> kGenerateQwen4WithValue = {
+    "--system", "--effort",  "--max-tokens", "--temperature",   "--top-p",       "--top-k",
+    "--seed",   "--context", "--cache-gb",   "--prefill-chunk", "--cache-bonus", "--prompt-file"};
 inline constexpr std::array<std::string_view, 2> kGenerateQwen4Alone = {"--show-reasoning",
                                                                         "--fixed-cache"};
 inline constexpr std::array<std::string_view, 11> kGenerateGlm5NextWithValue = {

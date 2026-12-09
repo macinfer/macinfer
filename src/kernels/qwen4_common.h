@@ -76,13 +76,17 @@ inline ushort qwen4_to_bf16(float x) {
     return ushort(bits >> 16);
 }
 
-// Four E4M3 codes as floats. The code shifted into a half has the right mantissa and an
-// exponent 8 too small, so the value comes out 2^-8 too small: kQwen4E4M3Unscale fixes it.
+// Four E4M3 codes as floats scaled by 2^-8. Shifting the code into a half preserves the
+// mantissa with an exponent 8 too small; callers can multiply once by 256.0f after reducing.
 // E4M3 has no infinity and its NaN codes (0x7F, 0xFF) do not occur in the weights.
-inline float4 qwen4_e4m3x4(uchar4 code) {
+inline float4 qwen4_e4m3x4_raw(uchar4 code) {
     const ushort4 c = ushort4(code);
     const ushort4 bits = ((c & ushort4(0x80)) << 8) | ((c & ushort4(0x7F)) << 7);
-    return float4(as_type<half4>(bits)) * 256.0f;
+    return float4(as_type<half4>(bits));
+}
+
+inline float4 qwen4_e4m3x4(uchar4 code) {
+    return qwen4_e4m3x4_raw(code) * 256.0f;
 }
 
 inline float qwen4_silu(float x) {

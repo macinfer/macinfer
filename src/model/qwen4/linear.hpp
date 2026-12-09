@@ -21,6 +21,8 @@
 #include <span>
 #include <vector>
 
+#include "core/quant.hpp"
+
 namespace macinfer::qwen4 {
 
 // A BF16 matrix as stored, two little-endian bytes per value. Bytes, not uint16 values,
@@ -63,7 +65,9 @@ template <class Matrix> std::vector<float> linear(const Matrix& w, std::span<con
     return y;
 }
 
-// One E4M3 code as a float.
-float e4m3(std::uint8_t code);
+// One E4M3 code as a float. Inline so NgramTable::row avoids a cross-unit call per byte.
+inline constexpr float e4m3(std::uint8_t code) noexcept {
+    return kFp8E4M3Table[code];
+}
 
 } // namespace macinfer::qwen4

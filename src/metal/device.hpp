@@ -43,6 +43,11 @@ public:
     Result<NS::SharedPtr<MTL::Buffer>> new_shared_buffer(std::size_t bytes,
                                                          std::string_view label) const;
 
+    // Wraps existing page-aligned memory (such as an mmap region) without copying. The
+    // caller must keep the backing memory mapped until the returned buffer is destroyed.
+    Result<NS::SharedPtr<MTL::Buffer>>
+    new_shared_buffer_no_copy(const void* pointer, std::size_t bytes, std::string_view label) const;
+
 private:
     explicit Device(NS::SharedPtr<MTL::Device> device) : device_(std::move(device)) {}
 

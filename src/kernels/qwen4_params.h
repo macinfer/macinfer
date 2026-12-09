@@ -235,6 +235,17 @@ struct Qwen4AttentionParams {
     u32 pad;
 };
 
+// Split-KV GQA sparse attention for decode: shares each KV head load across all query heads in
+// its group while splitting `count` positions across `splits` threadgroups per KV head.
+struct Qwen4AttentionGqaSplitParams {
+    u32 heads;
+    u32 kv_heads;
+    u32 head_dim;
+    u32 count;
+    float scale;
+    u32 splits;
+};
+
 // Splits the query projection [heads][query | gate] of head_dim values each into the queries
 // and the gates (attention.cpp).
 struct Qwen4SplitQueryParams {

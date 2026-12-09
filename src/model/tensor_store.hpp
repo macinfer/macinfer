@@ -35,6 +35,11 @@ class FileMaps {
 public:
     // The bytes of a tensor in its mapped file. Maps the file at its first use.
     Result<std::span<const std::byte>> tensor_bytes(const Checkpoint::Entry& entry);
+    // Returns the mapped byte span for a file already opened through tensor_bytes, or empty.
+    std::span<const std::byte> mapped_bytes(const std::filesystem::path& path) const {
+        const auto it = maps_.find(path);
+        return it != maps_.end() ? it->second.bytes() : std::span<const std::byte>{};
+    }
     std::size_t file_count() const { return maps_.size(); }
 
 private:

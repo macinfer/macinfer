@@ -76,11 +76,19 @@ kernel void qwen4_matvec_fp8(device const uchar4* w [[buffer(0)]],
     device const uchar4* w_row = w + ulong(row) * quads;
     device const float* row_scales = scales + ulong(row / block_rows) * p.scale_cols;
     float sum = 0.0f;
-    for (uint q = lane; q < quads; q += 32) {
-        const float scale = row_scales[q / quads_per_block];
-        sum += metal::dot(qwen4_e4m3x4(w_row[q]) * scale, x[q]);
+    // Hoist the 256x E4M3 unscale out of the loop and multiply each quad's dot product by its
+    // scalar block scale instead of scaling all four vector lanes before dot().
+    if (quads_per_block == 32) {
+        for (uint q = lane, b = 0; q < quads; q += 32, ++b) {
+            sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(w_row[q]), x[q]), row_scales[b], sum);
+        }
+    } else {
+        for (uint q = lane; q < quads; q += 32) {
+            const float scale = row_scales[q / quads_per_block];
+            sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(w_row[q]), x[q]), scale, sum);
+        }
     }
-    sum = metal::simd_sum(sum);
+    sum = metal::simd_sum(sum) * 256.0f;
     if (lane == 0) {
         y[row] = sum;
     }
@@ -104,8 +112,17 @@ kernel void qwen4_rms_norm(device const float* x [[buffer(0)]],
     const uint weight_size = QWEN4_CONST_OR(kQwen4FcNormWeightSize, p.weight_size);
     device const float* xr = x + ulong(row) * group;
     float squares = 0.0f;
-    for (uint c = tid; c < group; c += kQwen4Threads) {
-        squares += xr[c] * xr[c];
+    if ((group & 3u) == 0) {
+        const uint quads = group / 4;
+        device const float4* xr4 = reinterpret_cast<device const float4*>(xr);
+        for (uint q = tid; q < quads; q += kQwen4Threads) {
+            const float4 v = xr4[q];
+            squares += metal::dot(v, v);
+        }
+    } else {
+        for (uint c = tid; c < group; c += kQwen4Threads) {
+            squares += xr[c] * xr[c];
+        }
     }
     threadgroup float partial[kQwen4SimdGroups];
     squares = metal::simd_sum(squares);
@@ -121,8 +138,18 @@ kernel void qwen4_rms_norm(device const float* x [[buffer(0)]],
     const ulong weight_offset = weight_size == group ? 0 : (ulong(row) * group) % weight_size;
     device const float* wr = weight + weight_offset;
     device float* outr = out + ulong(row) * group;
-    for (uint c = tid; c < group; c += kQwen4Threads) {
-        outr[c] = xr[c] * scale * (1.0f + wr[c]);
+    if ((group & 3u) == 0) {
+        const uint quads = group / 4;
+        device const float4* xr4 = reinterpret_cast<device const float4*>(xr);
+        device const float4* wr4 = reinterpret_cast<device const float4*>(wr);
+        device float4* outr4 = reinterpret_cast<device float4*>(outr);
+        for (uint q = tid; q < quads; q += kQwen4Threads) {
+            outr4[q] = xr4[q] * scale * (1.0f + wr4[q]);
+        }
+    } else {
+        for (uint c = tid; c < group; c += kQwen4Threads) {
+            outr[c] = xr[c] * scale * (1.0f + wr[c]);
+        }
     }
 }
 
@@ -173,9 +200,10 @@ kernel void qwen4_rope(device float* x [[buffer(0)]],
 // The body of qwen4_router for one token, which qwen4_router_pass shares. values and indexes
 // hold one value per SIMD group, picked and picked_prob MACINFER_QWEN4_MAX_TOP_K.
 inline void qwen4_route(device const float* logits, device uint* experts, device float* weights,
-                        const Qwen4RouterParams p, threadgroup float* values,
-                        threadgroup uint* indexes, threadgroup uint* picked,
-                        threadgroup float* picked_prob, uint tid, uint simdgroup, uint lane) {
+                        device const float* bonus, bool has_bonus, const Qwen4RouterParams p,
+                        threadgroup float* values, threadgroup uint* indexes,
+                        threadgroup uint* picked, threadgroup float* picked_prob, uint tid,
+                        uint simdgroup, uint lane) {
     constexpr uint kGroups = MACINFER_QWEN4_ROUTER_THREADS / 32;
     const uint num_experts = QWEN4_CONST_OR(kQwen4FcNumExperts, p.experts);
     const uint top_k = QWEN4_CONST_OR(kQwen4FcExpertsK, p.top_k);
@@ -205,11 +233,14 @@ inline void qwen4_route(device const float* logits, device uint* experts, device
     }
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     const float prob = e / sum;
+    // Cache-aware routing adds bonus to the selection score only; weights keep the exact prob.
+    const float rank_score = has_bonus ? (logit + (valid ? bonus[tid] : 0.0f)) : prob;
+    const float empty_score = has_bonus ? -INFINITY : -1.0f;
 
     bool taken = !valid;
     for (uint k = 0; k < top_k; ++k) {
-        // The largest probability that is not taken, and the lowest expert that has it.
-        const float candidate = taken ? -1.0f : prob;
+        // The largest score that is not taken, and the lowest expert that has it.
+        const float candidate = taken ? empty_score : rank_score;
         const float best = metal::simd_max(candidate);
         const uint index = metal::simd_min(candidate == best ? tid : 0xffffffffu);
         if (lane == 0) {
@@ -256,8 +287,27 @@ kernel void qwen4_router(device const float* logits [[buffer(0)]],
     threadgroup uint picked[MACINFER_QWEN4_MAX_TOP_K];
     threadgroup float picked_prob[MACINFER_QWEN4_MAX_TOP_K];
     const Qwen4RouterParams copy = p;
-    qwen4_route(logits, experts, weights, copy, values, indexes, picked, picked_prob, tid,
-                simdgroup, lane);
+    qwen4_route(logits, experts, weights, nullptr, false, copy, values, indexes, picked,
+                picked_prob, tid, simdgroup, lane);
+}
+
+// Cache-aware Qwen 4 router: adds per-expert bonus to logits for top-k selection while keeping
+// the chosen experts' exact softmax probabilities as weights.
+kernel void qwen4_router_bonus(device const float* logits [[buffer(0)]],
+                               device uint* experts [[buffer(1)]],
+                               device float* weights [[buffer(2)]],
+                               device const float* bonus [[buffer(3)]],
+                               constant Qwen4RouterParams& p [[buffer(4)]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint simdgroup [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float values[MACINFER_QWEN4_ROUTER_THREADS / 32];
+    threadgroup uint indexes[MACINFER_QWEN4_ROUTER_THREADS / 32];
+    threadgroup uint picked[MACINFER_QWEN4_MAX_TOP_K];
+    threadgroup float picked_prob[MACINFER_QWEN4_MAX_TOP_K];
+    const Qwen4RouterParams copy = p;
+    qwen4_route(logits, experts, weights, bonus, true, copy, values, indexes, picked, picked_prob,
+                tid, simdgroup, lane);
 }
 
 // y = W x, W BF16 [rows][cols], one threadgroup of 256 threads per row: for matrices with few
@@ -277,10 +327,19 @@ kernel void qwen4_matvec_bf16_wide(device const ushort4* w [[buffer(0)]],
     const uint cols = QWEN4_CONST_OR(kQwen4FcMatvecCols, p.cols);
     const uint quads = cols / 4;
     device const ushort4* w_row = w + ulong(row) * quads;
-    float sum = 0.0f;
-    for (uint q = tid; q < quads; q += kQwen4Threads) {
-        sum += metal::dot(qwen4_bf16x4(w_row[q]), x[q]);
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    uint q = tid;
+    for (; q + kQwen4Threads < quads; q += kQwen4Threads * 2) {
+        const ushort4 w0 = w_row[q];
+        const ushort4 w1 = w_row[q + kQwen4Threads];
+        sum0 += metal::dot(qwen4_bf16x4(w0), x[q]);
+        sum1 += metal::dot(qwen4_bf16x4(w1), x[q + kQwen4Threads]);
     }
+    if (q < quads) {
+        sum0 += metal::dot(qwen4_bf16x4(w_row[q]), x[q]);
+    }
+    float sum = sum0 + sum1;
     threadgroup float partial[kQwen4SimdGroups];
     sum = metal::simd_sum(sum);
     if (lane == 0) {
@@ -491,14 +550,24 @@ kernel void qwen4_experts_gate_up(device const float4* x [[buffer(0)]],
     device const float* u_scales = e.up_scales + (row / in_block_rows) * scale_cols;
     float g_sum = 0.0f;
     float u_sum = 0.0f;
-    for (uint q = lane; q < quads; q += 32) {
-        const float4 xv = x[q];
-        const uint block = q / quads_per_block;
-        g_sum += metal::dot(qwen4_e4m3x4(g[q]) * g_scales[block], xv);
-        u_sum += metal::dot(qwen4_e4m3x4(u[q]) * u_scales[block], xv);
+    // When block_cols == 128 (quads_per_block == 32), each SIMD iteration advances exactly one
+    // scale block, removing integer division and hoisting the 256x unscale to once per row.
+    if (quads_per_block == 32) {
+        for (uint q = lane, b = 0; q < quads; q += 32, ++b) {
+            const float4 xv = x[q];
+            g_sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(g[q]), xv), g_scales[b], g_sum);
+            u_sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(u[q]), xv), u_scales[b], u_sum);
+        }
+    } else {
+        for (uint q = lane; q < quads; q += 32) {
+            const float4 xv = x[q];
+            const uint block = q / quads_per_block;
+            g_sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(g[q]), xv), g_scales[block], g_sum);
+            u_sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(u[q]), xv), u_scales[block], u_sum);
+        }
     }
-    g_sum = metal::simd_sum(g_sum);
-    u_sum = metal::simd_sum(u_sum);
+    g_sum = metal::simd_sum(g_sum) * 256.0f;
+    u_sum = metal::simd_sum(u_sum) * 256.0f;
     if (lane == 0) {
         h[k * inter + row] = qwen4_silu(g_sum) * u_sum;
     }
@@ -537,10 +606,17 @@ kernel void qwen4_experts_down(device const float* h [[buffer(0)]],
         device const float* d_scales = e.down_scales + (row / out_block_rows) * scale_cols;
         device const float4* hk = reinterpret_cast<device const float4*>(h + k * inter);
         float sum = 0.0f;
-        for (uint q = lane; q < quads; q += 32) {
-            sum += metal::dot(qwen4_e4m3x4(d[q]) * d_scales[q / quads_per_block], hk[q]);
+        if (quads_per_block == 32) {
+            for (uint q = lane, b = 0; q < quads; q += 32, ++b) {
+                sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(d[q]), hk[q]), d_scales[b], sum);
+            }
+        } else {
+            for (uint q = lane; q < quads; q += 32) {
+                sum = metal::fma(metal::dot(qwen4_e4m3x4_raw(d[q]), hk[q]),
+                                 d_scales[q / quads_per_block], sum);
+            }
         }
-        total += weights[k] * metal::simd_sum(sum);
+        total += (weights[k] * 256.0f) * metal::simd_sum(sum);
     }
     if (lane == 0) {
         out[row] = qwen4_sigmoid(shared_gate[0]) * shared_y[row] + total;
@@ -572,10 +648,19 @@ kernel void qwen4_mix_down(device const ushort4* down [[buffer(0)]],
     const bool is_down = row < rank;
     device const ushort4* w_row =
         is_down ? down + ulong(row) * quads : inject_w + ulong(row - rank) * quads;
-    float sum = 0.0f;
-    for (uint q = tid; q < quads; q += kQwen4Threads) {
-        sum += metal::dot(qwen4_bf16x4(w_row[q]), x[q]);
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    uint q = tid;
+    for (; q + kQwen4Threads < quads; q += kQwen4Threads * 2) {
+        const ushort4 w0 = w_row[q];
+        const ushort4 w1 = w_row[q + kQwen4Threads];
+        sum0 += metal::dot(qwen4_bf16x4(w0), x[q]);
+        sum1 += metal::dot(qwen4_bf16x4(w1), x[q + kQwen4Threads]);
     }
+    if (q < quads) {
+        sum0 += metal::dot(qwen4_bf16x4(w_row[q]), x[q]);
+    }
+    float sum = sum0 + sum1;
     threadgroup float partial[kQwen4SimdGroups];
     sum = metal::simd_sum(sum);
     if (lane == 0) {
@@ -621,10 +706,19 @@ kernel void qwen4_mix_up(device const ushort4* up [[buffer(0)]],
     const uint sub = lane % width;
     const uint quads = rank / 4;
     device const ushort4* w_row = up + (ulong(s) * hidden + j) * quads;
-    float sum = 0.0f;
-    for (uint q = sub; q < quads; q += width) {
-        sum += metal::dot(qwen4_bf16x4(w_row[q]), low[q]);
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    uint q = sub;
+    for (; q + width < quads; q += width * 2) {
+        const ushort4 w0 = w_row[q];
+        const ushort4 w1 = w_row[q + width];
+        sum0 += metal::dot(qwen4_bf16x4(w0), low[q]);
+        sum1 += metal::dot(qwen4_bf16x4(w1), low[q + width]);
     }
+    if (q < quads) {
+        sum0 += metal::dot(qwen4_bf16x4(w_row[q]), low[q]);
+    }
+    float sum = sum0 + sum1;
     for (uint offset = width / 2; offset > 0; offset /= 2) {
         sum += metal::simd_shuffle_xor(sum, ushort(offset));
     }

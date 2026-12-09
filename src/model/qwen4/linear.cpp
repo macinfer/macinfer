@@ -43,10 +43,6 @@ void blocked_linear(const Matrix& w, std::span<const float> x, std::span<float> 
 
 } // namespace
 
-float e4m3(std::uint8_t code) {
-    return kFp8E4M3Table[code];
-}
-
 void decode_rows(const Bf16Matrix& w, std::size_t first, std::size_t count, std::span<float> out) {
     assert(first + count <= w.rows && out.size() == count * w.cols);
     const std::uint8_t* bytes = w.bytes.data() + first * w.cols * 2;

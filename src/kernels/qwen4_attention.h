@@ -136,10 +136,12 @@ inline uint qwen4_scan(uint value, threadgroup uint* sums, uint tid, uint simdgr
 // after them the unfinished group's positions up to the token's position. So the first
 // min(pick, groups) * ratio + (position + 1) % ratio entries are the positions, with no gap,
 // and the host passes that count to qwen4_sparse_attention. Later entries are not written.
-// The body of qwen4_topk for one token, which qwen4_topk_pass shares. sums holds 65 values.
+// The body of qwen4_topk for one token, which qwen4_topk_pass shares. sums holds 65 values,
+// hist holds 256 atomic counters for the 4-pass 8-bit radix threshold search.
 inline void qwen4_topk_one(device const float* scores, device int* positions, uint groups,
-                           uint pick, uint ratio, uint position, threadgroup uint* sums, uint tid,
-                           uint simdgroup, uint lane) {
+                           uint pick, uint ratio, uint position, threadgroup uint* sums,
+                           threadgroup metal::atomic_uint* hist, uint tid, uint simdgroup,
+                           uint lane) {
     constexpr uint threads = MACINFER_QWEN4_TOPK_THREADS;
     const uint c_pick = QWEN4_CONST_OR(kQwen4FcIndexPick, pick);
     const uint c_ratio = QWEN4_CONST_OR(kQwen4FcCompressRatio, ratio);
@@ -147,22 +149,53 @@ inline void qwen4_topk_one(device const float* scores, device int* positions, ui
         .groups = groups, .pick = c_pick, .ratio = c_ratio, .position = position};
     const uint chosen_count = metal::min(p.pick, p.groups);
     uint threshold = 0; // every group is picked when there are no more than `pick`
-    if (p.groups > p.pick) {
-        // The largest threshold with at least `pick` scores at or above it.
+    if (p.groups > p.pick && p.pick > 0) {
+        // 4-pass 8-bit radix search for the largest uint32 threshold with at least `pick`
+        // scores at or above it (4 reads of scores and 16 barriers instead of 32 and 96).
         uint prefix = 0;
-        for (int bit = 31; bit >= 0; --bit) {
-            const uint candidate = prefix | (1u << uint(bit));
-            uint count = 0;
+        uint remaining = p.pick;
+        uint mask = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (tid < 256) {
+                metal::atomic_store_explicit(&hist[tid], 0u, metal::memory_order_relaxed);
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             for (uint g = tid; g < p.groups; g += threads) {
-                count += as_type<uint>(scores[g]) >= candidate ? 1u : 0u;
+                const uint bits = as_type<uint>(scores[g]);
+                if ((bits & mask) == prefix) {
+                    const uint bucket = (bits >> uint(shift)) & 0xFFu;
+                    metal::atomic_fetch_add_explicit(&hist[bucket], 1u,
+                                                     metal::memory_order_relaxed);
+                }
             }
-            uint total = 0;
-            qwen4_scan(count, sums, tid, simdgroup, lane, total);
-            if (total >= p.pick) {
-                prefix = candidate;
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            uint c = 0;
+            uint sg_sum = 0;
+            if (tid < 256) {
+                c = metal::atomic_load_explicit(&hist[255u - tid], metal::memory_order_relaxed);
+                sg_sum = metal::simd_prefix_inclusive_sum(c);
+                if (lane == 31) {
+                    sums[simdgroup] = sg_sum;
+                }
             }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            if (tid < 256) {
+                uint prev = 0;
+                for (uint s = 0; s < simdgroup; ++s) {
+                    prev += sums[s];
+                }
+                const uint cum = prev + sg_sum;
+                const uint prev_cum = cum - c;
+                if (prev_cum < remaining && cum >= remaining) {
+                    sums[32] = 255u - tid;
+                    sums[33] = remaining - prev_cum;
+                }
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            prefix |= sums[32] << uint(shift);
+            remaining = sums[33];
+            mask |= 0xFFu << uint(shift);
         }
-        // Every thread saw the same totals, so every thread has the same threshold.
         threshold = prefix;
     }
 
@@ -213,7 +246,8 @@ kernel void qwen4_topk(device const float* scores [[buffer(0)]],
                        uint simdgroup [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint sums[65];
-    qwen4_topk_one(scores, positions, p.groups, p.pick, p.ratio, p.position, sums, tid,
+    threadgroup metal::atomic_uint hist[256];
+    qwen4_topk_one(scores, positions, p.groups, p.pick, p.ratio, p.position, sums, hist, tid,
                    simdgroup, lane);
 }
 
@@ -245,14 +279,81 @@ inline void qwen4_attend(device const float* queries, device const ushort* keys,
     const uint per_lane = head_dim / 32;
     const uint kv = head / (heads / kv_heads);
     const uint row = kv_heads * head_dim;
+    float top = -INFINITY;
+    float sum = 0.0f;
+    // Use coalesced ushort4 loads when head_dim is a multiple of 128 (32 lanes * 4 values).
+    if ((head_dim & 127u) == 0) {
+        constexpr uint kLaneQuads = MACINFER_QWEN4_MAX_HEAD_DIM / 128;
+        const uint quads = head_dim / 4;
+        const uint per_lane_quads = quads / 32;
+        const uint row_quads = kv_heads * quads;
+        device const float4* q4 =
+            reinterpret_cast<device const float4*>(queries + ulong(head) * head_dim);
+        device const ushort4* keys4 = reinterpret_cast<device const ushort4*>(keys);
+        device const ushort4* values4 = reinterpret_cast<device const ushort4*>(values);
+        float4 q[kLaneQuads];
+        float4 acc[kLaneQuads];
+        for (uint v = 0; v < per_lane_quads; ++v) {
+            q[v] = q4[lane + 32 * v];
+            acc[v] = float4(0.0f);
+        }
+        for (uint i = simdgroup; i < p.count; i += kGroups) {
+            const int position = positions[i];
+            if (position < 0) {
+                continue;
+            }
+            const ulong kv_off = ulong(position) * row_quads + ulong(kv) * quads;
+            device const ushort4* k = keys4 + kv_off;
+            float dot = 0.0f;
+            for (uint v = 0; v < per_lane_quads; ++v) {
+                dot += metal::dot(q[v], qwen4_bf16x4(k[lane + 32 * v]));
+            }
+            const float score = metal::simd_sum(dot) * p.scale;
+            const float new_top = metal::max(top, score);
+            const float rescale = top == -INFINITY ? 0.0f : metal::precise::exp(top - new_top);
+            const float weight = metal::precise::exp(score - new_top);
+            device const ushort4* value = values4 + kv_off;
+            for (uint v = 0; v < per_lane_quads; ++v) {
+                acc[v] = acc[v] * rescale + weight * qwen4_bf16x4(value[lane + 32 * v]);
+            }
+            sum = sum * rescale + weight;
+            top = new_top;
+        }
+        if (lane == 0) {
+            tops[simdgroup] = top;
+            sums[simdgroup] = sum;
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        float best = -INFINITY;
+        for (uint g = 0; g < kGroups; ++g) {
+            best = metal::max(best, tops[g]);
+        }
+        const float mine = top == -INFINITY ? 0.0f : metal::precise::exp(top - best);
+        threadgroup float4* partial4 = reinterpret_cast<threadgroup float4*>(partial);
+        for (uint v = 0; v < per_lane_quads; ++v) {
+            partial4[simdgroup * quads + lane + 32 * v] = acc[v] * mine;
+        }
+        float total = 0.0f;
+        for (uint g = 0; g < kGroups; ++g) {
+            total += tops[g] == -INFINITY ? 0.0f : sums[g] * metal::precise::exp(tops[g] - best);
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint i = tid; i < head_dim; i += kGroups * 32) {
+            float value = 0.0f;
+            for (uint g = 0; g < kGroups; ++g) {
+                value += partial[g * head_dim + i];
+            }
+            const uint at = head * head_dim + i;
+            out[at] = value / total * qwen4_sigmoid(gate[at]);
+        }
+        return;
+    }
     float q[kLaneValues];
     float acc[kLaneValues];
     for (uint v = 0; v < per_lane; ++v) {
         q[v] = queries[head * head_dim + lane + 32 * v];
         acc[v] = 0.0f;
     }
-    float top = -INFINITY;
-    float sum = 0.0f;
     for (uint i = simdgroup; i < p.count; i += kGroups) {
         const int position = positions[i];
         if (position < 0) {
@@ -265,7 +366,7 @@ inline void qwen4_attend(device const float* queries, device const ushort* keys,
         }
         const float score = metal::simd_sum(dot) * p.scale;
         const float new_top = metal::max(top, score);
-        const float rescale = metal::precise::exp(top - new_top);
+        const float rescale = top == -INFINITY ? 0.0f : metal::precise::exp(top - new_top);
         const float weight = metal::precise::exp(score - new_top);
         device const ushort* value = values + ulong(position) * row + kv * head_dim;
         for (uint v = 0; v < per_lane; ++v) {
@@ -302,6 +403,159 @@ inline void qwen4_attend(device const float* queries, device const ushort* keys,
         const uint at = head * head_dim + i;
         out[at] = value / total * qwen4_sigmoid(gate[at]);
     }
+}
+
+// GQA-shared sparse attention body for one KV head and one split: `group_size` SIMD groups
+// (one per query head in the KV group) cooperatively load 4-position tiles of K and V once
+// into threadgroup memory via ushort4, cutting KV DRAM traffic by `group_size` (8x on Qwen 4).
+// Requires head_dim in {128, 256} and group_size <= 8.
+inline void qwen4_attend_gqa_tile(device const float* queries, device const ushort* keys,
+                                  device const ushort* values, device const int* positions,
+                                  uint heads, uint kv_heads, uint head_dim, uint count, float scale,
+                                  uint kv, uint split, uint num_splits, threadgroup ushort4* k_tg,
+                                  threadgroup ushort4* v_tg, threadgroup int* pos_tg, uint tid,
+                                  uint simdgroup, uint lane, thread float4 (&acc)[2],
+                                  thread float& top, thread float& sum) {
+    constexpr uint kTile = 4;
+    const uint group_size = heads / kv_heads;
+    const uint tg_threads = group_size * 32;
+    const uint quads = head_dim / 4;
+    const uint per_lane_quads = quads / 32;
+    const uint head = kv * group_size + simdgroup;
+    device const float4* q4 =
+        reinterpret_cast<device const float4*>(queries + ulong(head) * head_dim);
+    device const ushort4* keys4 = reinterpret_cast<device const ushort4*>(keys);
+    device const ushort4* values4 = reinterpret_cast<device const ushort4*>(values);
+    float4 q[2];
+    for (uint v = 0; v < per_lane_quads; ++v) {
+        q[v] = q4[lane + 32 * v];
+        acc[v] = float4(0.0f);
+    }
+    top = -INFINITY;
+    sum = 0.0f;
+    const uint row_quads = kv_heads * quads;
+    for (uint base = split * kTile; base < count; base += num_splits * kTile) {
+        const uint tile_n = metal::min(kTile, count - base);
+        if (tid < tile_n) {
+            pos_tg[tid] = positions[base + tid];
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        const uint total_quads = tile_n * quads;
+        for (uint idx = tid; idx < total_quads; idx += tg_threads) {
+            const uint p_i = idx / quads;
+            const uint q_i = idx % quads;
+            const int pos = pos_tg[p_i];
+            if (pos >= 0) {
+                const ulong kv_off = ulong(pos) * row_quads + ulong(kv) * quads + q_i;
+                k_tg[idx] = keys4[kv_off];
+                v_tg[idx] = values4[kv_off];
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint p_i = 0; p_i < tile_n; ++p_i) {
+            if (pos_tg[p_i] < 0) {
+                continue;
+            }
+            const uint row_base = p_i * quads;
+            float dot = 0.0f;
+            for (uint v = 0; v < per_lane_quads; ++v) {
+                dot += metal::dot(q[v], qwen4_bf16x4(k_tg[row_base + lane + 32 * v]));
+            }
+            const float score = metal::simd_sum(dot) * scale;
+            const float new_top = metal::max(top, score);
+            const float rescale = top == -INFINITY ? 0.0f : metal::precise::exp(top - new_top);
+            const float weight = metal::precise::exp(score - new_top);
+            for (uint v = 0; v < per_lane_quads; ++v) {
+                acc[v] = acc[v] * rescale + weight * qwen4_bf16x4(v_tg[row_base + lane + 32 * v]);
+            }
+            sum = sum * rescale + weight;
+            top = new_top;
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+}
+
+// Split-KV GQA sparse attention for decode: threadgroup (kv_head, split), `group_size * 32`
+// threads. Writes partial outputs to partial_out[head * splits + split] and (top, sum) pairs to
+// partial_meta[head * splits + split].
+kernel void qwen4_sparse_attention_gqa_split(device const float* queries [[buffer(0)]],
+                                             device const ushort* keys [[buffer(1)]],
+                                             device const ushort* values [[buffer(2)]],
+                                             device const int* positions [[buffer(3)]],
+                                             device float* partial_out [[buffer(4)]],
+                                             device float2* partial_meta [[buffer(5)]],
+                                             constant Qwen4AttentionGqaSplitParams& p [[buffer(6)]],
+                                             uint2 at [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort4 k_tg[4 * (MACINFER_QWEN4_MAX_HEAD_DIM / 4)];
+    threadgroup ushort4 v_tg[4 * (MACINFER_QWEN4_MAX_HEAD_DIM / 4)];
+    threadgroup int pos_tg[4];
+    const uint heads = QWEN4_CONST_OR(kQwen4FcAttnHeads, p.heads);
+    const uint kv_heads = QWEN4_CONST_OR(kQwen4FcKvHeads, p.kv_heads);
+    const uint head_dim = QWEN4_CONST_OR(kQwen4FcHeadDim, p.head_dim);
+    const uint kv = at.x;
+    const uint split = at.y;
+    const uint group_size = heads / kv_heads;
+    const uint quads = head_dim / 4;
+    const uint per_lane_quads = quads / 32;
+    float4 acc[2];
+    float top = -INFINITY;
+    float sum = 0.0f;
+    qwen4_attend_gqa_tile(queries, keys, values, positions, heads, kv_heads, head_dim, p.count,
+                          p.scale, kv, split, p.splits, k_tg, v_tg, pos_tg, tid, simdgroup, lane,
+                          acc, top, sum);
+    const uint head = kv * group_size + simdgroup;
+    const uint slot = head * p.splits + split;
+    device float4* out4 =
+        reinterpret_cast<device float4*>(partial_out + ulong(slot) * head_dim);
+    for (uint v = 0; v < per_lane_quads; ++v) {
+        out4[lane + 32 * v] = acc[v];
+    }
+    if (lane == 0) {
+        partial_meta[slot] = float2(top, sum);
+    }
+}
+
+// Reduces the splits of qwen4_sparse_attention_gqa_split for one query head and applies the
+// output gate. One threadgroup of `head_dim / 4` threads per query head.
+kernel void qwen4_sparse_attention_gqa_reduce(device const float* partial_out [[buffer(0)]],
+                                              device const float2* partial_meta [[buffer(1)]],
+                                              device const float* gate [[buffer(2)]],
+                                              device float* out [[buffer(3)]],
+                                              constant Qwen4AttentionGqaSplitParams& p [[buffer(4)]],
+                                              uint head [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint head_dim = QWEN4_CONST_OR(kQwen4FcHeadDim, p.head_dim);
+    const uint quads = head_dim / 4;
+    if (tid >= quads) {
+        return;
+    }
+    const uint base_slot = head * p.splits;
+    float best = -INFINITY;
+    for (uint s = 0; s < p.splits; ++s) {
+        best = metal::max(best, partial_meta[base_slot + s].x);
+    }
+    float total = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint s = 0; s < p.splits; ++s) {
+        const float2 meta = partial_meta[base_slot + s];
+        if (meta.x != -INFINITY) {
+            const float scale = metal::precise::exp(meta.x - best);
+            total += meta.y * scale;
+            device const float4* src =
+                reinterpret_cast<device const float4*>(partial_out + ulong(base_slot + s) * head_dim);
+            acc += src[tid] * scale;
+        }
+    }
+    device const float4* gate4 =
+        reinterpret_cast<device const float4*>(gate + ulong(head) * head_dim);
+    device float4* out4 = reinterpret_cast<device float4*>(out + ulong(head) * head_dim);
+    const float4 g_val = gate4[tid];
+    const float4 sig = float4(qwen4_sigmoid(g_val.x), qwen4_sigmoid(g_val.y),
+                              qwen4_sigmoid(g_val.z), qwen4_sigmoid(g_val.w));
+    out4[tid] = (acc / total) * sig;
 }
 
 kernel void qwen4_sparse_attention(device const float* queries [[buffer(0)]],

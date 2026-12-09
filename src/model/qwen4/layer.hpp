@@ -88,6 +88,8 @@ struct NgramTable {
     std::size_t rows() const { return shards.size() * rows_per_shard; }
     // Row `row` decoded into out, head_dim floats.
     void row(std::int64_t row, std::span<float> out) const;
+    // Decodes a batch of rows into out (indices.size() * head_dim floats), prefetching ahead.
+    void decode_rows(std::span<const std::int64_t> indices, std::span<float> out) const;
 };
 
 struct PleWeights {

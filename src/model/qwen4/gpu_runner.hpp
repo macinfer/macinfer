@@ -83,6 +83,15 @@ struct GpuRunnerOptions {
     bool prompt_float_inputs = false;
     // The most expert rows of one chunk of a pass. 0: 4,096.
     int prompt_expert_rows = 0;
+    // Opt-in cache-aware routing for decode (ADR-057): adds cache_bonus to the logit of each
+    // cached expert during top-k selection while keeping exact softmax probabilities as weights.
+    // 0 keeps the exact router. Prompt passes always use the exact router.
+    float cache_bonus = 0.0f;
+    // Loads <repack>/predictor.safetensors when present for next-layer expert guesses (ADR-064).
+    bool guess_predictor = true;
+    // With cache_bonus > 0, ranks next-layer guesses with the bonus on the CPU so prefetch
+    // reads only uncached experts that still win with the bonus (ADR-064).
+    bool bonus_guesses = true;
 };
 
 // Where the time of the prompt passes went, summed since the runner opened.
@@ -192,6 +201,7 @@ public:
     DecodeProfile profile() const;
     void reset_profile();
     PromptProfile prompt_profile() const;
+    bool has_guess_predictor() const;
 
 private:
     struct Impl;

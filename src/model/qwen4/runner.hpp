@@ -37,6 +37,7 @@ struct RunnerOptions {
     int top_k = 0;                   // keep the top_k most likely tokens; 0: all
     int prompt_pass_tokens = 0;      // the most tokens per prompt pass; 0: the default, 1: none
     bool shrink_cache = true; // give cache blocks back to macOS when RAM is short (gpu_runner.hpp)
+    float cache_bonus = 0.0f; // cache-aware routing during decode; 0: exact router
     // The caller's RAM that the automatic expert cache leaves free (GpuRunnerOptions).
     std::size_t rolling_copies = 0;
     std::uint64_t host_bytes = 0;

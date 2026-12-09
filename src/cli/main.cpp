@@ -1398,9 +1398,10 @@ std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
     // The most tokens per prompt pass: 0 means the runner's default, 1 token by token.
     const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 0, true);
+    const auto cache_bonus = number_flag(args, "--cache-bonus", 0, 0, true);
     const auto seed = seed_flag(args);
     if (!max_tokens || !temperature || !top_p || !top_k || !context || !cache_gb ||
-        !prefill_chunk || !seed) {
+        !prefill_chunk || !cache_bonus || !seed) {
         return std::nullopt;
     }
     auto generation_config = generate::load_generation_config(dir / "generation_config.json");
@@ -1413,6 +1414,7 @@ std::optional<Qwen4Setup> qwen4_setup(const std::vector<std::string>& args,
     setup.seed = *seed;
     setup.runner.max_context = static_cast<std::int64_t>(*context);
     setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    setup.runner.cache_bonus = static_cast<float>(*cache_bonus);
     // When RAM is short, the expert cache gives blocks back to macOS, unless --fixed-cache
     // keeps its size. chat and generate accept the flag, so it must reach the runner.
     setup.runner.shrink_cache = !has_flag(args, "--fixed-cache");

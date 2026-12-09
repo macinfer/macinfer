@@ -82,4 +82,23 @@ Result<NS::SharedPtr<MTL::Buffer>> Device::new_shared_buffer(std::size_t bytes,
     return buffer;
 }
 
+Result<NS::SharedPtr<MTL::Buffer>> Device::new_shared_buffer_no_copy(const void* pointer,
+                                                                     std::size_t bytes,
+                                                                     std::string_view label) const {
+    if (pointer == nullptr || bytes == 0) {
+        return fail(ErrorCode::InvalidArgument, "no-copy buffer {} is empty", label);
+    }
+    if (bytes > device_->maxBufferLength()) {
+        return fail(ErrorCode::OutOfMemory, "buffer {} needs {} bytes, the limit is {}", label,
+                    bytes, device_->maxBufferLength());
+    }
+    const auto options = MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked;
+    auto buffer = NS::TransferPtr(device_->newBuffer(pointer, bytes, options, nullptr));
+    if (!buffer) {
+        return fail(ErrorCode::Metal, "cannot wrap {} bytes for no-copy buffer {}", bytes, label);
+    }
+    buffer->setLabel(to_ns_string(label).get());
+    return buffer;
+}
+
 } // namespace macinfer::metal

@@ -108,6 +108,7 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     gpu.max_context = options.max_context;
     gpu.prefetch = options.prefetch;
     gpu.shrink_cache = options.shrink_cache;
+    gpu.cache_bonus = options.cache_bonus;
     gpu.rolling_copies = options.rolling_copies;
     gpu.host_bytes = options.host_bytes;
     if (options.prompt_pass_tokens > 0) {
@@ -130,6 +131,10 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
             tokens.size() == 1 ? owned->runner->decode(tokens[0]) : owned->runner->prompt(tokens);
         if (!read) {
             return forward_error(read);
+        }
+        // Skip the 1 MB copy when top-k filtering is disabled (such as greedy decoding).
+        if (owned->top_k <= 0 || static_cast<std::size_t>(owned->top_k) >= read->size()) {
+            return *read;
         }
         owned->logits.assign(read->begin(), read->end());
         keep_top_k(owned->logits, owned->top_k);

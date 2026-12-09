@@ -2,13 +2,76 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace macinfer::sampler {
 
 std::int32_t argmax(std::span<const float> logits) {
+    const std::size_t n = logits.size();
+    if (n == 0) {
+        return -1;
+    }
+#if defined(__aarch64__)
+    const float* data = logits.data();
+    // FMAXNM ignores NaN whenever the other lane is a number, so starting from NaN finds the
+    // exact maximum across all non-NaN lanes, including -infinity, and stays NaN if every
+    // lane is NaN.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    float32x4_t m0 = vdupq_n_f32(nan);
+    float32x4_t m1 = m0;
+    float32x4_t m2 = m0;
+    float32x4_t m3 = m0;
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        m0 = vmaxnmq_f32(m0, vld1q_f32(data + i));
+        m1 = vmaxnmq_f32(m1, vld1q_f32(data + i + 4));
+        m2 = vmaxnmq_f32(m2, vld1q_f32(data + i + 8));
+        m3 = vmaxnmq_f32(m3, vld1q_f32(data + i + 12));
+    }
+    const float32x4_t m01 = vmaxnmq_f32(m0, m1);
+    const float32x4_t m23 = vmaxnmq_f32(m2, m3);
+    float max_value = vmaxnmvq_f32(vmaxnmq_f32(m01, m23));
+    for (; i < n; ++i) {
+        const float value = data[i];
+        if (!std::isnan(value) && (std::isnan(max_value) || value > max_value)) {
+            max_value = value;
+        }
+    }
+    if (std::isnan(max_value)) {
+        return -1;
+    }
+    // Second pass stops at the first match, keeping lowest-index tie-breaking (including
+    // -0.0f vs +0.0f, which compare equal in IEEE 754).
+    const float32x4_t target = vdupq_n_f32(max_value);
+    i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const uint32x4_t eq0 = vceqq_f32(vld1q_f32(data + i), target);
+        const uint32x4_t eq1 = vceqq_f32(vld1q_f32(data + i + 4), target);
+        const uint32x4_t eq2 = vceqq_f32(vld1q_f32(data + i + 8), target);
+        const uint32x4_t eq3 = vceqq_f32(vld1q_f32(data + i + 12), target);
+        const uint32x4_t any = vorrq_u32(vorrq_u32(eq0, eq1), vorrq_u32(eq2, eq3));
+        if (vmaxvq_u32(any) != 0) {
+            for (std::size_t j = i; j < i + 16; ++j) {
+                if (data[j] == max_value) {
+                    return static_cast<std::int32_t>(j);
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        if (data[i] == max_value) {
+            return static_cast<std::int32_t>(i);
+        }
+    }
+    return -1;
+#else
     std::int32_t best = -1;
     float best_value = 0.0f;
-    for (std::size_t i = 0; i < logits.size(); ++i) {
+    for (std::size_t i = 0; i < n; ++i) {
         const float value = logits[i];
         // "value > best_value" is false for NaN, so NaN never wins.
         if (!std::isnan(value) && (best < 0 || value > best_value)) {
@@ -17,6 +80,7 @@ std::int32_t argmax(std::span<const float> logits) {
         }
     }
     return best;
+#endif
 }
 
 Sampler::Sampler(SamplerConfig config) : config_(config), rng_(config.seed) {}

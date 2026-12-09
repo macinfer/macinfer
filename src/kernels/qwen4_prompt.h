@@ -455,6 +455,7 @@ kernel void qwen4_topk_pass(device const float* scores [[buffer(0)]],
                             uint simdgroup [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint sums[65];
+    threadgroup metal::atomic_uint hist[256];
     if (t >= p.tokens) {
         return;
     }
@@ -462,7 +463,7 @@ kernel void qwen4_topk_pass(device const float* scores [[buffer(0)]],
     const uint pick = QWEN4_CONST_OR(kQwen4FcIndexPick, p.pick);
     const uint position = p.first + t;
     qwen4_topk_one(scores + ulong(t) * p.score_stride, positions + ulong(t) * p.stride,
-                   (position + 1) / ratio, pick, ratio, position, sums, tid, simdgroup, lane);
+                   (position + 1) / ratio, pick, ratio, position, sums, hist, tid, simdgroup, lane);
 }
 
 // qwen4_sparse_attention for each token: threadgroup (head, t), the token's count of positions
@@ -505,6 +506,58 @@ kernel void qwen4_sparse_attention_pass(device const float* queries [[buffer(0)]
                  out + row, one, head, tops, sums, partial, tid, simdgroup, lane);
 }
 
+// GQA-shared sparse attention for a prompt pass: threadgroup (kv_head, t), `group_size * 32`
+// threads. Shares each KV head's reads across all query heads in its group (8x fewer DRAM
+// reads on Qwen 4).
+kernel void qwen4_sparse_attention_gqa_pass(device const float* queries [[buffer(0)]],
+                                            device const ushort* keys [[buffer(1)]],
+                                            device const ushort* values [[buffer(2)]],
+                                            device const int* positions [[buffer(3)]],
+                                            device const float* gate [[buffer(4)]],
+                                            device float* out [[buffer(5)]],
+                                            constant Qwen4AttentionPassParams& p [[buffer(6)]],
+                                            uint2 at [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort4 k_tg[4 * (MACINFER_QWEN4_MAX_HEAD_DIM / 4)];
+    threadgroup ushort4 v_tg[4 * (MACINFER_QWEN4_MAX_HEAD_DIM / 4)];
+    threadgroup int pos_tg[4];
+    const uint kv = at.x;
+    const uint t = at.y;
+    if (t >= p.tokens) {
+        return;
+    }
+    const uint heads = QWEN4_CONST_OR(kQwen4FcAttnHeads, p.heads);
+    const uint kv_heads = QWEN4_CONST_OR(kQwen4FcKvHeads, p.kv_heads);
+    const uint head_dim = QWEN4_CONST_OR(kQwen4FcHeadDim, p.head_dim);
+    const uint group_size = heads / kv_heads;
+    const uint quads = head_dim / 4;
+    const uint per_lane_quads = quads / 32;
+    const uint position = p.first + t;
+    const uint count =
+        metal::min((position + 1) / p.ratio, p.pick) * p.ratio + (position + 1) % p.ratio;
+    const ulong row = ulong(t) * heads * head_dim;
+    float4 acc[2];
+    float top = -INFINITY;
+    float sum = 0.0f;
+    qwen4_attend_gqa_tile(queries + row, keys, values, positions + ulong(t) * p.stride, heads,
+                          kv_heads, head_dim, count, p.scale, kv, 0, 1, k_tg, v_tg, pos_tg, tid,
+                          simdgroup, lane, acc, top, sum);
+    const uint head = kv * group_size + simdgroup;
+    device const float4* gate4 =
+        reinterpret_cast<device const float4*>(gate + row + ulong(head) * head_dim);
+    device float4* out4 = reinterpret_cast<device float4*>(out + row + ulong(head) * head_dim);
+    const float inv_sum = 1.0f / sum;
+    for (uint v = 0; v < per_lane_quads; ++v) {
+        const uint q_idx = lane + 32 * v;
+        const float4 g_val = gate4[q_idx];
+        const float4 sig = float4(qwen4_sigmoid(g_val.x), qwen4_sigmoid(g_val.y),
+                                  qwen4_sigmoid(g_val.z), qwen4_sigmoid(g_val.w));
+        out4[q_idx] = (acc[v] * inv_sum) * sig;
+    }
+}
+
 // qwen4_router for each token, one threadgroup per token.
 kernel void qwen4_router_pass(device const float* logits [[buffer(0)]],
                               device uint* experts [[buffer(1)]],
@@ -525,8 +578,8 @@ kernel void qwen4_router_pass(device const float* logits [[buffer(0)]],
     const uint top_k = QWEN4_CONST_OR(kQwen4FcExpertsK, p.top_k);
     const Qwen4RouterParams one{
         .experts = num_experts, .top_k = top_k, .normalize = p.normalize, .pad = 0};
-    qwen4_route(logits + ulong(t) * num_experts, experts + t * top_k, weights + t * top_k, one,
-                values, indexes, picked, picked_prob, tid, simdgroup, lane);
+    qwen4_route(logits + ulong(t) * num_experts, experts + t * top_k, weights + t * top_k, nullptr,
+                false, one, values, indexes, picked, picked_prob, tid, simdgroup, lane);
 }
 
 // The start of each token's expert output: sigmoid(gate[t]) * shared[t][j], the shared expert

@@ -109,7 +109,8 @@ const BENCHMARKS = {
           { name: "Inkling-2-Mini (fixed 6 GB cache)", val: "25.0 tok/s", pct: 37.4, cls: "" },
           { name: "Inkling-2-Mini (8 GB cache, 31.2K context)", val: "21.0 tok/s", pct: 31.4, cls: "" },
           { name: "Qwen4-35B-A3B (10 GB cache)", val: "32.0 tok/s", pct: 47.9, cls: "" },
-          { name: "Qwen4-35B-A3B (after a 2,400-token prompt)", val: "27.1 tok/s", pct: 40.6, cls: "" },
+          { name: "Qwen4-35B-A3B (6 GB cache, cache bonus 0.32, 2.4K prompt)", val: "25.2 tok/s", pct: 37.7, cls: "" },
+          { name: "Qwen4-35B-A3B (6 GB cache, exact router, 2.4K prompt)", val: "21.5 tok/s", pct: 32.2, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, cache bonus 0.32)", val: "10.0 tok/s", pct: 15.0, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, exact router)", val: "7.7 tok/s", pct: 11.5, cls: "" }
         ]
@@ -122,7 +123,7 @@ const BENCHMARKS = {
           { name: "gpt-oss-20b (all experts in RAM, 2,048-token prompt)", val: "2,804 tok/s", pct: 100, cls: "" },
           { name: "gpt-oss-20b (all experts in RAM, 8,192-token prompt)", val: "2,179 tok/s", pct: 77.7, cls: "" },
           { name: "Inkling-2-Mini (8 GB cache, 1,024-token prompt)", val: "490 tok/s", pct: 17.5, cls: "" },
-          { name: "Qwen4-35B-A3B (6 GB cache, 2,423-token prompt)", val: "517 tok/s", pct: 18.4, cls: "" },
+          { name: "Qwen4-35B-A3B (6 GB cache, 2,423-token prompt)", val: "524 tok/s", pct: 18.7, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, 2,048-token prompt)", val: "197 tok/s", pct: 7.0, cls: "" }
         ]
       }
@@ -212,7 +213,7 @@ const QUICKSTART = {
     },
     {
       title: "3. Start a chat",
-      desc: "Uses automatic cache sizing and the memory watch. Pass --effort off for answers without reasoning.",
+      desc: "Uses automatic cache sizing and the memory watch. Pass --cache-bonus 0.32 to cut SSD reads on smaller caches, or --effort off for answers without reasoning.",
       cmd: "macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8"
     }
   ],

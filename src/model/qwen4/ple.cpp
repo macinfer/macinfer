@@ -27,8 +27,35 @@ void NgramTable::row(std::int64_t row, std::span<float> out) const {
     const auto index = static_cast<std::size_t>(row);
     const auto& shard = shards[index / rows_per_shard];
     const std::uint8_t* codes = shard.data() + (index % rows_per_shard) * head_dim;
+    const float s = scale;
+    float* dst = out.data();
     for (std::size_t i = 0; i < head_dim; ++i) {
-        out[i] = e4m3(codes[i]) * scale;
+        dst[i] = e4m3(codes[i]) * s;
+    }
+}
+
+void NgramTable::decode_rows(std::span<const std::int64_t> indices, std::span<float> out) const {
+    assert(out.size() == indices.size() * head_dim);
+    const std::size_t count = indices.size();
+    const std::size_t dim = head_dim;
+    const std::size_t per_shard = rows_per_shard;
+    const float s = scale;
+    // Prefetch rows ahead to hide random DRAM latency across the large n-gram table.
+    constexpr std::size_t kPrefetchAhead = 8;
+    for (std::size_t r = 0; r < count; ++r) {
+        if (r + kPrefetchAhead < count) {
+            const auto next_idx = static_cast<std::size_t>(indices[r + kPrefetchAhead]);
+            const std::uint8_t* next_codes =
+                shards[next_idx / per_shard].data() + (next_idx % per_shard) * dim;
+            __builtin_prefetch(next_codes, 0, 0);
+        }
+        const auto index = static_cast<std::size_t>(indices[r]);
+        assert(indices[r] >= 0 && index < rows());
+        const std::uint8_t* codes = shards[index / per_shard].data() + (index % per_shard) * dim;
+        float* dst = out.data() + r * dim;
+        for (std::size_t i = 0; i < dim; ++i) {
+            dst[i] = e4m3(codes[i]) * s;
+        }
     }
 }
 
@@ -86,9 +113,7 @@ std::vector<float> ple(const PleWeights& w, const Qwen4Config& config, PleState&
 
     const auto rows = ngram_rows(w, config, state.context, tokens);
     std::vector<float> e(tokens_n * heads * head_dim);
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        w.table.row(rows[i], std::span(e).subspan(i * head_dim, head_dim));
-    }
+    w.table.decode_rows(rows, e);
     if (embeddings != nullptr) {
         *embeddings = e;
     }

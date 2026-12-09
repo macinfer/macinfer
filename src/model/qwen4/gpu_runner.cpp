@@ -13,6 +13,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "core/metallib_path.hpp"
@@ -92,7 +93,7 @@ consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& n
 }
 
 // Model-constant kernels resolved to flat array indices at compile time.
-constexpr std::array<std::string_view, 43> kKernelNames{{
+constexpr std::array<std::string_view, 47> kKernelNames{{
     "qwen4_add",
     "qwen4_copy",
     "qwen4_deltanet_pass",
@@ -124,9 +125,13 @@ constexpr std::array<std::string_view, 43> kKernelNames{{
     "qwen4_rope",
     "qwen4_rope_pass",
     "qwen4_router",
+    "qwen4_router_bonus",
     "qwen4_router_pass",
     "qwen4_silu_scale",
     "qwen4_sparse_attention",
+    "qwen4_sparse_attention_gqa_pass",
+    "qwen4_sparse_attention_gqa_reduce",
+    "qwen4_sparse_attention_gqa_split",
     "qwen4_sparse_attention_pass",
     "qwen4_split_query",
     "qwen4_store_kv",
@@ -188,7 +193,7 @@ struct GpuLayer {
     GpuBuf scores;
     GpuBuf positions;
     // Experts
-    GpuMatrix router, shared_gate, shared_up, shared_down, shared_expert_gate;
+    GpuMatrix router, guess_router, shared_gate, shared_up, shared_down, shared_expert_gate;
     // The n-gram layer
     bool has_ple = false;
     GpuMatrix ple_key, ple_value;
@@ -206,6 +211,14 @@ struct ExpertLayout {
 struct GpuRunner::Impl {
     Qwen4Config config;
     GpuRunnerOptions options;
+    // Declared before device/residency/buffers so mmap regions outlive any no-copy MTL::Buffer.
+    FileMaps maps;
+    std::optional<SafetensorsFile> fixed_file;
+    std::optional<SafetensorsFile> ngram_file;
+    std::optional<RepackedExperts> repacked;
+    std::vector<LayerWeightStore> layer_stores;
+    std::optional<ModelWeightStore> model_store;
+
     std::optional<metal::Device> device;
     std::optional<metal::PipelineCache> pipelines;
     std::vector<metal::FunctionConstant> model_constants;
@@ -243,13 +256,14 @@ struct GpuRunner::Impl {
     std::uint64_t arena_used = 0;
     std::uint64_t fixed = 0;
 
-    // The CPU side: the mapped repack and the weights that the CPU reads.
-    FileMaps maps;
-    std::optional<SafetensorsFile> fixed_file;
-    std::optional<SafetensorsFile> ngram_file;
-    std::optional<RepackedExperts> repacked;
-    std::vector<LayerWeightStore> layer_stores;
-    std::optional<ModelWeightStore> model_store;
+    // No-copy Metal buffers wrapping page-aligned slices of mapped fixed.safetensors.
+    struct NoCopySpan {
+        const std::uint8_t* begin = nullptr;
+        const std::uint8_t* end = nullptr;
+        Address gpu_base = 0;
+        NS::SharedPtr<MTL::Buffer> buffer;
+    };
+    std::vector<NoCopySpan> no_copy_spans;
 
     std::vector<GpuLayer> layers;
     GpuResidual final_mix;
@@ -281,9 +295,15 @@ struct GpuRunner::Impl {
     GpuBuf expert_weights;
     GpuBuf guessed; // the next layer's router on this layer's input
     GpuBuf guess_weights;
+    GpuBuf guess_logits;
+    std::array<GpuBuf, 2> router_bonus{};
+    bool guess_predictor_loaded = false;
     GpuBuf ngram;
     GpuBuf logits;
     GpuBuf inv_freq;
+    static constexpr std::size_t kAttnGqaSplits = 16;
+    GpuBuf attn_split_out;
+    GpuBuf attn_split_meta;
     GpuBuf zeros; // the arguments of the empty kernel
     std::array<GpuBuf, kScratch> scratch{};
     std::array<GpuBuf, 2> product_tables{};
@@ -335,8 +355,60 @@ struct GpuRunner::Impl {
         return buffers.back().get();
     }
 
-    // Copies bytes into the weight arena and returns their GPU address.
-    Result<Address> place(std::span<const std::uint8_t> bytes) {
+    // Wraps mapped fixed.safetensors in page-aligned no-copy Metal buffers so place() avoids
+    // copying gigabytes of BF16 weights into new shared buffers. Fails silently to fall back.
+    void map_fixed_no_copy(const std::filesystem::path& fixed_path) {
+        const auto mapped = maps.mapped_bytes(fixed_path);
+        if (mapped.empty()) {
+            return;
+        }
+        const std::size_t page = static_cast<std::size_t>(getpagesize());
+        if (page == 0 || (reinterpret_cast<std::uintptr_t>(mapped.data()) % page) != 0) {
+            return;
+        }
+        const std::size_t total_padded = (mapped.size() + page - 1) / page * page;
+        const std::size_t max_chunk =
+            std::min(static_cast<std::size_t>(device->info().max_buffer_length) / page * page,
+                     static_cast<std::size_t>(kArenaChunk) / page * page);
+        if (max_chunk == 0) {
+            return;
+        }
+        const auto* base = reinterpret_cast<const std::uint8_t*>(mapped.data());
+        std::vector<NoCopySpan> created;
+        for (std::size_t off = 0; off < total_padded; off += max_chunk) {
+            const std::size_t len = std::min(max_chunk, total_padded - off);
+            auto buf = device->new_shared_buffer_no_copy(base + off, len, "qwen4 fixed mmap");
+            if (!buf) {
+                return;
+            }
+            const std::size_t valid_len = std::min(len, mapped.size() - off);
+            created.push_back(NoCopySpan{
+                .begin = base + off,
+                .end = base + off + valid_len,
+                .gpu_base = (*buf)->gpuAddress(),
+                .buffer = std::move(*buf),
+            });
+        }
+        for (auto& span : created) {
+            residency->add(span.buffer.get());
+        }
+        no_copy_spans = std::move(created);
+    }
+
+    // Copies bytes into the weight arena, or returns a zero-copy GPU address into the mapped
+    // fixed weights file when aligned to `alignment` bytes and contained inside one chunk.
+    Result<Address> place(std::span<const std::uint8_t> bytes, std::size_t alignment = 16) {
+        if (!bytes.empty() && !no_copy_spans.empty() &&
+            (reinterpret_cast<std::uintptr_t>(bytes.data()) % alignment) == 0) {
+            const std::uint8_t* ptr = bytes.data();
+            const std::uint8_t* ptr_end = ptr + bytes.size();
+            for (const NoCopySpan& span : no_copy_spans) {
+                if (ptr >= span.begin && ptr_end <= span.end) {
+                    fixed += (bytes.size() + 255) / 256 * 256;
+                    return span.gpu_base + static_cast<Address>(ptr - span.begin);
+                }
+            }
+        }
         const std::uint64_t size = (bytes.size() + 255) / 256 * 256;
         if (arena_chunks.empty() || arena_used + size > arena_chunks.back()->length()) {
             const std::uint64_t chunk = std::max(kArenaChunk, size);
@@ -360,10 +432,12 @@ struct GpuRunner::Impl {
 
     Result<Address> place(std::span<const float> values) {
         return place(
-            std::span(reinterpret_cast<const std::uint8_t*>(values.data()), values.size_bytes()));
+            std::span(reinterpret_cast<const std::uint8_t*>(values.data()), values.size_bytes()),
+            16);
     }
     Result<GpuMatrix> place(const Bf16Matrix& m) {
-        auto address = place(m.bytes);
+        // BF16 kernels access weights as ushort4 (8-byte aligned) or bfloat (2-byte aligned).
+        auto address = place(m.bytes, 8);
         if (!address) {
             return forward_error(address);
         }
@@ -468,8 +542,12 @@ struct GpuRunner::Impl {
         }
         model_store.emplace(std::move(*model_load));
 
+        map_fixed_no_copy(repack / "fixed.safetensors");
         if (auto placed = place_weights(); !placed) {
             return placed;
+        }
+        if (auto loaded_pred = load_guess_predictor(repack); !loaded_pred) {
+            return loaded_pred;
         }
         if (auto made = make_state(); !made) {
             return made;
@@ -577,6 +655,7 @@ struct GpuRunner::Impl {
             }
             const MoeWeights& m = w.moe;
             put(g.router, m.router);
+            g.guess_router = g.router;
             put(g.shared_gate, m.shared_gate);
             put(g.shared_up, m.shared_up);
             put(g.shared_down, m.shared_down);
@@ -603,6 +682,63 @@ struct GpuRunner::Impl {
         }
         final_mix = *final_placed;
         head = *head_placed;
+        return {};
+    }
+
+    // Loads <repack>/predictor.safetensors when present (ADR-064): one BF16 matrix
+    // [num_experts][hidden_size] per layer, replacing layer l's router for early guesses.
+    Status load_guess_predictor(const std::filesystem::path& repack) {
+        if (!options.guess_predictor) {
+            return {};
+        }
+        const std::filesystem::path predictor_path = repack / "predictor.safetensors";
+        std::error_code ec;
+        if (!std::filesystem::exists(predictor_path, ec)) {
+            return {};
+        }
+        auto predictor = SafetensorsFile::open(predictor_path);
+        if (!predictor) {
+            return forward_error(predictor);
+        }
+        const auto& c = config;
+        std::vector<std::pair<int, const TensorInfo*>> found;
+        std::uint64_t bytes = 0;
+        for (int l = 0; l < c.num_layers; ++l) {
+            const TensorInfo* info = predictor->find(std::format("layers.{}.guess.weight", l));
+            if (info == nullptr) {
+                continue;
+            }
+            if (info->dtype != DType::BF16 || info->shape.size() != 2 ||
+                info->shape[0] != c.num_experts || info->shape[1] != c.hidden_size) {
+                return fail(ErrorCode::Format, "{}: layers.{}.guess.weight must be BF16 [{}, {}]",
+                            predictor_path.string(), l, c.num_experts, c.hidden_size);
+            }
+            found.emplace_back(l, info);
+            bytes += (info->size + 255) / 256 * 256;
+        }
+        if (found.empty()) {
+            return {};
+        }
+        auto buffer =
+            device->new_shared_buffer(static_cast<std::size_t>(bytes), "qwen4 guess predictor");
+        if (!buffer) {
+            return forward_error(buffer);
+        }
+        residency->add(buffer->get());
+        auto* dst = static_cast<std::byte*>((*buffer)->contents());
+        std::uint64_t at = 0;
+        for (const auto& [l, info] : found) {
+            if (auto read = predictor->read(*info, 0, {dst + at, info->size}); !read) {
+                return read;
+            }
+            layers[sz(l)].guess_router = GpuMatrix{.address = (*buffer)->gpuAddress() + at,
+                                                   .rows = sz(c.num_experts),
+                                                   .cols = sz(c.hidden_size)};
+            at += (info->size + 255) / 256 * 256;
+        }
+        fixed += bytes;
+        buffers.push_back(std::move(*buffer));
+        guess_predictor_loaded = true;
         return {};
     }
 
@@ -642,13 +778,23 @@ struct GpuRunner::Impl {
             }
         }
         if (!(status = make(guessed, MACINFER_QWEN4_MAX_TOP_K * 4, "qwen4 guesses")) ||
-            !(status = make(guess_weights, MACINFER_QWEN4_MAX_TOP_K * f, "qwen4 guesses"))) {
+            !(status = make(guess_weights, MACINFER_QWEN4_MAX_TOP_K * f, "qwen4 guesses")) ||
+            !(status = make(guess_logits, sz(c.num_experts) * f, "qwen4 guess logits"))) {
             return status;
+        }
+        for (auto& to : router_bonus) {
+            if (!(status = make(to, sz(c.num_experts) * f, "qwen4 router bonus"))) {
+                return status;
+            }
         }
         if (!(status = make(experts_picked, MACINFER_QWEN4_MAX_TOP_K * 4, "qwen4 picks")) ||
             !(status = make(expert_weights, MACINFER_QWEN4_MAX_TOP_K * f, "qwen4 weights")) ||
             !(status = make(ngram, sz(c.ple_embed_dim) * f, "qwen4 ngram")) ||
             !(status = make(logits, sz(c.vocab_size) * f, "qwen4 logits")) ||
+            !(status = make(attn_split_out, sz(c.num_heads) * kAttnGqaSplits * sz(c.head_dim) * f,
+                            "qwen4 attn split")) ||
+            !(status = make(attn_split_meta, sz(c.num_heads) * kAttnGqaSplits * 2 * f,
+                            "qwen4 attn meta")) ||
             !(status = make(zeros, 64, "qwen4 zeros"))) {
             return status;
         }
@@ -1085,16 +1231,38 @@ struct GpuRunner::Impl {
         // gap, so the attention reads exactly this many.
         const std::size_t attended =
             std::min(finished, sz(c.index_groups())) * ratio + (at + 1) % ratio;
-        const Qwen4AttentionParams ap{.heads = u32(heads),
-                                      .kv_heads = u32(kv_heads),
-                                      .head_dim = u32(hd),
-                                      .count = u32(attended),
-                                      .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
-                                      .pad = 0};
-        step(e, "qwen4_sparse_attention",
-             {addr(scratch[4]), addr(g.keys), addr(g.values), addr(g.positions), addr(scratch[5]),
-              addr(scratch[6]), param(ap)},
-             heads, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
+        const bool use_gqa = attended > 64 && heads % kv_heads == 0 && (heads / kv_heads) <= 8 &&
+                             (hd == 128 || hd == 256);
+        if (use_gqa) {
+            const std::size_t group_size = heads / kv_heads;
+            const Qwen4AttentionGqaSplitParams gqa_p{.heads = u32(heads),
+                                                     .kv_heads = u32(kv_heads),
+                                                     .head_dim = u32(hd),
+                                                     .count = u32(attended),
+                                                     .scale =
+                                                         1.0f / std::sqrt(static_cast<float>(hd)),
+                                                     .splits = u32(kAttnGqaSplits)};
+            metal::dispatch(e, table.get(), pipeline("qwen4_sparse_attention_gqa_split"),
+                            {addr(scratch[4]), addr(g.keys), addr(g.values), addr(g.positions),
+                             addr(attn_split_out), addr(attn_split_meta), param(gqa_p)},
+                            MTL::Size{kv_heads, kAttnGqaSplits, 1}, group_size * 32);
+            metal::barrier(e);
+            step(e, "qwen4_sparse_attention_gqa_reduce",
+                 {addr(attn_split_out), addr(attn_split_meta), addr(scratch[5]), addr(scratch[6]),
+                  param(gqa_p)},
+                 heads, hd / 4);
+        } else {
+            const Qwen4AttentionParams ap{.heads = u32(heads),
+                                          .kv_heads = u32(kv_heads),
+                                          .head_dim = u32(hd),
+                                          .count = u32(attended),
+                                          .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
+                                          .pad = 0};
+            step(e, "qwen4_sparse_attention",
+                 {addr(scratch[4]), addr(g.keys), addr(g.values), addr(g.positions),
+                  addr(scratch[5]), addr(scratch[6]), param(ap)},
+                 heads, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
+        }
         matvec(e, g.o, addr(scratch[6]), addr(attn_out));
     }
 
@@ -1174,17 +1342,26 @@ struct GpuRunner::Impl {
                                    .top_k = u32(c.experts_per_token),
                                    .normalize = c.norm_topk_prob ? 1u : 0u,
                                    .pad = 0};
-        step(e, "qwen4_router",
-             {addr(scratch[0]), addr(experts_picked), addr(expert_weights), param(rp)}, 1,
-             MACINFER_QWEN4_ROUTER_THREADS);
-        // The guess for the next layer: its router on this layer's expert input. The streams
-        // change little from one layer to the next, so the guess often names the same experts,
-        // and the CPU can start their reads a layer early.
-        if (options.prefetch && l + 1 < c.num_layers) {
-            matvec(e, layers[sz(l + 1)].router, addr(mixed), addr(scratch[7]));
+        if (options.cache_bonus > 0.0f) {
+            step(e, "qwen4_router_bonus",
+                 {addr(scratch[0]), addr(experts_picked), addr(expert_weights),
+                  addr(router_bonus[static_cast<std::size_t>(l) % 2]), param(rp)},
+                 1, MACINFER_QWEN4_ROUTER_THREADS);
+        } else {
             step(e, "qwen4_router",
-                 {addr(scratch[7]), addr(guessed), addr(guess_weights), param(rp)}, 1,
+                 {addr(scratch[0]), addr(experts_picked), addr(expert_weights), param(rp)}, 1,
                  MACINFER_QWEN4_ROUTER_THREADS);
+        }
+        // The guess for the next layer: its guess matrix (predictor or router) on this layer's
+        // expert input. With bonus_guesses and cache_bonus > 0, the CPU ranks guess_logits with
+        // the bonus so we skip the GPU router dispatch here.
+        if (options.prefetch && l + 1 < c.num_layers) {
+            matvec(e, layers[sz(l + 1)].guess_router, addr(mixed), addr(guess_logits));
+            if (!(options.bonus_guesses && options.cache_bonus > 0.0f)) {
+                step(e, "qwen4_router",
+                     {addr(guess_logits), addr(guessed), addr(guess_weights), param(rp)}, 1,
+                     MACINFER_QWEN4_ROUTER_THREADS);
+            }
         }
         mark(e, DecodePart::Router);
     }
@@ -1229,13 +1406,41 @@ struct GpuRunner::Impl {
         picked.assign(chosen, chosen + config.experts_per_token);
         guesses.clear();
         if (options.prefetch && l + 1 < config.num_layers) {
-            // The router writes its picks by falling weight, so the first guesses are the
-            // likeliest.
-            const auto* g = static_cast<const std::uint32_t*>(guessed->contents());
-            const int count = options.prefetch_guesses > 0
-                                  ? std::min(options.prefetch_guesses, config.experts_per_token)
-                                  : config.experts_per_token;
-            guesses.assign(g, g + count);
+            if (options.bonus_guesses && options.cache_bonus > 0.0f) {
+                // Rank next-layer guess logits with the same cache bonus that the router will
+                // apply, picking experts_per_token winners (cached ones cost no SSD read).
+                const auto* g_logits = static_cast<const float*>(guess_logits->contents());
+                const auto cached = store->cached(l + 1);
+                const std::size_t num_experts = sz(config.num_experts);
+                const std::size_t want =
+                    sz(options.prefetch_guesses > 0
+                           ? std::min(options.prefetch_guesses, config.experts_per_token)
+                           : config.experts_per_token);
+                const std::size_t pick_n =
+                    options.prefetch_guesses == 4 ? sz(config.experts_per_token) : want;
+                std::vector<int> order(num_experts);
+                std::iota(order.begin(), order.end(), 0);
+                std::vector<float> scores(num_experts);
+                for (std::size_t e = 0; e < num_experts; ++e) {
+                    scores[e] = g_logits[e] + (cached[e] ? options.cache_bonus : 0.0f);
+                }
+                std::partial_sort(order.begin(),
+                                  order.begin() + static_cast<std::ptrdiff_t>(pick_n), order.end(),
+                                  [&](int a, int b) {
+                                      const float sa = scores[sz(a)];
+                                      const float sb = scores[sz(b)];
+                                      return sa != sb ? sa > sb : a < b;
+                                  });
+                guesses.assign(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(pick_n));
+            } else {
+                // The router writes its picks by falling weight, so the first guesses are the
+                // likeliest.
+                const auto* g = static_cast<const std::uint32_t*>(guessed->contents());
+                const int count = options.prefetch_guesses > 0
+                                      ? std::min(options.prefetch_guesses, config.experts_per_token)
+                                      : config.experts_per_token;
+                guesses.assign(g, g + count);
+            }
         }
         experts::AcquireInfo info;
         auto acquisition =
@@ -1319,7 +1524,7 @@ struct GpuRunner::Impl {
         if (fail_after > 0) {
             --fail_after;
         }
-        return queue->wait_polling(value, std::chrono::microseconds(2000));
+        return queue->wait_polling(value, std::chrono::microseconds(200));
     }
 
     Status wait_for(std::uint64_t value) {
@@ -1349,17 +1554,27 @@ struct GpuRunner::Impl {
             const PleWeights& pw = *layer_stores[sz(c.ple_layer)].weights().ple;
             const auto rows = ngram_rows(pw, c, ple_context, std::span(&token, 1));
             auto* e = static_cast<float*>(ngram->contents());
-            for (std::size_t h = 0; h < rows.size(); ++h) {
-                pw.table.row(rows[h], std::span(e + h * pw.table.head_dim, pw.table.head_dim));
-            }
+            pw.table.decode_rows(rows, std::span(e, rows.size() * pw.table.head_dim));
             ple_context.erase(ple_context.begin());
             ple_context.push_back(token);
+        }
+    }
+
+    void write_bonus(int l) {
+        if (options.cache_bonus <= 0.0f || l >= config.num_layers) {
+            return;
+        }
+        const auto cached = store->cached(l);
+        auto* dst = static_cast<float*>(router_bonus[static_cast<std::size_t>(l) % 2]->contents());
+        for (std::size_t e = 0; e < cached.size(); ++e) {
+            dst[e] = cached[e] ? options.cache_bonus : 0.0f;
         }
     }
 
     // One command buffer at a time: encode, submit, wait, read the picks.
     Status decode_in_order() {
         for (int l = 0; l <= config.num_layers; ++l) {
+            write_bonus(l);
             MTL::Buffer* table_buffer = product_tables[0];
             auto value = submit_command(l, table_buffer, false);
             if (!value) {
@@ -1388,6 +1603,7 @@ struct GpuRunner::Impl {
     // without waiting for a commit. The product tables and the parameter arenas alternate:
     // the ones of the command buffer before stay as they are while it may still run.
     Status decode_ahead() {
+        write_bonus(0);
         auto running = submit_command(0, product_tables[0], false);
         if (!running) {
             return std::unexpected(running.error());
@@ -1410,9 +1626,18 @@ struct GpuRunner::Impl {
                 return std::unexpected(slots.error());
             }
             fill_products(table_buffer, *slots);
-            gate_event->setSignaledValue(gate_value);
-            decode_allowed.emplace_back(*next, metal::host_time_seconds());
-            prefetch_guesses(l);
+            if (options.cache_bonus > 0.0f) {
+                // Start next-layer prefetches before writing the bonus so loading guesses
+                // count as cached when layer l + 1 routes.
+                prefetch_guesses(l);
+                write_bonus(l + 1);
+                gate_event->setSignaledValue(gate_value);
+                decode_allowed.emplace_back(*next, metal::host_time_seconds());
+            } else {
+                gate_event->setSignaledValue(gate_value);
+                decode_allowed.emplace_back(*next, metal::host_time_seconds());
+                prefetch_guesses(l);
+            }
             running = next;
         }
         return wait_for(*running);
@@ -1965,10 +2190,18 @@ struct GpuRunner::Impl {
                                           .stride = u32(stride),
                                           .scale = 1.0f / std::sqrt(static_cast<float>(hd)),
                                           .pad = 0};
-        metal::dispatch(
-            e, table.get(), pipeline("qwen4_sparse_attention_pass"),
-            {queries, addr(g.keys), addr(g.values), pass("pos"), gates, pass("c"), param(ap)},
-            MTL::Size{heads, t, 1}, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
+        if (heads % kv_heads == 0 && (heads / kv_heads) <= 8 && (hd == 128 || hd == 256)) {
+            const std::size_t group_size = heads / kv_heads;
+            metal::dispatch(
+                e, table.get(), pipeline("qwen4_sparse_attention_gqa_pass"),
+                {queries, addr(g.keys), addr(g.values), pass("pos"), gates, pass("c"), param(ap)},
+                MTL::Size{kv_heads, t, 1}, group_size * 32);
+        } else {
+            metal::dispatch(
+                e, table.get(), pipeline("qwen4_sparse_attention_pass"),
+                {queries, addr(g.keys), addr(g.values), pass("pos"), gates, pass("c"), param(ap)},
+                MTL::Size{heads, t, 1}, MACINFER_QWEN4_ATTENTION_SIMDGROUPS * 32);
+        }
         metal::barrier(e);
         const Address cx = product_input(e, pass("c"), std::size_t{t} * q_size);
         matmul(e, g.o, cx, half_inputs(), pass("o"), t);
@@ -1986,7 +2219,7 @@ struct GpuRunner::Impl {
         // The guess of the next layer's experts, as in decode: its router on this layer's
         // expert input. The hand-off starts their reads.
         if (options.prefetch && l + 1 < c.num_layers) {
-            matmul(e, layers[sz(l + 1)].router, pass("x"), false, pass("gl"), t);
+            matmul(e, layers[sz(l + 1)].guess_router, pass("x"), false, pass("gl"), t);
         }
         metal::barrier(e);
         const Qwen4RouterPassParams rp{.tokens = t,
@@ -2212,22 +2445,64 @@ struct GpuRunner::Impl {
         const std::size_t best = sz(options.prefetch_guesses > 0
                                         ? std::min(options.prefetch_guesses, c.experts_per_token)
                                         : c.experts_per_token);
-        const auto* guess_logits = pass_data<const float>("gl");
-        std::vector<bool> likely(count, false);
-        std::vector<int> order(count);
-        for (std::uint32_t i = 0; i < t; ++i) {
-            const float* row = guess_logits + std::size_t{i} * count;
-            std::iota(order.begin(), order.end(), 0);
-            std::partial_sort(
-                order.begin(), order.begin() + static_cast<std::ptrdiff_t>(best), order.end(),
-                [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
-            for (std::size_t r = 0; r < best; ++r) {
-                likely[static_cast<std::size_t>(order[r])] = true;
+        const auto* pass_gl = pass_data<const float>("gl");
+        std::vector<std::uint8_t> likely(count, 0);
+        constexpr std::size_t kStackMax = 32;
+        if (best <= kStackMax && best <= count) {
+            // Only the set of top-K experts matters, not their order, so a small unsorted
+            // top-K buffer avoids calling std::partial_sort on all experts for every token.
+            std::array<float, kStackMax> top_val{};
+            std::array<int, kStackMax> top_id{};
+            for (std::uint32_t i = 0; i < t; ++i) {
+                const float* row = pass_gl + std::size_t{i} * count;
+                std::size_t min_pos = 0;
+                for (std::size_t r = 0; r < best; ++r) {
+                    top_val[r] = row[r];
+                    top_id[r] = static_cast<int>(r);
+                    if (top_val[r] < top_val[min_pos] ||
+                        (top_val[r] == top_val[min_pos] && top_id[r] > top_id[min_pos])) {
+                        min_pos = r;
+                    }
+                }
+                float min_val = top_val[min_pos];
+                int min_id = top_id[min_pos];
+                for (std::size_t e = best; e < count; ++e) {
+                    const float v = row[e];
+                    if (v > min_val || (v == min_val && static_cast<int>(e) < min_id)) {
+                        top_val[min_pos] = v;
+                        top_id[min_pos] = static_cast<int>(e);
+                        min_pos = 0;
+                        for (std::size_t r = 1; r < best; ++r) {
+                            if (top_val[r] < top_val[min_pos] ||
+                                (top_val[r] == top_val[min_pos] && top_id[r] > top_id[min_pos])) {
+                                min_pos = r;
+                            }
+                        }
+                        min_val = top_val[min_pos];
+                        min_id = top_id[min_pos];
+                    }
+                }
+                for (std::size_t r = 0; r < best; ++r) {
+                    likely[static_cast<std::size_t>(top_id[r])] = 1;
+                }
+            }
+        } else {
+            std::vector<int> order(count);
+            for (std::uint32_t i = 0; i < t; ++i) {
+                const float* row = pass_gl + std::size_t{i} * count;
+                std::iota(order.begin(), order.end(), 0);
+                std::partial_sort(
+                    order.begin(), order.begin() + static_cast<std::ptrdiff_t>(best), order.end(),
+                    [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
+                for (std::size_t r = 0; r < best; ++r) {
+                    likely[static_cast<std::size_t>(order[r])] = 1;
+                }
             }
         }
         std::vector<int> ids;
+        ids.reserve(count);
         for (std::size_t e = 0; e < count; ++e) {
-            if (likely[e]) {
+            if (likely[e] != 0) {
                 ids.push_back(static_cast<int>(e));
             }
         }
@@ -2293,14 +2568,17 @@ struct GpuRunner::Impl {
             const PleWeights& pw = *layer_stores[sz(c.ple_layer)].weights().ple;
             auto* ng = pass_data<float>("ng");
             const std::size_t dim = sz(c.ple_embed_dim);
-            for (std::size_t i = 0; i < t; ++i) {
-                const auto rows = ngram_rows(pw, c, ple_context, tokens.subspan(i, 1));
-                for (std::size_t h = 0; h < rows.size(); ++h) {
-                    pw.table.row(rows[h], std::span(ng + i * dim + h * pw.table.head_dim,
-                                                    pw.table.head_dim));
-                }
-                ple_context.erase(ple_context.begin());
-                ple_context.push_back(tokens[i]);
+            const auto rows = ngram_rows(pw, c, ple_context, tokens);
+            pw.table.decode_rows(rows, std::span(ng, std::size_t{t} * dim));
+            const std::size_t ctx_len = ple_context.size();
+            if (tokens.size() >= ctx_len) {
+                std::copy(tokens.end() - static_cast<std::ptrdiff_t>(ctx_len), tokens.end(),
+                          ple_context.begin());
+            } else {
+                std::shift_left(ple_context.begin(), ple_context.end(),
+                                static_cast<std::ptrdiff_t>(tokens.size()));
+                std::copy(tokens.begin(), tokens.end(),
+                          ple_context.end() - static_cast<std::ptrdiff_t>(tokens.size()));
             }
         }
         prompt_profile.prepare_seconds += seconds_since(pass_start);
@@ -2674,6 +2952,10 @@ Result<std::span<const float>> GpuRunner::prompt(std::span<const std::int32_t> t
 
 PromptProfile GpuRunner::prompt_profile() const {
     return impl_->prompt_profile;
+}
+
+bool GpuRunner::has_guess_predictor() const {
+    return impl_->guess_predictor_loaded;
 }
 
 void GpuRunner::reset() {

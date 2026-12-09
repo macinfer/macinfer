@@ -183,13 +183,28 @@ bool CommandQueue::wait(std::uint64_t value, std::chrono::milliseconds timeout) 
 
 bool CommandQueue::wait_polling(std::uint64_t value, std::chrono::microseconds spin,
                                 std::chrono::milliseconds timeout) const {
+    if (timeline_->signaledValue() >= value) {
+        return true;
+    }
+    if (spin.count() <= 0) {
+        return wait(value, timeout);
+    }
     const auto until = std::chrono::steady_clock::now() + spin;
-    while (timeline_->signaledValue() < value) {
+    // Check the clock once per batch so the polling loop does not hammer mach_continuous_time.
+    constexpr int kPollsPerClockCheck = 64;
+    while (true) {
+        for (int i = 0; i < kPollsPerClockCheck; ++i) {
+            if (timeline_->signaledValue() >= value) {
+                return true;
+            }
+#if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
+        }
         if (std::chrono::steady_clock::now() >= until) {
             return wait(value, timeout);
         }
     }
-    return true;
 }
 
 std::uint64_t CommandQueue::completed_value() const {

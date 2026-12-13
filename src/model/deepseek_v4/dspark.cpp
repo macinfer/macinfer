@@ -319,7 +319,8 @@ Result<DsparkDraft> DsparkDrafter::draft(std::int32_t next_token) {
     const auto block = static_cast<std::size_t>(d.block_size);
     const auto vocab = static_cast<std::size_t>(c.vocab_size);
     const auto rank = static_cast<std::size_t>(d.markov_rank);
-    const auto k = static_cast<std::size_t>(c.experts_per_token);
+    // Only the assert on the expert choices reads k, and a release build (NDEBUG) drops it.
+    [[maybe_unused]] const auto k = static_cast<std::size_t>(c.experts_per_token);
     const std::int64_t first = s.observed; // the position of the next token
 
     // Each block token's streams start as hc copies of its embedding row.

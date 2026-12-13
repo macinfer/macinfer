@@ -106,9 +106,24 @@ double gb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / kGB;
 }
 
+// True when help on `stream` can use terminal styles: the stream is a terminal, and neither
+// NO_COLOR (https://no-color.org) nor TERM=dumb asks for plain text. A pipe, such as
+// `macinfer --help | less`, and a file get the plain text.
+bool help_color(std::FILE* stream) {
+    if (isatty(fileno(stream)) == 0) {
+        return false;
+    }
+    const char* no_color = std::getenv("NO_COLOR");
+    if (no_color != nullptr && *no_color != '\0') {
+        return false;
+    }
+    const char* term = std::getenv("TERM");
+    return term == nullptr || std::string_view(term) != "dumb";
+}
+
 // `macinfer --help` on stdout, or the same text on stderr after a call without a command.
 void print_usage(std::FILE* stream) {
-    std::print(stream, "{}", top_help(version()));
+    std::print(stream, "{}", top_help(version(), help_color(stream)));
 }
 
 int report(const Error& error) {
@@ -178,6 +193,19 @@ std::optional<double> number_flag(const std::vector<std::string>& args, std::str
     if (end == value->c_str() || *end != '\0' || !std::isfinite(number) || !in_range) {
         std::println(stderr, "error: {} needs a number {} {}, got \"{}\"", flag,
                      allow_minimum ? "of at least" : "above", minimum, *value);
+        return std::nullopt;
+    }
+    return number;
+}
+
+// `text` as a whole number, or nothing when any character of it is not part of the number.
+// std::from_chars stops at the first character that is not a digit and reports no error, so
+// without the check of the end, "12abc" reads as 12 and "9419 11" as 9419.
+template <typename Integer> std::optional<Integer> whole_number(std::string_view text) {
+    Integer number{};
+    const char* const end = text.data() + text.size();
+    const auto [stop, error] = std::from_chars(text.data(), end, number);
+    if (error != std::errc{} || stop != end) {
         return std::nullopt;
     }
     return number;
@@ -450,9 +478,17 @@ int cmd_info(const std::vector<std::string>& args) {
     return 0;
 }
 
+// The tokenizer.json of a model folder. A Qwen 4 release keeps it in tokenizer-compat/
+// (qwen4::tokenizer_path()), and the other families keep it in the folder itself.
+std::filesystem::path tokenizer_file(const std::filesystem::path& dir) {
+    if (model_family(dir) == Family::Qwen4) {
+        return qwen4::tokenizer_path(dir);
+    }
+    return dir / "tokenizer.json";
+}
+
 int cmd_tokenize(const std::vector<std::string>& args) {
-    auto tokenizer =
-        tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(args[0]));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -470,20 +506,19 @@ int cmd_tokenize(const std::vector<std::string>& args) {
 }
 
 int cmd_detokenize(const std::vector<std::string>& args) {
-    auto tokenizer =
-        tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(args[0]));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
     std::vector<std::int32_t> ids;
     for (std::size_t i = 1; i < args.size(); ++i) {
-        std::int32_t id = 0;
-        const auto& text = args[i];
-        if (std::from_chars(text.data(), text.data() + text.size(), id).ec != std::errc{}) {
-            std::println(stderr, "error: {} is not a token ID", text);
+        const auto id = whole_number<std::int32_t>(args[i]);
+        if (!id) {
+            // The quotes show the whole argument, such as "9419 11" from a quoted list.
+            std::println(stderr, "error: \"{}\" is not a token ID", args[i]);
             return 2;
         }
-        ids.push_back(id);
+        ids.push_back(*id);
     }
     auto text = tokenizer->decode(ids);
     if (!text) {
@@ -710,7 +745,7 @@ positional_args(const std::vector<std::string>& args, std::span<const std::strin
         } else if (std::ranges::contains(alone, arg)) {
             continue;
         } else if (arg.starts_with("--")) {
-            std::println(stderr, "error: unknown option {}", arg);
+            std::println(stderr, "{}", unknown_option(arg, with_value, alone));
             return std::nullopt;
         } else {
             positional.emplace_back(arg);
@@ -721,14 +756,14 @@ positional_args(const std::vector<std::string>& args, std::span<const std::strin
 
 // --seed, or a random seed. Nothing after a bad value.
 std::optional<std::uint64_t> seed_flag(const std::vector<std::string>& args) {
-    std::uint64_t seed = std::random_device{}();
     if (auto value = flag_value(args, "--seed")) {
-        if (std::from_chars(value->data(), value->data() + value->size(), seed).ec != std::errc{}) {
+        const auto seed = whole_number<std::uint64_t>(*value);
+        if (!seed) {
             std::println(stderr, "error: --seed needs a whole number, got \"{}\"", *value);
-            return std::nullopt;
         }
+        return seed;
     }
-    return seed;
+    return std::random_device{}();
 }
 
 // The options of `generate` and `chat` for DeepSeek-V4 that set up the runner and the token
@@ -2994,7 +3029,8 @@ int cmd_generate(const std::vector<std::string>& args) {
         } else if (std::ranges::contains(kGenerateGptOssAlone, arg)) {
             continue;
         } else if (arg.starts_with("--")) {
-            std::println(stderr, "error: unknown option {}", arg);
+            std::println(stderr, "{}",
+                         unknown_option(arg, kGenerateGptOssWithValue, kGenerateGptOssAlone));
             return 2;
         } else {
             positional.emplace_back(arg);
@@ -3030,10 +3066,12 @@ int cmd_generate(const std::vector<std::string>& args) {
     }
     std::uint64_t seed = std::random_device{}();
     if (auto value = flag_value(args, "--seed")) {
-        if (std::from_chars(value->data(), value->data() + value->size(), seed).ec != std::errc{}) {
+        const auto parsed = whole_number<std::uint64_t>(*value);
+        if (!parsed) {
             std::println(stderr, "error: --seed needs a whole number, got \"{}\"", *value);
             return 2;
         }
+        seed = *parsed;
     }
     // The harmony prompt holds a date, and the answer depends on it. A fixed date lets runs
     // on different days compare their answers byte for byte (ADR-018).
@@ -3379,12 +3417,16 @@ int main(int argc, char** argv) {
     }
     const std::string command = args[0];
     args.erase(args.begin());
-    if (command == "--help" || command == "-h" || (command == "help" && args.empty())) {
+    // `macinfer help --help` and `macinfer help help` ask for the help of help, which is this.
+    const bool help_of_help =
+        command == "help" && (args.empty() || args.front() == "help" || args.front() == "--help" ||
+                              args.front() == "-h");
+    if (command == "--help" || command == "-h" || help_of_help) {
         // Help that a person asks for goes to stdout, so `macinfer --help | less` works.
         print_usage(stdout);
         return 0;
     }
-    if (command == "--version") {
+    if (command == "--version" || command == "-v") {
         std::println("MacInfer {}", version());
         return 0;
     }
@@ -3392,16 +3434,13 @@ int main(int argc, char** argv) {
     const std::string& name = command == "help" ? args.front() : command;
     const CommandHelp* help = find_command(name);
     if (help == nullptr) {
-        std::println(stderr,
-                     "error: unknown command \"{}\"\nRun \"macinfer --help\" to list the "
-                     "commands.",
-                     name);
+        std::println(stderr, "{}", unknown_command(name));
         return 2;
     }
     // --help or -h after a command prints its help before the command reads any argument, so a
     // command never takes "--help" for a model folder or an unknown option.
     if (command == "help" || asks_for_help(args)) {
-        std::print("{}", command_help(*help));
+        std::print("{}", command_help(*help, help_color(stdout)));
         return 0;
     }
     if (command == "device") {

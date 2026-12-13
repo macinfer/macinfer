@@ -1,6 +1,6 @@
 # MacInfer user guide
 
-This guide explains the commands of MacInfer in detail. Read the [README](../README.md) first for the installation and a quick start. Run `macinfer --help` to list the commands, and `macinfer <command> --help` to list the options of one command.
+This guide explains the commands of MacInfer in detail. Read the [README](../README.md) first for the installation and a quick start. Run `macinfer --help` to list the commands, and `macinfer <command> --help` to list the options and examples of one command. A typo in a command or an option gets the closest name as a hint.
 
 ## Supported models
 

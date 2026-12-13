@@ -48,5 +48,15 @@ elseif(MACINFER_HAVE_METAL_COMPILER)
 else()
   message(STATUS
     "MacInfer: no Metal compiler found, so the kernels in src/kernels are not built. "
-    "Install full Xcode, then run: xcodebuild -downloadComponent MetalToolchain")
+    "Install full Xcode, then run: xcodebuild -downloadComponent MetalToolchain. "
+    "If the Metal toolchain is installed, run 'xcrun --kill-cache' and configure again.")
+  # The build still serves the C++ tests, but an installed macinfer without engine.metallib
+  # cannot run a model. So an install from this build stops, and a release archive cannot
+  # leave the kernels out by accident (cmake/metallib.cmake explains the stale xcrun cache).
+  install(CODE [[
+    message(FATAL_ERROR
+      "MacInfer: this build has no engine.metallib, because CMake found no Metal compiler. "
+      "Run 'xcrun --kill-cache', configure again, and build. To install without the GPU "
+      "kernels, configure with -DMACINFER_BUILD_KERNELS=OFF.")
+  ]])
 endif()

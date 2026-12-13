@@ -158,7 +158,7 @@ MacInfer supports Apple silicon Macs from the M2 family onward ([ADR-081](adr/AD
 - Xcode: full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`).
 - Build tools: Apple clang 21 or later, CMake 3.28 or later, Ninja (`brew install ninja`), and `uv`.
 
-Use `debug` for development and tests, `release` for daily runs and benchmarks, and `profile` for Instruments. If CMake finds no Metal compiler, it skips `src/kernels/` and builds the C++ targets only. [CONTRIBUTING.md](../CONTRIBUTING.md) lists the build and test commands. Read [tests/README.md](../tests/README.md) to download the optional reference files for the real-model tests.
+Use `debug` for development and tests, `release` for daily runs and benchmarks, and `profile` for Instruments. If CMake finds no Metal compiler, it skips `src/kernels/` and builds the C++ targets only, and `cmake --install` stops with an error. If CMake prints "no Metal compiler found" while the Metal Toolchain is installed, run `xcrun --kill-cache` and configure again. A stale entry in the lookup cache of `xcrun` causes this. [CONTRIBUTING.md](../CONTRIBUTING.md) lists the build and test commands. Read [tests/README.md](../tests/README.md) to download the optional reference files for the real-model tests.
 
 To install `macinfer`, `macinfer-repack`, `engine.metallib`, and the license notices into a prefix such as `/usr/local`:
 

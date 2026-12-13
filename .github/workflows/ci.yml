@@ -13,9 +13,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Documentation needs no build. The macOS jobs below can be required checks on main, so the
-  # workflow always starts: a job that its `if` skips reports success, but a workflow that a
-  # path filter never starts leaves the required checks waiting.
+  # Documentation needs no build. The jobs below are required checks on main, so the workflow
+  # always starts: a job that its `if` skips reports success, but a workflow that a path filter
+  # never starts leaves the required checks waiting.
+  #
+  # Branch protection makes every change to main a pull request, up to date with main, and
+  # admins too. So the run on main after a merge sees the tree that the pull request already
+  # checked. On main, the two builds only refresh the shared caches: the format check and the
+  # tests run on pull requests only.
   changes:
     name: Detect code changes
     runs-on: ubuntu-latest
@@ -53,14 +58,22 @@ jobs:
   format:
     name: Format check
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+    # clang-format gives the same output on every OS for the same version, and Linux runners
+    # start at once, while macOS runners can wait in a queue.
+    runs-on: ubuntu-latest
+    env:
+      # A pinned version, so that a new release of clang-format cannot change the result. PyPI
+      # has no newer 23.x, and 23.1.5 formats this repo as the Homebrew 23.1.7 does.
+      CLANG_FORMAT_VERSION: "23.1.5"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install clang-format
-        run: brew install clang-format
+        run: |
+          pipx install "clang-format==${CLANG_FORMAT_VERSION}"
+          clang-format --version
 
       - name: Check C++ formatting
         run: python3 tools/format.py --check
@@ -70,12 +83,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
+    env:
+      # ccache keeps the compiled objects between runs, so a pull request compiles only the
+      # files that it changes. Paths under the workspace count as relative.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 2G
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install build tools
-        run: brew install ninja
+        # The macOS image already has ninja. brew then only prints a warning.
+        run: brew install ccache ninja
 
       - name: Cache CMake dependencies
         uses: actions/cache@v4
@@ -83,14 +104,37 @@ jobs:
           path: build/debug/_deps
           key: cmake-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/dependencies.cmake') }}
 
+      - name: Restore compiler cache
+        # A pull request can read the caches of main, and the newest one matches the prefix.
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-debug-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-debug-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Configure debug build
         # GitHub-hosted macOS runners do not include the macOS 27 Metal 4 SDK yet.
-        run: cmake --preset debug -DMACINFER_BUILD_KERNELS=OFF
+        run: >-
+          cmake --preset debug -DMACINFER_BUILD_KERNELS=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build targets
         run: cmake --build --preset debug
 
+      - name: Show compiler cache statistics
+        run: ccache --show-stats
+
+      - name: Save compiler cache
+        # Only main saves. Every pull request starts from the cache of main, and caches of
+        # pull requests, which no other pull request can read, do not fill the 10 GB limit.
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-debug-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
       - name: Run host and CPU tests
+        if: github.event_name == 'pull_request'
         # GitHub-hosted macOS runners are VMs without a Metal 4 GPU.
         # Auto-discover and exclude GPU-only suites; run full ctest on Apple silicon hardware.
         run: python3 tools/run_host_tests.py --preset debug
@@ -100,12 +144,18 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 500M
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install build tools
-        run: brew install ninja
+        # The macOS image already has ninja. brew then only prints a warning.
+        run: brew install ccache ninja
 
       - name: Cache CMake dependencies
         uses: actions/cache@v4
@@ -113,12 +163,35 @@ jobs:
           path: build/release/_deps
           key: cmake-deps-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/dependencies.cmake') }}
 
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-release-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Configure release build
         # The release preset keeps warnings as warnings, and only this build defines NDEBUG,
         # which removes every assert. A variable that only an assert reads is then unused, and
         # the debug build never shows that warning. -Werror makes such a warning fail here.
+        # The job builds what the release tarball ships: the engine, macinfer and
+        # macinfer-repack. The debug job already compiles the tests and the benchmarks, and
+        # their only code for NDEBUG is a few constants and skipped tests.
         # GitHub-hosted macOS runners do not include the macOS 27 Metal 4 SDK yet.
-        run: cmake --preset release -DMACINFER_BUILD_KERNELS=OFF -DMACINFER_WERROR=ON
+        run: >-
+          cmake --preset release -DMACINFER_BUILD_KERNELS=OFF -DMACINFER_WERROR=ON
+          -DMACINFER_BUILD_TESTS=OFF -DMACINFER_BUILD_BENCH=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build targets
         run: cmake --build --preset release
+
+      - name: Show compiler cache statistics
+        run: ccache --show-stats
+
+      - name: Save compiler cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}

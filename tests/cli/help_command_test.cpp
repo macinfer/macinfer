@@ -1,11 +1,12 @@
 // Tests for the help of the macinfer program (src/cli/help.hpp, src/cli/flags.hpp and main() in
 // src/cli/main.cpp). They run the program as a person runs it, and they compare the option
-// lists of the help with the lists that the parsers accept.
+// lists of the help and the options of its examples with the lists that the parsers accept.
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "cli/flags.hpp"
@@ -17,6 +18,7 @@ namespace macinfer::test {
 namespace {
 
 using cli::CommandHelp;
+using cli::ExampleHelp;
 using cli::kCommands;
 using cli::kParsers;
 using cli::OptionHelp;
@@ -36,6 +38,35 @@ std::vector<std::string_view> lines_of(std::string_view text) {
 const OptionHelp* find_option(const CommandHelp& command, std::string_view flag) {
     const auto found = std::ranges::find(command.options, flag, &OptionHelp::flag);
     return found == command.options.end() ? nullptr : &*found;
+}
+
+// The words of a command line, split at spaces. A quoted prompt splits too, and the test
+// ignores every word that is not an option.
+std::vector<std::string_view> words_of(std::string_view line) {
+    std::vector<std::string_view> words;
+    std::size_t start = 0;
+    while (start < line.size()) {
+        const std::size_t end = std::min(line.find(' ', start), line.size());
+        words.push_back(line.substr(start, end - start));
+        start = end + 1;
+    }
+    return words;
+}
+
+// A text without its terminal styles: each "ESC [ ... m" goes away.
+std::string without_styles(std::string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\x1b' && i + 1 < text.size() && text[i + 1] == '[') {
+            i = text.find('m', i);
+            if (i == std::string_view::npos) {
+                break;
+            }
+            continue;
+        }
+        out += text[i];
+    }
+    return out;
 }
 
 TEST(HelpCommand, TopHelpGoesToStdout) {
@@ -65,9 +96,108 @@ TEST(HelpCommand, UnknownCommandNamesIt) {
           std::vector<std::string>{"--bogus"}}) {
         const auto run = run_macinfer(args);
         EXPECT_EQ(run.exit_code, 2);
-        EXPECT_NE(run.err.find("unknown command \"" + args.back() + "\""), std::string::npos)
+        const std::string kind = args.back().starts_with('-') ? "option" : "command";
+        EXPECT_NE(run.err.find("unknown " + kind + " \"" + args.back() + "\""), std::string::npos)
             << run.err;
+        EXPECT_EQ(run.err.find("did you mean"), std::string::npos) << run.err;
         EXPECT_NE(run.err.find("macinfer --help"), std::string::npos) << run.err;
+    }
+}
+
+// A typo in a command or a flag names the closest one.
+TEST(HelpCommand, TypoNamesTheClosestCommand) {
+    const std::vector<std::pair<std::string, std::string>> typos = {
+        {"caht", "chat"},           {"sever", "serve"},   {"modles", "models"},
+        {"--verison", "--version"}, {"--hlep", "--help"}, {"chat-promt", "chat-prompt"}};
+    for (const auto& [typo, meant] : typos) {
+        const auto run = run_macinfer({typo});
+        EXPECT_EQ(run.exit_code, 2) << typo;
+        EXPECT_NE(run.err.find("(did you mean \"" + meant + "\"?)"), std::string::npos) << run.err;
+    }
+}
+
+TEST(HelpCommand, TypoInAnOptionNamesTheClosestOption) {
+    const auto run = run_macinfer({"models", "--jsn"});
+    EXPECT_EQ(run.exit_code, 2);
+    EXPECT_EQ(run.err, "error: unknown option --jsn (did you mean --json?)\n");
+    const auto far = run_macinfer({"models", "--everything"});
+    EXPECT_EQ(far.exit_code, 2);
+    EXPECT_EQ(far.err, "error: unknown option --everything\n");
+}
+
+TEST(HelpCommand, ClosestNameNeedsFewEdits) {
+    EXPECT_EQ(cli::edit_distance("chat", "chat"), 0U);
+    EXPECT_EQ(cli::edit_distance("caht", "chat"), 1U); // a swap is one edit
+    EXPECT_EQ(cli::edit_distance("sever", "serve"), 2U);
+    EXPECT_EQ(cli::edit_distance("", "rm"), 2U);
+    const std::vector<std::string_view> names = {"rm", "chat", "-h", "-v"};
+    EXPECT_EQ(cli::closest_name("rn", names), "rm");
+    EXPECT_EQ(cli::closest_name("xy", names), ""); // two edits are too many for two letters
+    EXPECT_EQ(cli::closest_name("-x", names), ""); // one letter gets no guess
+    EXPECT_EQ(cli::closest_name("chta", names), "chat");
+}
+
+TEST(HelpCommand, VersionAnswersBothFlags) {
+    for (const char* flag : {"--version", "-v"}) {
+        const auto run = run_macinfer({flag});
+        EXPECT_EQ(run.exit_code, 0) << flag;
+        EXPECT_EQ(run.out, "MacInfer " + std::string(version()) + "\n") << flag;
+    }
+}
+
+// `macinfer help --help` and `macinfer help help` print the top help, and
+// `macinfer help chat --help` still prints the help of chat.
+TEST(HelpCommand, HelpOfHelpIsTheTopHelp) {
+    for (const auto& args :
+         {std::vector<std::string>{"help", "--help"}, std::vector<std::string>{"help", "-h"},
+          std::vector<std::string>{"help", "help"}}) {
+        const auto run = run_macinfer(args);
+        EXPECT_EQ(run.exit_code, 0) << args.back();
+        EXPECT_EQ(run.out, cli::top_help(version())) << args.back();
+    }
+    const auto run = run_macinfer({"help", "chat", "--help"});
+    EXPECT_EQ(run.out, cli::command_help(*cli::find_command("chat")));
+}
+
+// Color adds the styles and changes no other character, so the plain help and its tests hold
+// for a terminal too.
+TEST(HelpCommand, ColorOnlyAddsStyles) {
+    const auto colored = cli::top_help(version(), true);
+    EXPECT_NE(colored.find(cli::kBold), std::string::npos);
+    EXPECT_EQ(without_styles(colored), cli::top_help(version()));
+    for (const auto& command : kCommands) {
+        const auto text = cli::command_help(command, true);
+        EXPECT_NE(text.find(std::string(cli::kBold) + "Usage:"), std::string::npos) << command.name;
+        EXPECT_EQ(without_styles(text), cli::command_help(command)) << command.name;
+    }
+    // A pipe gets no styles.
+    EXPECT_EQ(run_macinfer({"--help"}).out.find('\x1b'), std::string::npos);
+}
+
+// Each example runs a command that exists, and each option in it is an option of that command,
+// so an example cannot keep an option that a later change removes.
+TEST(HelpCommand, ExamplesUseRealCommandsAndOptions) {
+    std::vector<ExampleHelp> examples(cli::kTopExamples.begin(), cli::kTopExamples.end());
+    for (const auto& command : kCommands) {
+        examples.insert(examples.end(), command.examples.begin(), command.examples.end());
+        if (!command.examples.empty()) {
+            // At least one example of a command runs that command.
+            EXPECT_TRUE(std::ranges::any_of(command.examples, [&](const ExampleHelp& example) {
+                return words_of(example.command)[1] == command.name;
+            })) << command.name;
+        }
+    }
+    for (const auto& example : examples) {
+        const auto words = words_of(example.command);
+        ASSERT_GE(words.size(), 2U) << example.command;
+        EXPECT_EQ(words[0], "macinfer") << example.command;
+        const auto* command = cli::find_command(words[1]);
+        ASSERT_NE(command, nullptr) << example.command;
+        for (const auto word : words) {
+            if (word.starts_with("--")) {
+                EXPECT_NE(find_option(*command, word), nullptr) << example.command;
+            }
+        }
     }
 }
 
@@ -86,7 +216,11 @@ TEST(HelpCommand, EveryCommandAnswersHelp) {
             EXPECT_EQ(run.out, expected) << name;
             EXPECT_TRUE(run.err.empty()) << name << ": " << run.err;
         }
-        EXPECT_TRUE(expected.starts_with("Usage: macinfer " + std::string(command.usage)))
+        EXPECT_TRUE(
+            expected.starts_with("macinfer " + name + "\n" + std::string(command.summary) + "\n\n"))
+            << expected;
+        EXPECT_NE(expected.find("\nUsage:\n  macinfer " + std::string(command.usage) + "\n"),
+                  std::string::npos)
             << expected;
     }
 }

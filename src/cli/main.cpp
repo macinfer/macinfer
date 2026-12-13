@@ -106,9 +106,24 @@ double gb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / kGB;
 }
 
+// True when help on `stream` can use terminal styles: the stream is a terminal, and neither
+// NO_COLOR (https://no-color.org) nor TERM=dumb asks for plain text. A pipe, such as
+// `macinfer --help | less`, and a file get the plain text.
+bool help_color(std::FILE* stream) {
+    if (isatty(fileno(stream)) == 0) {
+        return false;
+    }
+    const char* no_color = std::getenv("NO_COLOR");
+    if (no_color != nullptr && *no_color != '\0') {
+        return false;
+    }
+    const char* term = std::getenv("TERM");
+    return term == nullptr || std::string_view(term) != "dumb";
+}
+
 // `macinfer --help` on stdout, or the same text on stderr after a call without a command.
 void print_usage(std::FILE* stream) {
-    std::print(stream, "{}", top_help(version()));
+    std::print(stream, "{}", top_help(version(), help_color(stream)));
 }
 
 int report(const Error& error) {
@@ -730,7 +745,7 @@ positional_args(const std::vector<std::string>& args, std::span<const std::strin
         } else if (std::ranges::contains(alone, arg)) {
             continue;
         } else if (arg.starts_with("--")) {
-            std::println(stderr, "error: unknown option {}", arg);
+            std::println(stderr, "{}", unknown_option(arg, with_value, alone));
             return std::nullopt;
         } else {
             positional.emplace_back(arg);
@@ -3014,7 +3029,8 @@ int cmd_generate(const std::vector<std::string>& args) {
         } else if (std::ranges::contains(kGenerateGptOssAlone, arg)) {
             continue;
         } else if (arg.starts_with("--")) {
-            std::println(stderr, "error: unknown option {}", arg);
+            std::println(stderr, "{}",
+                         unknown_option(arg, kGenerateGptOssWithValue, kGenerateGptOssAlone));
             return 2;
         } else {
             positional.emplace_back(arg);
@@ -3401,12 +3417,16 @@ int main(int argc, char** argv) {
     }
     const std::string command = args[0];
     args.erase(args.begin());
-    if (command == "--help" || command == "-h" || (command == "help" && args.empty())) {
+    // `macinfer help --help` and `macinfer help help` ask for the help of help, which is this.
+    const bool help_of_help =
+        command == "help" && (args.empty() || args.front() == "help" || args.front() == "--help" ||
+                              args.front() == "-h");
+    if (command == "--help" || command == "-h" || help_of_help) {
         // Help that a person asks for goes to stdout, so `macinfer --help | less` works.
         print_usage(stdout);
         return 0;
     }
-    if (command == "--version") {
+    if (command == "--version" || command == "-v") {
         std::println("MacInfer {}", version());
         return 0;
     }
@@ -3414,16 +3434,13 @@ int main(int argc, char** argv) {
     const std::string& name = command == "help" ? args.front() : command;
     const CommandHelp* help = find_command(name);
     if (help == nullptr) {
-        std::println(stderr,
-                     "error: unknown command \"{}\"\nRun \"macinfer --help\" to list the "
-                     "commands.",
-                     name);
+        std::println(stderr, "{}", unknown_command(name));
         return 2;
     }
     // --help or -h after a command prints its help before the command reads any argument, so a
     // command never takes "--help" for a model folder or an unknown option.
     if (command == "help" || asks_for_help(args)) {
-        std::print("{}", command_help(*help));
+        std::print("{}", command_help(*help, help_color(stdout)));
         return 0;
     }
     if (command == "device") {

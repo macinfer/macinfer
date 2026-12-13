@@ -117,13 +117,13 @@ curl http://127.0.0.1:8740/v1/messages \
   }'
 ```
 
-Coding agents (apps that edit code and run tools with a language model) can use the server. Examples are Claude Code, Pi, OpenCode, Kilo Code, Zed, and the DeepSeek Harness app. Read [coding-agents.md](coding-agents.md) for the setup of each one.
+Coding agents (apps that edit code and run tools with a language model) can use the server. Examples are Claude Code, fx, Pi, OpenCode, Kilo Code, Zed, and the DeepSeek Harness app. Read [coding-agents.md](coding-agents.md) for the setup of each one.
 
 Desktop apps and scripts can manage the server through `/macinfer/v1/` routes (status, events, cancel, load, and unload). Read [ADR-062](adr/ADR-062-macinfer-serve.md) for the control API specification.
 
 ### OpenAI clients
 
-Tools that speak only the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and the key as a Bearer token. The answer gives the reasoning of the model in `reasoning_content`, as the DeepSeek API does. Set the effort with `reasoning_effort`, from `none` to `max`. The route has no images, no JSON output mode, no `logprobs` and no `n` above 1. For these, it answers 400. Read [ADR-089](adr/ADR-089-serve-openai-chat-completions.md) for the details.
+Tools that speak only the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and the key as a Bearer token. The answer gives the reasoning of the model in `reasoning_content`, as the DeepSeek API does. Set the effort with `reasoning_effort`, from `none` to `max`. The route has no images, no JSON output mode, no `logprobs` and no `n` above 1. For these, it answers 400. `tool_choice` takes `auto`, `none`, a named function, or `required` when the request has exactly one function tool. Read [ADR-089](adr/ADR-089-serve-openai-chat-completions.md) for the details.
 
 Newer OpenAI tools, Codex among them, use the Responses API (`POST /v1/responses`) at the same base URL. The server keeps no responses, so the client must send the whole conversation in `input` each time, as Codex does with `store: false`. A request with `previous_response_id` gets 400. The answer has a `reasoning` item with the reasoning of the model, then a `message` item and one `function_call` item for each call. Set the effort with `reasoning.effort`. Read [ADR-090](adr/ADR-090-serve-openai-responses.md) for the details.
 

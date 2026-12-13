@@ -57,14 +57,14 @@ struct ToolChoice {
     Mode mode = Mode::Auto;
     std::string name;
     // The client sent "required" (on the Messages API, {"type": "any"}) for a request with one
-    // function tool. The mode is then Function, with the name of that tool (ADR-099). A
+    // function tool. The mode is then Function, with the name of that tool (ADR-089). A
     // response repeats "required", as the client wrote it.
     bool required = false;
 };
 
 // tool_choice "required": the model must call a tool. With exactly one function tool, that is
 // the call of that one function, and every format forces it as it forces a named function
-// (ADR-099). With no tool or with several tools, nothing: the call of Inkling-2-Mini starts
+// (ADR-089). With no tool or with several tools, nothing: the call of Inkling-2-Mini starts
 // with the free text of the function's name, so no format can force "some call" for every
 // model (ADR-089).
 std::optional<ToolChoice> required_tool_choice(std::span<const std::string> tool_names);

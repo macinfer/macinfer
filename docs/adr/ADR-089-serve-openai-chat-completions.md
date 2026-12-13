@@ -96,4 +96,6 @@ The runs used the M5 Pro (24 GB) on 2026-12-04 and 2026-12-05, with macOS 27.2.1
 
 ## Amended on 2026-12-13: tool_choice required with one tool
 
-`tool_choice: "required"` with exactly one function tool is now the named call of that tool, because the safety reviewer of fx sends it ([ADR-099](ADR-099-serve-tool-choice-required-for-fx.md)). With no tool or with several tools it still gets 400.
+`tool_choice: "required"` with exactly one function tool is now the named call of that tool. The engine writes its opening as for a named function. The safety reviewer of fx 0.0.20 sends such a request, and fx holds the action unless the answer is one call of that tool. With no tool or with several tools, `required` still gets 400, for the reason in Alternatives Considered.
+
+The Messages route now reads `tool_choice` too: `none`, a named tool, and `{"type": "any"}` with one tool. Before, it ignored `tool_choice`, so what it cannot force stays `auto`, and it refuses no request for its `tool_choice`. On the M5 Pro (24 GB) with macOS 27.2.1, Xcode 27.3 beta 2 (27C5035i), the release build and Qwen 4, the fx reviewer got one `permission_decision` call in 11.5 s, and fx ran the action. The change touches only the request parsers, so no speed benchmark ran.

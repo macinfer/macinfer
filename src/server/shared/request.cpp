@@ -219,12 +219,12 @@ std::optional<std::string> tool_spec(const Json& tool, const ToolNames& referenc
     return function_spec(tool);
 }
 
-// tool_choice of the Messages API (ADR-099), checked against the tools of the tools' message:
+// tool_choice of the Messages API, checked against the tools of the tools' message:
 //   {"type": "auto"}              the model decides
 //   {"type": "none"}              the model writes no call
 //   {"type": "tool", "name": X}   the model calls X, when X is a tool of that message
 //   {"type": "any"}               the model calls a tool: with one tool, that tool's call
-// Before ADR-099 this server ignored tool_choice, so this reader refuses no request. What the
+// Until 2026-12-13 this server ignored tool_choice, so this reader refuses no request. What the
 // server cannot force stays auto, as before: "any" with several tools, which no format can
 // force for every model (required_tool_choice), a tool that the message does not show, such as
 // a deferred tool (ADR-084), and a type that this server does not know. A client that worked

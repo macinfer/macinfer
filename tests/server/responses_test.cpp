@@ -120,7 +120,7 @@ TEST(ResponsesRequest, ReadsACodexToolRound) {
     EXPECT_EQ(plain->chat.tool_choice.mode, ToolChoice::Mode::None);
 }
 
-// The safety reviewer of fx sends tool_choice required with its one decision tool (ADR-099).
+// The safety reviewer of fx sends tool_choice required with its one decision tool (ADR-090).
 // The request names that tool's call, and the response repeats "required".
 TEST(ResponsesRequest, RequiredWithOneToolIsTheCallOfThatTool) {
     const auto request = parse_responses_request(R"({"input": "Is this safe?",

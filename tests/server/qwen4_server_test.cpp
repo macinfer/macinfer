@@ -67,9 +67,9 @@ TEST(Qwen4ServerRequest, MapsTheEffortsOfTheApi) {
 
 // A deferred tool joins the tools only when a tool result refers to it, and the reference
 // shows the tool's spec as Qwen 4's tools block writes it.
-// tool_choice of the Messages API (ADR-099): none, a named tool, and any with one tool, which
+// tool_choice of the Messages API: none, a named tool, and any with one tool, which
 // the safety reviewer of fx sends. What the server cannot force stays auto, as every
-// tool_choice was before ADR-099.
+// tool_choice was before.
 TEST(Qwen4ServerRequest, ReadsTheToolChoiceOfTheMessagesApi) {
     const auto choice = [](std::string_view tool_choice, std::string_view tools) {
         return parse(std::format(R"({{"max_tokens": 5, "tool_choice": {}, "tools": [{}],

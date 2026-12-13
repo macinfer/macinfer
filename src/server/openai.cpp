@@ -195,7 +195,7 @@ std::expected<ToolChoice, ApiError> parse_tool_choice(const Json* choice,
             return out;
         }
         if (mode == "required") {
-            // The safety reviewer of fx sends it with its one decision tool (ADR-099).
+            // The safety reviewer of fx sends it with its one decision tool (ADR-089).
             std::vector<std::string> names;
             for (const Json& tool : tools) {
                 names.push_back(tool["name"].get<std::string>());

@@ -2,7 +2,7 @@
 
 `macinfer serve` speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs on `http://127.0.0.1:8740`. A coding agent is an app that edits code and runs tools with a language model. If an agent accepts a custom base URL for one of these APIs and a custom model id, it can use MacInfer. This page gives the setup for each agent that we know of.
 
-Five agents have end-to-end tests with MacInfer: Claude Code, Codex, DeepSeek Harness, Pi and OpenCode. The fx setup has a test against the server with a scripted model, but no test with a real model yet. The setups for Kilo Code and Zed come from the documentation and source code of each agent, as of 2026-12-04. If you test one, report the result in [issue #12](https://github.com/macinfer/macinfer/issues/12).
+Six agents have end-to-end tests with MacInfer: Claude Code, Codex, DeepSeek Harness, Pi, OpenCode and fx. The setups for Kilo Code and Zed come from the documentation and source code of each agent, as of 2026-12-04. If you test one, report the result in [issue #12](https://github.com/macinfer/macinfer/issues/12).
 
 ## Start the server
 
@@ -159,7 +159,7 @@ Keep the `limit` values. Without them, OpenCode guesses the context size of a mo
 
 Test on an M5 Pro with 24 GB, with OpenCode 1.19.6 and Inkling-2-Mini: OpenCode sends about 20,700 tokens of system prompt and tool definitions. The first answer took 43 s. A later session reused 20,480 of those tokens and answered in 18 s. A task that read, fixed and ran a Python file took 49 s.
 
-## fx (tested with a scripted model)
+## fx (tested)
 
 fx speaks all three APIs of the server. This setup uses the OpenAI Chat Completions API. Add a connection to `~/.fx/settings.json`. This example lists Inkling-2-Mini and Qwen 4. Keep only the models that you pulled:
 
@@ -204,7 +204,7 @@ fx speaks all three APIs of the server. This setup uses the OpenAI Chat Completi
 
 Then start fx with `fx`. If your settings already name another provider, select this connection with `fx provider macinfer`. `fx models` shows the model that the server loaded.
 
-- Keep `tool_choice_mode` at `send`. In its default auto permission mode, fx sends each action that its rules leave open to a safety reviewer. The reviewer is a second request to the same model with one tool. With `send`, the server forces the decision of the reviewer as a call of that tool ([ADR-099](adr/ADR-099-serve-tool-choice-required-for-fx.md)). Without it, fx holds the action when the model answers the reviewer in text.
+- Keep `tool_choice_mode` at `send`. In its default auto permission mode, fx sends each action that its rules leave open to a safety reviewer. The reviewer is a second request to the same model with one tool. With `send`, the server forces the decision of the reviewer as a call of that tool ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md#amended-on-2026-12-13-tool_choice-required-with-one-tool)). Without it, fx holds the action when the model answers the reviewer in text.
 - Keep `context_window` at the context of the server. fx uses it to decide when to compact a long session.
 - If you start the server with `--api-key-file`, replace the `auth` entry with `{ "type": "bearer", "env": "MACINFER_API_KEY" }`, and put the key in that variable.
 - The effort levels are optional. Without them, fx sends no effort, so Inkling-2-Mini and Qwen 4 think at `high` and DeepSeek-V4 does not think. DeepSeek-V4 and GLM-5 take the levels of Qwen 4.
@@ -213,7 +213,10 @@ Then start fx with `fx`. If your settings already name another provider, select 
 - `"protocol": "openai-responses"` and `"protocol": "anthropic-messages"` also work, with the same `base_url`. For the effort levels, Responses takes `{ "reasoning": { "effort": "high" } }`, and Messages takes `{ "output_config": { "effort": "high" } }`.
 - `fx doctor` does not check custom connections.
 
-Test with fx 0.0.20 on 2026-12-13: the server ran the Qwen 4 format with a scripted model in place of the weights. A tool round, the safety reviewer, the effort levels, compaction, the model list and a slow first answer worked on all three APIs. The turn with the tool result reused about 25,800 of 25,900 prompt tokens. A test with a real model is still to do.
+Tests on an M5 Pro with 24 GB, with fx 0.0.20 and the setup above:
+
+- With Qwen 4, fx ran `touch` on a file outside the workspace in auto mode. The first answer read 6,183 prompt tokens and took 23.5 s. The safety reviewer cleared the command in 11.5 s. The turn with the tool result reused 6,261 of 6,293 prompt tokens and took 2.5 s.
+- With a scripted model in place of the weights, a tool round, the safety reviewer, the effort levels, compaction, the model list and a slow first answer worked on all three APIs.
 
 ## Kilo Code
 

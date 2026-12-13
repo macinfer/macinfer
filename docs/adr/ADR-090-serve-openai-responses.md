@@ -101,4 +101,4 @@ The official `openai` SDK (`tools/openai_responses_check.py`, `reasoning.effort:
 
 ## Amended on 2026-12-13: tool_choice required with one tool
 
-`tool_choice: "required"` with exactly one function tool is now the named call of that tool, because the safety reviewer of fx sends it ([ADR-099](ADR-099-serve-tool-choice-required-for-fx.md)). With no tool or with several tools it still gets 400.
+`tool_choice: "required"` with exactly one function tool is now the named call of that tool, as on Chat Completions ([ADR-089](ADR-089-serve-openai-chat-completions.md#amended-on-2026-12-13-tool_choice-required-with-one-tool)). The response object repeats `"required"`. With no tool or with several tools it still gets 400.

@@ -154,7 +154,7 @@ TEST(ChatRequest, RefusesWhatTheEngineCannotDo) {
     EXPECT_TRUE(refused("", "[]").starts_with("messages:"));
     EXPECT_FALSE(parse_chat_request("[1, 2]"));
 
-    // tool_choice required needs exactly one function tool (ADR-099).
+    // tool_choice required needs exactly one function tool (ADR-089).
     EXPECT_EQ(refused(R"("tool_choice": "required")"),
               "tool_choice: required needs a function tool in tools");
     EXPECT_TRUE(refused(R"("tool_choice": "required", "tools": [
@@ -171,7 +171,7 @@ TEST(ChatRequest, RefusesWhatTheEngineCannotDo) {
 }
 
 // The safety reviewer of fx sends tool_choice required with its one decision tool. With one
-// function tool, required is the named call of that tool, so the format forces it (ADR-099).
+// function tool, required is the named call of that tool, so the format forces it (ADR-089).
 TEST(ChatRequest, RequiredWithOneToolIsTheCallOfThatTool) {
     const auto request =
         parse_chat_request(std::string(R"({"tool_choice": "required", )") + std::string(kTools) +

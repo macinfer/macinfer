@@ -13,8 +13,7 @@
 // An image or another block becomes the user text "[Unsupported type]", as DeepSeek-V4's
 // server writes it. Fields that this server does not use (metadata, cache_control, top_k,
 // and the extra fields of some clients) are accepted and ignored. tool_choice works as on the
-// OpenAI routes: none, a named tool, and "any" with one tool, which fx's safety reviewer sends
-// (ADR-099).
+// OpenAI routes: none, a named tool, and "any" with one tool, which fx's safety reviewer sends.
 //
 // Claude Code. Its billing line at the start of the system prompt stays out of the prompt
 // (ADR-085). A system message keeps its place in the conversation (ADR-083). A tool that the
@@ -62,7 +61,7 @@ struct MessagesRequest {
     // reasoning. prompt_tokens() then also finds the server's answer by its text and calls,
     // where the prompt before it is the prompt that the model answered.
     bool find_answers_by_text = false;
-    // The tool_choice of each API (ADR-089, ADR-099). The format's parser writes the opening
+    // The tool_choice of each API (ADR-089). The format's parser writes the opening
     // of a named function's call (OutputParser::instead_of).
     ToolChoice tool_choice;
 };

@@ -432,7 +432,7 @@ TEST_F(Qwen4ChatServer, ServesTheChatCompletionsApiOverHttp) {
 // The safety reviewer of fx asks for its decision with one tool: tool_choice required on the
 // OpenAI routes, {"type": "any"} on the Messages API. fx takes only an answer with exactly one
 // call of that tool; any other answer holds the action. The model reasons and starts to answer
-// in text, and the engine writes the call's opening in place of that text (ADR-099).
+// in text, and the engine writes the call's opening in place of that text (ADR-089).
 TEST_F(Qwen4ChatServer, TheReviewerOfFxGetsItsDecisionAsACallOnEveryRoute) {
     FakeModel fake(tokenizer_.vocab_size());
     StatusBoard board;

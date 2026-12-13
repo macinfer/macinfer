@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Documentation needs no build. The two macOS jobs below are required checks on main, so the
+  # Documentation needs no build. The macOS jobs below can be required checks on main, so the
   # workflow always starts: a job that its `if` skips reports success, but a workflow that a
   # path filter never starts leaves the required checks waiting.
   changes:
@@ -94,3 +94,31 @@ jobs:
         # GitHub-hosted macOS runners are VMs without a Metal 4 GPU.
         # Auto-discover and exclude GPU-only suites; run full ctest on Apple silicon hardware.
         run: python3 tools/run_host_tests.py --preset debug
+
+  release-build:
+    name: Release build (macOS)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Cache CMake dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/release/_deps
+          key: cmake-deps-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/dependencies.cmake') }}
+
+      - name: Configure release build
+        # The release preset keeps warnings as warnings, and only this build defines NDEBUG,
+        # which removes every assert. A variable that only an assert reads is then unused, and
+        # the debug build never shows that warning. -Werror makes such a warning fail here.
+        # GitHub-hosted macOS runners do not include the macOS 27 Metal 4 SDK yet.
+        run: cmake --preset release -DMACINFER_BUILD_KERNELS=OFF -DMACINFER_WERROR=ON
+
+      - name: Build targets
+        run: cmake --build --preset release

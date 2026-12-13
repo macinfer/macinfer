@@ -140,7 +140,6 @@ TEST(ChatRequest, RefusesWhatTheEngineCannotDo) {
                     .starts_with("response_format:"));
     EXPECT_TRUE(refused(R"("modalities": ["text", "audio"])").starts_with("modalities:"));
     EXPECT_TRUE(refused(R"("functions": [{"name": "f"}])").starts_with("functions:"));
-    EXPECT_TRUE(refused(R"("tool_choice": "required")").starts_with("tool_choice: required"));
     EXPECT_TRUE(refused(R"("tool_choice": {"type": "function", "function": {"name": "nope"}})")
                     .contains("no function named \"nope\""));
     EXPECT_TRUE(refused(R"("tools": [{"type": "custom", "custom": {"name": "x"}}])")
@@ -155,12 +154,38 @@ TEST(ChatRequest, RefusesWhatTheEngineCannotDo) {
     EXPECT_TRUE(refused("", "[]").starts_with("messages:"));
     EXPECT_FALSE(parse_chat_request("[1, 2]"));
 
+    // tool_choice required needs exactly one function tool (ADR-099).
+    EXPECT_EQ(refused(R"("tool_choice": "required")"),
+              "tool_choice: required needs a function tool in tools");
+    EXPECT_TRUE(refused(R"("tool_choice": "required", "tools": [
+        {"type": "function", "function": {"name": "a"}},
+        {"type": "function", "function": {"name": "b"}}])")
+                    .starts_with("tool_choice: required works with one function tool"));
+
     const ApiError error = invalid_request("n: this server writes one choice; n must be 1");
     const auto body = nlohmann::json::parse(openai_error_body(error));
     EXPECT_EQ(body["error"]["message"], error.message);
     EXPECT_EQ(body["error"]["type"], "invalid_request_error");
     EXPECT_TRUE(body["error"]["param"].is_null());
     EXPECT_TRUE(body["error"]["code"].is_null());
+}
+
+// The safety reviewer of fx sends tool_choice required with its one decision tool. With one
+// function tool, required is the named call of that tool, so the format forces it (ADR-099).
+TEST(ChatRequest, RequiredWithOneToolIsTheCallOfThatTool) {
+    const auto request =
+        parse_chat_request(std::string(R"({"tool_choice": "required", )") + std::string(kTools) +
+                           R"("messages": [{"role": "user", "content": "Hi"}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    EXPECT_EQ(request->tool_choice.mode, ToolChoice::Mode::Function);
+    EXPECT_EQ(request->tool_choice.name, "bash");
+    EXPECT_TRUE(request->tool_choice.required);
+
+    const auto named = parse_chat_request(
+        std::string(R"({"tool_choice": {"type": "function", "function": {"name": "bash"}}, )") +
+        std::string(kTools) + R"("messages": [{"role": "user", "content": "Hi"}]})");
+    ASSERT_TRUE(named) << named.error().message;
+    EXPECT_FALSE(named->tool_choice.required) << "the client named the function itself";
 }
 
 // The chunks of an answer with reasoning, text and two calls, as the openai SDK reads them.

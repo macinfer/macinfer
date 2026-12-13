@@ -219,6 +219,38 @@ std::optional<std::string> tool_spec(const Json& tool, const ToolNames& referenc
     return function_spec(tool);
 }
 
+// tool_choice of the Messages API (ADR-099), checked against the tools of the tools' message:
+//   {"type": "auto"}              the model decides
+//   {"type": "none"}              the model writes no call
+//   {"type": "tool", "name": X}   the model calls X, when X is a tool of that message
+//   {"type": "any"}               the model calls a tool: with one tool, that tool's call
+// Before ADR-099 this server ignored tool_choice, so this reader refuses no request. What the
+// server cannot force stays auto, as before: "any" with several tools, which no format can
+// force for every model (required_tool_choice), a tool that the message does not show, such as
+// a deferred tool (ADR-084), and a type that this server does not know. A client that worked
+// then still works.
+ToolChoice messages_tool_choice(const Json* choice, const std::vector<std::string>& names) {
+    ToolChoice out;
+    if (choice == nullptr || !choice->is_object()) {
+        return out;
+    }
+    const std::string_view type = string_field(*choice, "type");
+    if (type == "none") {
+        out.mode = ToolChoice::Mode::None;
+    } else if (type == "tool") {
+        const std::string_view name = string_field(*choice, "name");
+        if (std::ranges::find(names, name) != names.end()) {
+            out.mode = ToolChoice::Mode::Function;
+            out.name = std::string(name);
+        }
+    } else if (type == "any") {
+        if (auto forced = required_tool_choice(names)) {
+            out = std::move(*forced);
+        }
+    }
+    return out;
+}
+
 // The spec of each tool of the request by name, deferred tools too, as the tools' message
 // writes one spec. Built on first lookup so requests without tool_reference blocks do not
 // serialize and re-parse every tool.
@@ -408,15 +440,18 @@ std::expected<MessagesRequest, ApiError> parse_messages_request(std::string_view
         return std::unexpected(invalid_request("messages: a non-empty array"));
     }
     const Json* tools_json = field_ptr(json, "tools");
+    std::vector<std::string> tool_names; // the tools that the tools' message shows
     if (tools_json != nullptr && tools_json->is_array()) {
         const ToolNames referenced =
             format.referenced_tools_join() ? referenced_tools(*messages_json) : ToolNames{};
         for (const Json& tool : *tools_json) {
             if (auto spec = tool_spec(tool, referenced)) {
                 request.tools.push_back(std::move(*spec));
+                tool_names.emplace_back(string_field(tool, "name"));
             }
         }
     }
+    request.tool_choice = messages_tool_choice(field_ptr(json, "tool_choice"), tool_names);
 
     ToolSpecLookup tools(tools_json, format);
     if (const Json* system_field = field_ptr(json, "system")) {

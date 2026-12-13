@@ -369,13 +369,24 @@ std::expected<ToolChoice, ApiError> parse_tool_choice(const Json* choice,
             return out;
         }
         if (mode == "required") {
-            return refuse("tool_choice: required is not supported; name the function, as in "
-                          "{\"type\": \"function\", \"name\": ...}");
+            // The safety reviewer of fx sends it with its one decision tool (ADR-099).
+            std::vector<std::string> names;
+            for (const Json& tool : tools) {
+                names.push_back(tool["name"].get<std::string>());
+            }
+            if (auto forced = required_tool_choice(names)) {
+                return *forced;
+            }
+            return refuse(tools.empty()
+                              ? "tool_choice: required needs a function tool in tools"
+                              : "tool_choice: required works with one function tool; with "
+                                "several, name the function, as in {\"type\": \"function\", "
+                                "\"name\": ...}");
         }
-        return refuse("tool_choice: auto, none, or a named function");
+        return refuse("tool_choice: auto, none, required, or a named function");
     }
     if (string_field(*choice, "type") != "function") {
-        return refuse("tool_choice: auto, none, or a named function");
+        return refuse("tool_choice: auto, none, required, or a named function");
     }
     out.mode = ToolChoice::Mode::Function;
     out.name = std::string(string_field(*choice, "name"));
@@ -510,6 +521,8 @@ std::expected<ResponsesRequest, ApiError> parse_responses_request(std::string_vi
     Json choice_echo = "auto";
     if (chat.tool_choice.mode == ToolChoice::Mode::None) {
         choice_echo = "none";
+    } else if (chat.tool_choice.required) {
+        choice_echo = "required";
     } else if (chat.tool_choice.mode == ToolChoice::Mode::Function) {
         choice_echo = {{"type", "function"}, {"name", chat.tool_choice.name}};
     }

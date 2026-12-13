@@ -93,3 +93,7 @@ The runs used the M5 Pro (24 GB) on 2026-12-04 and 2026-12-05, with macOS 27.2.1
 - DeepSeek-V4-Flash did not run on real weights. Its weights left this Mac during the work, to free space for another model. Its route has the same tests with the scripted model and DeepSeek-V4's tokenizer, and a test that renders one conversation through both APIs to the same prompt.
 - Tests with the scripted model, for both models: the request reader and its refusals, the chunk writer against a strict reader of the OpenAI stream rules (`tests/server/chunk_checker.hpp`), the same prompt through both APIs, the reuse of an answer sent back without its reasoning, the answer memory at the moment of the end, both forms of `tool_choice`, and the route over HTTP with its errors and the model list.
 - Not done: `tool_choice: "required"`, JSON output (`response_format`), `logprobs`, `n` above 1, images, a count of reasoning tokens in `completion_tokens_details`, `GET /v1/models/{id}`, and the OpenAI Responses API (`/v1/responses`), which newer OpenAI tools use. The M1 Pro was not measured.
+
+## Amended on 2026-12-13: tool_choice required with one tool
+
+`tool_choice: "required"` with exactly one function tool is now the named call of that tool, because the safety reviewer of fx sends it ([ADR-099](ADR-099-serve-tool-choice-required-for-fx.md)). With no tool or with several tools it still gets 400.

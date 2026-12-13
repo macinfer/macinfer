@@ -195,10 +195,21 @@ std::expected<ToolChoice, ApiError> parse_tool_choice(const Json* choice,
             return out;
         }
         if (mode == "required") {
-            return refuse("tool_choice: required is not supported; name the function, as in "
-                          "{\"type\": \"function\", \"function\": {\"name\": ...}}");
+            // The safety reviewer of fx sends it with its one decision tool (ADR-099).
+            std::vector<std::string> names;
+            for (const Json& tool : tools) {
+                names.push_back(tool["name"].get<std::string>());
+            }
+            if (auto forced = required_tool_choice(names)) {
+                return *forced;
+            }
+            return refuse(tools.empty()
+                              ? "tool_choice: required needs a function tool in tools"
+                              : "tool_choice: required works with one function tool; with "
+                                "several, name the function, as in {\"type\": \"function\", "
+                                "\"function\": {\"name\": ...}}");
         }
-        return refuse("tool_choice: auto, none, or a named function");
+        return refuse("tool_choice: auto, none, required, or a named function");
     }
     const Json* function = field_ptr(*choice, "function");
     if (string_field(*choice, "type") != "function" || function == nullptr) {
@@ -266,6 +277,14 @@ std::optional<ApiError> unsupported(const Json& body) {
 }
 
 } // namespace
+
+std::optional<ToolChoice> required_tool_choice(std::span<const std::string> tool_names) {
+    if (tool_names.size() != 1) {
+        return std::nullopt;
+    }
+    return ToolChoice{
+        .mode = ToolChoice::Mode::Function, .name = tool_names.front(), .required = true};
+}
 
 std::expected<ChatRequest, ApiError> parse_chat_request(std::string_view body) {
     const Json json = Json::parse(body, nullptr, false);

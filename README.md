@@ -48,7 +48,7 @@ You pay nothing per token, and your prompts never leave your computer.
 - The official weights, unchanged. MacInfer runs the files that the model makers publish, without conversion to a smaller number format.
 - Your data stays on your Mac. You need no account, the local server accepts connections only from your Mac, and MacInfer sends no telemetry. Only the model download uses the network.
 - A Mac that stays usable. If other apps need memory, MacInfer gives RAM back to macOS.
-- Your own tools. Coding agents such as Claude Code, Codex, OpenCode, Pi, and Zed can use the model through the local server.
+- Your own tools. Coding agents such as Claude Code, Codex, fx, OpenCode, Pi, and Zed can use the model through the local server.
 
 ## Models
 

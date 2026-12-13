@@ -2,7 +2,7 @@
 
 `macinfer serve` speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs on `http://127.0.0.1:8740`. A coding agent is an app that edits code and runs tools with a language model. If an agent accepts a custom base URL for one of these APIs and a custom model id, it can use MacInfer. This page gives the setup for each agent that we know of.
 
-Five agents have end-to-end tests with MacInfer: Claude Code, Codex, DeepSeek Harness, Pi and OpenCode. The setups for Kilo Code and Zed come from the documentation and source code of each agent, as of 2026-12-04. If you test one, report the result in [issue #12](https://github.com/macinfer/macinfer/issues/12).
+Five agents have end-to-end tests with MacInfer: Claude Code, Codex, DeepSeek Harness, Pi and OpenCode. The fx setup has a test against the server with a scripted model, but no test with a real model yet. The setups for Kilo Code and Zed come from the documentation and source code of each agent, as of 2026-12-04. If you test one, report the result in [issue #12](https://github.com/macinfer/macinfer/issues/12).
 
 ## Start the server
 
@@ -17,7 +17,7 @@ The model id is the name of the model folder, for example `inkling-2-mini`, `qwe
 
 An answer stops at the output limit that the agent sends with each request, or at the end of the context. A thinking model writes its reasoning first, and the reasoning counts toward that limit. If answers stop in the middle, raise the output limit in the configuration of the agent.
 
-Agents that speak the OpenAI Chat Completions API or the OpenAI Responses API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md)). Codex uses the Responses API. The other setups below use the Anthropic API.
+Agents that speak the OpenAI Chat Completions API or the OpenAI Responses API can use the server too: give them the base URL `http://127.0.0.1:8740/v1` ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md)). Codex uses the Responses API, and the fx setup uses the Chat Completions API. The other setups below use the Anthropic API.
 
 ## The base URL: with or without /v1
 
@@ -26,7 +26,7 @@ The server answers at `http://127.0.0.1:8740/v1/messages` and `http://127.0.0.1:
 | Agent | Base URL to enter |
 | --- | --- |
 | Claude Code, Pi, Zed | `http://127.0.0.1:8740` |
-| OpenCode, Kilo Code, Codex | `http://127.0.0.1:8740/v1` |
+| OpenCode, Kilo Code, Codex, fx | `http://127.0.0.1:8740/v1` |
 
 If the agent reports HTTP 404, try the other form.
 
@@ -158,6 +158,62 @@ Install OpenCode with `npm install -g opencode-ai`. Add a provider to `opencode.
 Keep the `limit` values. Without them, OpenCode guesses the context size of a model that it does not know. OpenCode 1.19.6 accepts the form above. Newer OpenCode releases also document a `providers` schema with `"package": "@opencode/ai/providers/anthropic-compatible"`. If your release refuses the form above, use that schema.
 
 Test on an M5 Pro with 24 GB, with OpenCode 1.19.6 and Inkling-2-Mini: OpenCode sends about 20,700 tokens of system prompt and tool definitions. The first answer took 43 s. A later session reused 20,480 of those tokens and answered in 18 s. A task that read, fixed and ran a Python file took 49 s.
+
+## fx (tested with a scripted model)
+
+fx speaks all three APIs of the server. This setup uses the OpenAI Chat Completions API. Add a connection to `~/.fx/settings.json`. This example lists Inkling-2-Mini and Qwen 4. Keep only the models that you pulled:
+
+```json
+{
+  "provider": "macinfer",
+  "providers": {
+    "macinfer": {
+      "protocol": "openai-chat-completions",
+      "base_url": "http://127.0.0.1:8740/v1",
+      "auth": { "type": "none" },
+      "tool_choice_mode": "send",
+      "fetch_models": true,
+      "model_defaults": {
+        "context_window": 65536,
+        "max_output_tokens": 16384,
+        "supports_tool_use": true,
+        "supports_vision": false
+      },
+      "model_metadata": {
+        "inkling-2-mini": {
+          "reasoning_efforts": {
+            "low": { "reasoning_effort": "low" },
+            "medium": { "reasoning_effort": "medium" },
+            "high": { "reasoning_effort": "high" },
+            "max": { "reasoning_effort": "max" }
+          }
+        },
+        "qwen4-35b-a3b-fp8": {
+          "reasoning_efforts": {
+            "low": { "reasoning_effort": "low" },
+            "high": { "reasoning_effort": "high" },
+            "max": { "reasoning_effort": "max" }
+          }
+        }
+      }
+    }
+  },
+  "models": { "macinfer": "inkling-2-mini" }
+}
+```
+
+Then start fx with `fx`. If your settings already name another provider, select this connection with `fx provider macinfer`. `fx models` shows the model that the server loaded.
+
+- Keep `tool_choice_mode` at `send`. In its default auto permission mode, fx sends each action that its rules leave open to a safety reviewer. The reviewer is a second request to the same model with one tool. With `send`, the server forces the decision of the reviewer as a call of that tool ([ADR-099](adr/ADR-099-serve-tool-choice-required-for-fx.md)). Without it, fx holds the action when the model answers the reviewer in text.
+- Keep `context_window` at the context of the server. fx uses it to decide when to compact a long session.
+- If you start the server with `--api-key-file`, replace the `auth` entry with `{ "type": "bearer", "env": "MACINFER_API_KEY" }`, and put the key in that variable.
+- The effort levels are optional. Without them, fx sends no effort, so Inkling-2-Mini and Qwen 4 think at `high` and DeepSeek-V4 does not think. DeepSeek-V4 and GLM-5 take the levels of Qwen 4.
+- The default `timeouts` of fx are enough. While the model reads a long prompt, the server sends a keep-alive at least every 10 s, and fx counts it.
+- The models read text only. With `supports_vision` set to `false`, fx puts a short note in place of an image.
+- `"protocol": "openai-responses"` and `"protocol": "anthropic-messages"` also work, with the same `base_url`. For the effort levels, Responses takes `{ "reasoning": { "effort": "high" } }`, and Messages takes `{ "output_config": { "effort": "high" } }`.
+- `fx doctor` does not check custom connections.
+
+Test with fx 0.0.20 on 2026-12-13: the server ran the Qwen 4 format with a scripted model in place of the weights. A tool round, the safety reviewer, the effort levels, compaction, the model list and a slow first answer worked on all three APIs. The turn with the tool result reused about 25,800 of 25,900 prompt tokens. A test with a real model is still to do.
 
 ## Kilo Code
 

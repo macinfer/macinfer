@@ -51,7 +51,7 @@ Format C++ changes with `.clang-format` before you commit:
 python3 tools/format.py
 ```
 
-Run `python3 tools/format.py --check` to run the same formatting gate that CI runs.
+Run `python3 tools/format.py --check` to run the same formatting gate that CI runs. CI uses `clang-format` 23.1.5 from PyPI. If your `clang-format` formats a file in a different way, install that version with `uv tool install clang-format==23.1.5`. Then put it first in your `PATH`.
 
 To run `clang-tidy` on MacInfer targets during a build, configure the build with `-DMACINFER_CLANG_TIDY=ON`. The `debug` preset enables AddressSanitizer, UndefinedBehaviorSanitizer, and `-Werror`, so you must fix all warnings before you open a pull request.
 

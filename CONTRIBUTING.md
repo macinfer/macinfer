@@ -17,7 +17,7 @@ Read the [AI usage policy](AI_POLICY.md) before you contribute. It applies to ex
 
 ## Development setup
 
-Install CMake 3.28 or later, Ninja (`brew install ninja`), and `uv` for the Python scripts. You need full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`) to compile `src/kernels/` into `engine.metallib`. Without full Xcode, CMake skips the Metal kernels and builds the C++ host code and CPU tests.
+Install CMake 3.28 or later, Ninja (`brew install ninja`), and `uv` for the Python scripts. You need full Xcode 27 with the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`) to compile `src/kernels/` into `engine.metallib`. Without full Xcode, CMake skips the Metal kernels and builds the C++ host code and CPU tests. If CMake prints "no Metal compiler found" while the Metal Toolchain is installed, run `xcrun --kill-cache` and configure again.
 
 1. Configure and build the debug preset from the repository root:
 

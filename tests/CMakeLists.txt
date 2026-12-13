@@ -149,12 +149,13 @@ if(TARGET macinfer-repack)
   add_dependencies(macinfer_tests macinfer-repack)
 endif()
 
-# The tests of `macinfer models`, `bench`, `rm`, `info`, `tokenize` and the help start the
-# macinfer program.
+# The tests of `macinfer models`, `bench`, `rm`, `info`, `tokenize`, `generate` and the help
+# start the macinfer program.
 if(TARGET macinfer)
   target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp cli/bench_command_test.cpp
                                         cli/rm_command_test.cpp cli/info_command_test.cpp
-                                        cli/help_command_test.cpp cli/tokenize_command_test.cpp)
+                                        cli/help_command_test.cpp cli/tokenize_command_test.cpp
+                                        cli/generate_command_test.cpp)
   target_compile_definitions(macinfer_tests PRIVATE MACINFER_CLI_PATH="$<TARGET_FILE:macinfer>")
   add_dependencies(macinfer_tests macinfer)
 endif()

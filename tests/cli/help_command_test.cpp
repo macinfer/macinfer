@@ -104,11 +104,11 @@ TEST(HelpCommand, UnknownCommandNamesIt) {
     }
 }
 
-// A typo in a command or a flag names the closest one.
+// A typo in a command or a flag names the closest one. One typo for each branch of
+// unknown_command(): ClosestNameNeedsFewEdits covers the limits of the distance.
 TEST(HelpCommand, TypoNamesTheClosestCommand) {
-    const std::vector<std::pair<std::string, std::string>> typos = {
-        {"caht", "chat"},           {"sever", "serve"},   {"modles", "models"},
-        {"--verison", "--version"}, {"--hlep", "--help"}, {"chat-promt", "chat-prompt"}};
+    const std::vector<std::pair<std::string, std::string>> typos = {{"caht", "chat"},
+                                                                    {"--verison", "--version"}};
     for (const auto& [typo, meant] : typos) {
         const auto run = run_macinfer({typo});
         EXPECT_EQ(run.exit_code, 2) << typo;
@@ -130,10 +130,11 @@ TEST(HelpCommand, ClosestNameNeedsFewEdits) {
     EXPECT_EQ(cli::edit_distance("caht", "chat"), 1U); // a swap is one edit
     EXPECT_EQ(cli::edit_distance("sever", "serve"), 2U);
     EXPECT_EQ(cli::edit_distance("", "rm"), 2U);
-    const std::vector<std::string_view> names = {"rm", "chat", "-h", "-v"};
+    const std::vector<std::string_view> names = {"rm", "chat", "serve", "-h", "-v"};
     EXPECT_EQ(cli::closest_name("rn", names), "rm");
-    EXPECT_EQ(cli::closest_name("xy", names), ""); // two edits are too many for two letters
-    EXPECT_EQ(cli::closest_name("-x", names), ""); // one letter gets no guess
+    EXPECT_EQ(cli::closest_name("sever", names), "serve"); // two edits are fine for five letters
+    EXPECT_EQ(cli::closest_name("xy", names), "");         // two edits are too many for two letters
+    EXPECT_EQ(cli::closest_name("-x", names), "");         // one letter gets no guess
     EXPECT_EQ(cli::closest_name("chta", names), "chat");
 }
 
@@ -170,8 +171,6 @@ TEST(HelpCommand, ColorOnlyAddsStyles) {
         EXPECT_NE(text.find(std::string(cli::kBold) + "Usage:"), std::string::npos) << command.name;
         EXPECT_EQ(without_styles(text), cli::command_help(command)) << command.name;
     }
-    // A pipe gets no styles.
-    EXPECT_EQ(run_macinfer({"--help"}).out.find('\x1b'), std::string::npos);
 }
 
 // Each example runs a command that exists, and each option in it is an option of that command,

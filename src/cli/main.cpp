@@ -450,9 +450,17 @@ int cmd_info(const std::vector<std::string>& args) {
     return 0;
 }
 
+// The tokenizer.json of a model folder. A Qwen 4 release keeps it in tokenizer-compat/
+// (qwen4::tokenizer_path()), and the other families keep it in the folder itself.
+std::filesystem::path tokenizer_file(const std::filesystem::path& dir) {
+    if (model_family(dir) == Family::Qwen4) {
+        return qwen4::tokenizer_path(dir);
+    }
+    return dir / "tokenizer.json";
+}
+
 int cmd_tokenize(const std::vector<std::string>& args) {
-    auto tokenizer =
-        tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(args[0]));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -470,8 +478,7 @@ int cmd_tokenize(const std::vector<std::string>& args) {
 }
 
 int cmd_detokenize(const std::vector<std::string>& args) {
-    auto tokenizer =
-        tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(args[0]));
     if (!tokenizer) {
         return report(tokenizer.error());
     }

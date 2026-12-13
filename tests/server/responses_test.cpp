@@ -120,6 +120,18 @@ TEST(ResponsesRequest, ReadsACodexToolRound) {
     EXPECT_EQ(plain->chat.tool_choice.mode, ToolChoice::Mode::None);
 }
 
+// The safety reviewer of fx sends tool_choice required with its one decision tool (ADR-090).
+// The request names that tool's call, and the response repeats "required".
+TEST(ResponsesRequest, RequiredWithOneToolIsTheCallOfThatTool) {
+    const auto request = parse_responses_request(R"({"input": "Is this safe?",
+      "tool_choice": "required", "tools": [{"type": "function", "name": "permission_decision",
+        "parameters": {"type": "object", "properties": {"decision": {"type": "string"}}}}]})");
+    ASSERT_TRUE(request) << request.error().message;
+    EXPECT_EQ(request->chat.tool_choice.mode, ToolChoice::Mode::Function);
+    EXPECT_EQ(request->chat.tool_choice.name, "permission_decision");
+    EXPECT_EQ(request->echo["tool_choice"], "required");
+}
+
 // Items that Codex can put in the history must not stop a conversation: an image in a tool's
 // output becomes a note, a configuration_update is ignored, and additional_tools join the
 // tools.
@@ -220,7 +232,10 @@ TEST(ResponsesRequest, RefusesWhatTheServerCannotDo) {
     refused(R"({"input": "Hi", "tools": [{"type": "function", "name": "a"},
             {"type": "function", "name": "a"}]})",
             "two tools");
-    refused(R"({"input": "Hi", "tool_choice": "required"})", "required");
+    refused(R"({"input": "Hi", "tool_choice": "required"})", "required needs a function tool");
+    refused(R"({"input": "Hi", "tool_choice": "required", "tools": [
+            {"type": "function", "name": "a"}, {"type": "function", "name": "b"}]})",
+            "required works with one function tool");
     refused(R"({"input": "Hi", "tool_choice": {"type": "function", "name": "nope"}})", "nope");
     refused(R"({"input": "Hi", "max_output_tokens": 0})", "max_output_tokens");
 }

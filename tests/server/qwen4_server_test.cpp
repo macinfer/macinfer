@@ -67,6 +67,44 @@ TEST(Qwen4ServerRequest, MapsTheEffortsOfTheApi) {
 
 // A deferred tool joins the tools only when a tool result refers to it, and the reference
 // shows the tool's spec as Qwen 4's tools block writes it.
+// tool_choice of the Messages API: none, a named tool, and any with one tool, which
+// the safety reviewer of fx sends. What the server cannot force stays auto, as every
+// tool_choice was before.
+TEST(Qwen4ServerRequest, ReadsTheToolChoiceOfTheMessagesApi) {
+    const auto choice = [](std::string_view tool_choice, std::string_view tools) {
+        return parse(std::format(R"({{"max_tokens": 5, "tool_choice": {}, "tools": [{}],
+          "messages": [{{"role": "user", "content": "Hi"}}]}})",
+                                 tool_choice, tools));
+    };
+    constexpr std::string_view kOne =
+        R"({"name": "permission_decision", "input_schema": {"type": "object"}})";
+    constexpr std::string_view kTwo = R"({"name": "a", "input_schema": {"type": "object"}},
+        {"name": "b", "input_schema": {"type": "object"}})";
+    using Mode = ToolChoice::Mode;
+
+    const auto any = choice(R"({"type": "any"})", kOne);
+    ASSERT_TRUE(any) << any.error().message;
+    EXPECT_EQ(any->tool_choice.mode, Mode::Function);
+    EXPECT_EQ(any->tool_choice.name, "permission_decision");
+    EXPECT_TRUE(any->tool_choice.required);
+    const auto named = choice(R"({"type": "tool", "name": "b"})", kTwo);
+    ASSERT_TRUE(named) << named.error().message;
+    EXPECT_EQ(named->tool_choice.mode, Mode::Function);
+    EXPECT_EQ(named->tool_choice.name, "b");
+    EXPECT_FALSE(named->tool_choice.required);
+    const auto none = choice(R"({"type": "none"})", kTwo);
+    ASSERT_TRUE(none);
+    EXPECT_EQ(none->tool_choice.mode, Mode::None);
+    // This reader refuses no request: what the server cannot force stays auto.
+    for (const std::string_view stays_auto :
+         {R"({"type": "auto"})", R"({"type": "any"})", R"({"type": "tool", "name": "nope"})",
+          R"({"type": "later"})", R"("any")"}) {
+        const auto request = choice(stays_auto, kTwo);
+        ASSERT_TRUE(request) << stays_auto;
+        EXPECT_EQ(request->tool_choice.mode, Mode::Auto) << stays_auto;
+    }
+}
+
 TEST(Qwen4ServerRequest, WritesReferencedToolsAsTheToolsBlockDoes) {
     auto request = parse(R"({"max_tokens": 5,
       "tools": [{"name": "bash", "description": "Run.", "input_schema": {"type": "object"}},

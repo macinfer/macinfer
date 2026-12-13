@@ -98,3 +98,7 @@ The official `openai` SDK (`tools/openai_responses_check.py`, `reasoning.effort:
 - DeepSeek-V4-Flash did not run on real weights. Its weights are not on this Mac.
 - An earlier answer that a client sends a second time, from the same point, reuses no tokens. This holds on every route: the engine keeps a checkpoint at the end of the last answer, not before it. Codex sends each turn once, so it does not meet this case. A later ADR can keep a checkpoint before the answer.
 - Not done: stored responses and `previous_response_id`, `GET /v1/responses/{id}`, remote compaction, custom (freeform) tools, images that the model reads, `tool_choice: "required"`, JSON output, reasoning summaries, and a count of reasoning tokens in `output_tokens_details`. The M1 Pro was not measured.
+
+## Amended on 2026-12-13: tool_choice required with one tool
+
+`tool_choice: "required"` with exactly one function tool is now the named call of that tool, as on Chat Completions ([ADR-089](ADR-089-serve-openai-chat-completions.md#amended-on-2026-12-13-tool_choice-required-with-one-tool)). The response object repeats `"required"`. With no tool or with several tools it still gets 400.

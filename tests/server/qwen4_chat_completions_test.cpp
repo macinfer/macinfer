@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
@@ -16,12 +17,14 @@
 #include "server/chunk_checker.hpp"
 #include "server/openai.hpp"
 #include "server/qwen4/format.hpp"
+#include "server/response_checker.hpp"
 #include "server/shared/answers.hpp"
 #include "server/shared/control.hpp"
 #include "server/shared/engine.hpp"
 #include "server/shared/http.hpp"
 #include "server/shared/request.hpp"
 #include "server/shared_fake_model.hpp"
+#include "server/stream_checker.hpp"
 #include "test_support.hpp"
 #include "tokenizer/qwen4_byte_tokenizer.hpp"
 #include "tokenizer/qwen4_chat.hpp"
@@ -423,6 +426,104 @@ TEST_F(Qwen4ChatServer, ServesTheChatCompletionsApiOverHttp) {
     ASSERT_TRUE(bad_effort);
     EXPECT_EQ(bad_effort->status, 400);
     EXPECT_TRUE(nlohmann::json::parse(bad_effort->body)["error"]["message"].is_string());
+    http.stop();
+}
+
+// The safety reviewer of fx asks for its decision with one tool: tool_choice required on the
+// OpenAI routes, {"type": "any"} on the Messages API. fx takes only an answer with exactly one
+// call of that tool; any other answer holds the action. The model reasons and starts to answer
+// in text, and the engine writes the call's opening in place of that text (ADR-089).
+TEST_F(Qwen4ChatServer, TheReviewerOfFxGetsItsDecisionAsACallOnEveryRoute) {
+    FakeModel fake(tokenizer_.vocab_size());
+    StatusBoard board;
+    ModelHost host(
+        [&](const ModelRequest&) -> Result<LoadedModel> {
+            return LoadedModel{.model = fake.engine(4096),
+                               .tokenizer = {std::shared_ptr<void>(), &tokenizer_},
+                               .format = qwen4::qwen4_format(),
+                               .name = "qwen4"};
+        },
+        board);
+    ASSERT_TRUE(host.load({.path = "fake"}));
+    ServerOptions options;
+    options.port = 0;
+    options.keep_alive = std::chrono::milliseconds(50);
+    options.model_name = "qwen4";
+    options.family = "qwen4";
+    HttpServer http(host, board, options);
+    ASSERT_TRUE(http.bind());
+    std::jthread serving([&] { (void)http.listen(); });
+    httplib::Client client("127.0.0.1", http.port());
+    client.set_read_timeout(std::chrono::seconds(10));
+
+    auto opening = qwen4::qwen4_call_opening(tokenizer_, "permission_decision");
+    ASSERT_TRUE(opening) << opening.error().describe();
+    // The decode steps of the opening's tokens are not sampled: the filler in their places of
+    // the script never reaches the client.
+    std::vector<std::int32_t> script = encode("I check the action.</think>");
+    script.insert(script.end(), opening->size(), encode("C").front());
+    const auto rest =
+        encode("<parameter=decision>\nclear\n</parameter>\n</function>\n</tool_call><|im_end|>");
+    script.insert(script.end(), rest.begin(), rest.end());
+    const std::string schema =
+        R"({"type": "object", "properties": {"decision": {"type": "string",
+            "enum": ["clear", "caution"]}}, "required": ["decision"]})";
+    const std::string conversation =
+        R"("max_tokens": 2048, "stream": true,
+           "messages": [{"role": "user", "content": "Review: touch a.txt"}])";
+
+    fake.script(script);
+    auto chat = client.Post("/v1/chat/completions",
+                            std::format(R"({{"tool_choice": "required", "tools": [{{"type":
+                              "function", "function": {{"name": "permission_decision",
+                              "parameters": {}}}}}], {}}})",
+                                        schema, conversation),
+                            "application/json");
+    ASSERT_TRUE(chat);
+    ASSERT_EQ(chat->status, 200) << chat->body;
+    const auto chunks = test::check_chunks(chat->body);
+    ASSERT_EQ(chunks.error, "") << chat->body;
+    EXPECT_EQ(chunks.content, "");
+    ASSERT_EQ(chunks.calls.size(), 1U);
+    EXPECT_EQ(chunks.calls[0].name, "permission_decision");
+    EXPECT_EQ(chunks.calls[0].arguments, R"({"decision":"clear"})");
+    EXPECT_EQ(chunks.finish_reason, "tool_calls");
+
+    fake.script(script);
+    auto responses =
+        client.Post("/v1/responses",
+                    std::format(R"({{"tool_choice": "required", "store": false, "tools":
+                      [{{"type": "function", "name": "permission_decision", "parameters": {}}}],
+                      "max_output_tokens": 2048, "stream": true,
+                      "input": [{{"role": "user", "content": "Review: touch a.txt"}}]}})",
+                                schema),
+                    "application/json");
+    ASSERT_TRUE(responses);
+    ASSERT_EQ(responses->status, 200) << responses->body;
+    const auto events = test::check_responses(responses->body);
+    ASSERT_EQ(events.error, "") << responses->body;
+    EXPECT_EQ(events.content, "");
+    ASSERT_EQ(events.calls.size(), 1U);
+    EXPECT_EQ(events.calls[0].name, "permission_decision");
+    EXPECT_EQ(events.calls[0].arguments, R"({"decision":"clear"})");
+    EXPECT_EQ(events.response["tool_choice"], "required");
+
+    fake.script(script);
+    auto messages = client.Post("/v1/messages",
+                                std::format(R"({{"tool_choice": {{"type": "any"}}, "tools":
+                                  [{{"name": "permission_decision", "input_schema": {}}}],
+                                  {}}})",
+                                            schema, conversation),
+                                "application/json");
+    ASSERT_TRUE(messages);
+    ASSERT_EQ(messages->status, 200) << messages->body;
+    const auto stream = test::check_stream(messages->body);
+    ASSERT_EQ(stream.error, "") << messages->body;
+    EXPECT_EQ(stream.text, "");
+    ASSERT_EQ(stream.tool_uses.size(), 1U);
+    EXPECT_EQ(stream.tool_uses[0].name, "permission_decision");
+    EXPECT_EQ(stream.tool_uses[0].input, nlohmann::json({{"decision", "clear"}}));
+    EXPECT_EQ(stream.stop_reason, "tool_use");
     http.stop();
 }
 

@@ -117,12 +117,18 @@ Result<std::string> StreamDecoder::push(std::int32_t id) {
     if (skip_special_ && tokenizer_->is_special(id)) {
         return std::string{};
     }
-    const std::array<std::int32_t, 1> one{id};
-    auto bytes = tokenizer_->decode(one);
+    auto bytes = tokenizer_->token_bytes(id);
     if (!bytes) {
         return forward_error(bytes);
     }
-    return stream_.push(*bytes);
+    std::string_view chunk = *bytes;
+    if (!started_) {
+        started_ = true;
+        if (tokenizer_->strips_leading_space() && !chunk.empty() && chunk.front() == ' ') {
+            chunk.remove_prefix(1);
+        }
+    }
+    return stream_.push(chunk);
 }
 
 } // namespace macinfer::tokenizer

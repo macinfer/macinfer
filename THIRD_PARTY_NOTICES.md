@@ -21,6 +21,11 @@ MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICE
 - Use: `src/model/glm5_next/` is a C++ port of that Python code. `tools/fixtures/make_glm5_next_fixtures.py` runs it to write reference values into `tests/fixtures/glm5_next/`, with random weights.
 - Changes: MacInfer writes the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
 
+- Source: the `gemma4` model code of Hugging Face transformers v5.24.1 (`models/gemma4/modeling_gemma4.py`) and `chat_template.jinja` from `google/gemma-4-26B-A4B-it` (commit `4d7ae4984b7db7de8f8457170b3f1a419ee76d52`). Copyright 2026 Google LLC and The HuggingFace Inc. team.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/model/gemma4/` is a C++ port of the model code, `src/tokenizer/gemma4_chat.cpp` and `src/tokenizer/gemma4_parser.cpp` port the chat template and output format, and `tools/fixtures/make_gemma4_fixtures.py` writes random-weight reference values into `tests/fixtures/gemma4/`.
+- Changes: MacInfer writes the port in C++, for the CPU and for Metal. No file of transformers is in this repository.
+
 ### GLM-5.3-Flash chat template
 
 - Source: `chat_template.jinja` and `generation_config.json`, which come with the GLM-5.3-Flash release (`zai-org/GLM-5.3-Flash`, commit `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`). Copyright (c) 2026 Z.AI Co., Ltd.
@@ -56,6 +61,7 @@ The files in `tests/data/` hold values that the models computed with their real 
 | `tests/data/deepseek-v4-flash/` | DeepSeek-V4-Flash-0731 | DeepSeek | MIT License, Copyright (c) 2023 DeepSeek |
 | `tests/data/gpt-oss-20b/` | gpt-oss-20b (`openai/gpt-oss-20b`) | OpenAI | Apache License 2.0 |
 | `tests/data/inkling-2-mini/` | Inkling-2-Mini (`thinkingmachines/Inkling-2-Mini`) | Thinking Machines Lab, Inc. | Apache License 2.0. The use of the model also follows its [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/). |
+| `tests/data/gemma4/` | Gemma 4 26B-A4B (`google/gemma-4-26B-A4B-it`) | Google LLC | Apache License 2.0 |
 
 The small models in `tests/fixtures/` have random weights, with the tensor names of the real models.
 

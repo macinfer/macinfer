@@ -76,6 +76,18 @@ target_sources(macinfer_engine PRIVATE
   glm5_next/model.cpp
   glm5_next/gpu_runner.cpp
   glm5_next/runner.cpp
+
+  # Gemma 4 26B-A4B (ADR-099 to ADR-102).
+  gemma4/config.cpp
+  gemma4/linear.cpp
+  gemma4/ops.cpp
+  gemma4/attention.cpp
+  gemma4/moe.cpp
+  gemma4/layer.cpp
+  gemma4/weights.cpp
+  gemma4/model.cpp
+  gemma4/gpu_runner.cpp
+  gemma4/runner.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

@@ -44,10 +44,10 @@ bool has_jit(const pcre2_code* code) {
 // Cuts one text with one pattern and appends the pieces. With utf_checked, the caller already
 // checked that the text is valid UTF-8 and starts and ends at whole characters, so PCRE2
 // skips its own check.
-Status split_with(const pcre2_code* code, pcre2_match_data* match, std::string_view text,
-                  bool utf_checked, std::vector<std::string_view>& pieces) {
+Status split_with(const pcre2_code* code, SplitBehavior behavior, pcre2_match_data* match,
+                  std::string_view text, bool utf_checked, std::vector<std::string_view>& pieces) {
     const auto* subject = reinterpret_cast<PCRE2_SPTR>(text.data());
-    std::size_t gap_start = 0; // start of text that no match has covered yet
+    std::size_t gap_start = 0; // start of text not yet emitted
     std::size_t offset = 0;
     // The first call is pcre2_match, which checks that the whole text is valid UTF-8. Later
     // calls skip that check, which would otherwise run over the whole text on every match.
@@ -72,11 +72,25 @@ Status split_with(const pcre2_code* code, pcre2_match_data* match, std::string_v
         const std::size_t start = positions[0];
         const std::size_t end = positions[1];
         if (end > start) {
-            if (start > gap_start) {
-                pieces.push_back(text.substr(gap_start, start - gap_start));
+            switch (behavior) {
+            case SplitBehavior::Isolated:
+                if (start > gap_start) {
+                    pieces.push_back(text.substr(gap_start, start - gap_start));
+                }
+                pieces.push_back(text.substr(start, end - start));
+                gap_start = end;
+                break;
+            case SplitBehavior::MergedWithPrevious:
+                pieces.push_back(text.substr(gap_start, end - gap_start));
+                gap_start = end;
+                break;
+            case SplitBehavior::MergedWithNext:
+                if (start > gap_start) {
+                    pieces.push_back(text.substr(gap_start, start - gap_start));
+                }
+                gap_start = start;
+                break;
             }
-            pieces.push_back(text.substr(start, end - start));
-            gap_start = end;
             offset = end;
         } else {
             // An empty match makes no piece; the gap goes on. Step over one whole UTF-8
@@ -104,21 +118,34 @@ Result<PreSplitter> PreSplitter::create(std::span<const std::string> patterns) {
     if (patterns.empty()) {
         return fail(ErrorCode::InvalidArgument, "pre-split: no pattern");
     }
-    // The splitter frees the patterns that compiled so far, also when a later one fails.
-    PreSplitter splitter(std::vector<pcre2_code*>{});
+    std::vector<SplitRule> rules;
+    rules.reserve(patterns.size());
     for (const auto& pattern : patterns) {
+        rules.push_back({pattern, SplitBehavior::Isolated});
+    }
+    return create(rules);
+}
+
+Result<PreSplitter> PreSplitter::create(std::span<const SplitRule> rules) {
+    if (rules.empty()) {
+        return fail(ErrorCode::InvalidArgument, "pre-split: no pattern");
+    }
+    // The splitter frees the patterns that compiled so far, also when a later one fails.
+    PreSplitter splitter({}, {});
+    for (const auto& rule : rules) {
         int error_code = 0;
         PCRE2_SIZE error_offset = 0;
         // UTF: the pattern and the subject are UTF-8. UCP: \s, \w, \d and the POSIX classes
         // use Unicode properties, as Hugging Face's regex engine does.
         pcre2_code* code =
-            pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern.data()), pattern.size(),
+            pcre2_compile(reinterpret_cast<PCRE2_SPTR>(rule.pattern.data()), rule.pattern.size(),
                           PCRE2_UTF | PCRE2_UCP, &error_code, &error_offset, nullptr);
         if (code == nullptr) {
             return fail(ErrorCode::Format, "pre-split pattern, offset {}: {}", error_offset,
                         pcre2_message(error_code));
         }
         splitter.codes_.push_back(code);
+        splitter.behaviors_.push_back(rule.behavior);
         // Without the JIT, pcre2_match still works, through the interpreter, about five times
         // slower. The JIT fails when PCRE2 was built without it (PCRE2_SUPPORT_JIT in
         // cmake/dependencies.cmake), or when macOS refuses memory that is both writable and
@@ -132,6 +159,10 @@ Result<PreSplitter> PreSplitter::create(std::span<const std::string> patterns) {
     return splitter;
 }
 
+PreSplitter PreSplitter::passthrough() {
+    return PreSplitter({}, {});
+}
+
 bool PreSplitter::jit() const {
     for (const auto* code : codes_) {
         if (!has_jit(code)) {
@@ -141,15 +172,19 @@ bool PreSplitter::jit() const {
     return !codes_.empty();
 }
 
-PreSplitter::PreSplitter(PreSplitter&& other) noexcept : codes_(std::move(other.codes_)) {
+PreSplitter::PreSplitter(PreSplitter&& other) noexcept
+    : codes_(std::move(other.codes_)), behaviors_(std::move(other.behaviors_)) {
     other.codes_.clear();
+    other.behaviors_.clear();
 }
 
 PreSplitter& PreSplitter::operator=(PreSplitter&& other) noexcept {
     if (this != &other) {
         free_codes();
         codes_ = std::move(other.codes_);
+        behaviors_ = std::move(other.behaviors_);
         other.codes_.clear();
+        other.behaviors_.clear();
     }
     return *this;
 }
@@ -163,10 +198,17 @@ void PreSplitter::free_codes() {
         pcre2_code_free(code);
     }
     codes_.clear();
+    behaviors_.clear();
 }
 
 Result<std::vector<std::string_view>> PreSplitter::split(std::string_view text) const {
     std::vector<std::string_view> pieces;
+    if (codes_.empty()) {
+        if (!text.empty()) {
+            pieces.push_back(text);
+        }
+        return pieces;
+    }
     std::vector<std::string_view> next;
     for (std::size_t i = 0; i < codes_.size(); ++i) {
         // Match data holds the match positions. One per call keeps split() safe to call from
@@ -175,14 +217,17 @@ Result<std::vector<std::string_view>> PreSplitter::split(std::string_view text) 
         if (i == 0) {
             // The first pattern checks that the text is valid UTF-8. Its pieces start and end
             // at whole characters, so the later patterns skip the check.
-            if (auto status = split_with(codes_[i], match.get(), text, false, pieces); !status) {
+            if (auto status =
+                    split_with(codes_[i], behaviors_[i], match.get(), text, false, pieces);
+                !status) {
                 return forward_error(status);
             }
             continue;
         }
         next.clear();
         for (const auto piece : pieces) {
-            if (auto status = split_with(codes_[i], match.get(), piece, true, next); !status) {
+            if (auto status = split_with(codes_[i], behaviors_[i], match.get(), piece, true, next);
+                !status) {
                 return forward_error(status);
             }
         }

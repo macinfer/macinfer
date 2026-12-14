@@ -57,6 +57,7 @@ public:
 private:
     const BpeTokenizer* tokenizer_;
     bool skip_special_;
+    bool started_ = false;
     Utf8Stream stream_;
 };
 

@@ -24,6 +24,8 @@
 #include "experts/repack.hpp"
 #include "model/deepseek_v4/config.hpp"
 #include "model/deepseek_v4/weights.hpp"
+#include "model/gemma4/config.hpp"
+#include "model/gemma4/weights.hpp"
 #include "model/glm5_next/config.hpp"
 #include "model/glm5_next/weights.hpp"
 #include "model/gpt_oss/config.hpp"
@@ -100,6 +102,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         spec = glm5_next::repack_spec(*config);
+    } else if (model_type == "gemma4") {
+        auto config = gemma4::Gemma4Config::parse(*text);
+        if (!config) {
+            std::println(stderr, "error: {}", config.error().describe());
+            return 1;
+        }
+        spec = gemma4::repack_spec(*config);
     } else if (model_type == "inkling2_loop") {
         auto config = inkling2::Inkling2Config::parse(*text);
         if (!config) {

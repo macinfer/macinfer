@@ -13,7 +13,7 @@ namespace {
 // The sizes are those of the files that pull downloads at the pinned commit. The repack sizes
 // are those of README.md, or of the repack of the pinned commit. Both are for the listing of
 // `macinfer pull` only: the space check adds the real sizes from the Hub.
-constexpr std::array<CatalogModel, 5> kCatalog = {{
+constexpr std::array<CatalogModel, 6> kCatalog = {{
     {.id = "gpt-oss-20b",
      .repo = "openai/gpt-oss-20b",
      .commit = "6cee5e81ee83917806bbde320786a8fb61efebee",
@@ -45,6 +45,12 @@ constexpr std::array<CatalogModel, 5> kCatalog = {{
      .family = ModelFamily::Glm5Next,
      .download_gb = 328.4,
      .repack_gb = 319.8},
+    {.id = "gemma-4-26b-a4b-it",
+     .repo = "google/gemma-4-26B-A4B-it",
+     .commit = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+     .family = ModelFamily::Gemma4,
+     .download_gb = 51.6,
+     .repack_gb = 50.5},
 }};
 
 std::string lowercase(std::string_view text) {

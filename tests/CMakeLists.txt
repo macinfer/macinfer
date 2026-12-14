@@ -39,6 +39,7 @@ add_executable(macinfer_tests
   tokenizer/qwen4_tokenizer_test.cpp
   tokenizer/qwen4_parser_test.cpp
   tokenizer/glm5_next_chat_test.cpp
+  tokenizer/gemma4_tokenizer_test.cpp
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp
@@ -52,6 +53,7 @@ add_executable(macinfer_tests
   server/qwen4_control_test.cpp
   server/qwen4_chat_completions_test.cpp
   server/glm5_next_format_test.cpp
+  server/gemma4_format_test.cpp
   server/responses_test.cpp
   server/inkling2_responses_test.cpp
   hub/hub_test.cpp
@@ -128,6 +130,12 @@ add_executable(macinfer_tests
   model/glm5_next_repack_test.cpp
   model/glm5_next_gpu_test.cpp
   model/glm5_next_real_layer_test.cpp
+  model/gemma4_config_test.cpp
+  model/gemma4_layer_test.cpp
+  model/gemma4_model_test.cpp
+  model/gemma4_repack_test.cpp
+  model/gemma4_gpu_test.cpp
+  model/gemma4_real_layer_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp
   end_to_end/deepseek_v4_chat_test.cpp
   end_to_end/inkling2_chat_test.cpp

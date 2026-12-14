@@ -125,18 +125,35 @@ Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
     double kept_total = total;
     if (config_.top_p < 1.0f) {
         // Most likely first. On equal weight the lower token ID comes first, so the order
-        // does not depend on the sort algorithm.
-        std::ranges::sort(scratch_, [](const auto& a, const auto& b) {
+        // does not depend on the sort algorithm. Most distributions reach top_p inside the
+        // first 256 tokens, so partial_sort avoids an O(V log V) full sort on 262k vocabs
+        // while staying bit-identical to a full sort when cumulative >= target.
+        const auto by_prob = [](const auto& a, const auto& b) {
             return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
+        };
         const double target = static_cast<double>(config_.top_p) * total;
+        const std::size_t fast_k = std::min<std::size_t>(scratch_.size(), 256);
+        std::ranges::partial_sort(scratch_, scratch_.begin() + static_cast<std::ptrdiff_t>(fast_k),
+                                  by_prob);
         double cumulative = 0.0;
         std::size_t keep = 0;
-        while (keep < scratch_.size()) {
+        while (keep < fast_k) {
             cumulative += scratch_[keep].first;
             keep += 1;
             if (cumulative >= target) {
                 break;
+            }
+        }
+        if (cumulative < target && fast_k < scratch_.size()) {
+            // Flat distribution needed more than fast_k tokens: sort the remaining tail.
+            std::ranges::sort(scratch_.begin() + static_cast<std::ptrdiff_t>(fast_k),
+                              scratch_.end(), by_prob);
+            while (keep < scratch_.size()) {
+                cumulative += scratch_[keep].first;
+                keep += 1;
+                if (cumulative >= target) {
+                    break;
+                }
             }
         }
         scratch_.resize(keep);

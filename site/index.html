@@ -91,6 +91,7 @@
       <div class="seg-tabs" role="tablist" aria-label="Quick start model">
         <button class="seg-btn active" role="tab" aria-selected="true" data-qs="qwen">Qwen4-35B-A3B</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="inkling">Inkling-2-Mini</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-qs="gemma4">Gemma 4 26B-A4B</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gptoss">gpt-oss-20b</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="deepseek">DeepSeek-V4-Flash</button>
       </div>
@@ -183,7 +184,7 @@ curl http://127.0.0.1:8740/v1/messages \
             </tr>
             <tr>
               <td>Busy Mac under memory pressure</td>
-              <td>Memory watch returns 1.1 to 1.4 GB cache blocks to macOS</td>
+              <td>Memory watch returns 512 MiB to 1.4 GB cache blocks to macOS</td>
             </tr>
             <tr>
               <td>Agent workflow integration</td>
@@ -241,6 +242,7 @@ curl http://127.0.0.1:8740/v1/messages \
               <button type="button" class="pill active" data-model="deepseek-v4" aria-checked="true">DeepSeek-V4-Flash (156 GB)</button>
               <button type="button" class="pill" data-model="inkling-2-mini" aria-checked="false">Inkling-2-Mini (18.9 GB)</button>
               <button type="button" class="pill" data-model="qwen4-35b-a3b" aria-checked="false">Qwen4-35B-A3B (58.5 GB)</button>
+              <button type="button" class="pill" data-model="gemma-4-26b-a4b" aria-checked="false">Gemma 4 26B-A4B (50.5 GB)</button>
               <button type="button" class="pill" data-model="gpt-oss-20b" aria-checked="false">gpt-oss-20b (13.8 GB)</button>
             </div>
           </div>
@@ -293,7 +295,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="models">
       <div class="section-head">
         <h2>Supported models</h2>
-        <p>Four open-weight MoE families running official checkpoints with text generation</p>
+        <p>Six open-weight MoE families running official checkpoints with text generation</p>
       </div>
 
       <div class="table-wrap">
@@ -340,6 +342,14 @@ curl http://127.0.0.1:8740/v1/messages \
               <td class="mono">156.0 GB</td>
               <td class="mono">7.7 tok/s<span class="cell-sub">10.0 with cache bonus</span></td>
               <td class="mono">197 tok/s<span class="cell-sub">10.4 s / 2K tokens</span></td>
+            </tr>
+            <tr>
+              <td class="col-model"><code>google/gemma-4-26B-A4B-it</code></td>
+              <td class="mono">25.2B / 3.8B</td>
+              <td>BF16</td>
+              <td class="mono">50.5 GB</td>
+              <td class="mono">9.2 to 13.4 tok/s<span class="cell-sub">2.3K ctx / coding</span></td>
+              <td class="mono">28 to 31 tok/s<span class="cell-sub">3.3 to 5.9 s / turn</span></td>
             </tr>
           </tbody>
         </table>

@@ -6,6 +6,7 @@
 
 #include "core/file_io.hpp"
 #include "model/deepseek_v4/config.hpp"
+#include "model/gemma4/config.hpp"
 #include "model/glm5_next/config.hpp"
 #include "model/gpt_oss/config.hpp"
 #include "model/inkling2/config.hpp"
@@ -47,6 +48,9 @@ ModelFamily model_family_from_config(std::string_view config_json) {
     if (type == "glm5_next") {
         return ModelFamily::Glm5Next;
     }
+    if (type == "gemma4") {
+        return ModelFamily::Gemma4;
+    }
     return ModelFamily::Unknown;
 }
 
@@ -62,6 +66,8 @@ std::optional<std::string_view> family_id(ModelFamily family) {
         return "qwen4";
     case ModelFamily::Glm5Next:
         return "glm5-next";
+    case ModelFamily::Gemma4:
+        return "gemma4";
     case ModelFamily::Unknown:
         break;
     }
@@ -88,6 +94,8 @@ std::optional<std::int64_t> model_max_context(const std::filesystem::path& dir) 
         return positions(qwen4::Qwen4Config::load(path));
     case ModelFamily::Glm5Next:
         return positions(glm5_next::Glm5NextConfig::load(path));
+    case ModelFamily::Gemma4:
+        return positions(gemma4::Gemma4Config::load(path));
     case ModelFamily::Unknown:
         break;
     }

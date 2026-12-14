@@ -63,47 +63,44 @@ MacInfer runs six open model families today. Each model needs about twice its si
 
 More families have [tracking issues](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel). Read the [user guide](docs/usage.md) for exact sizes, weight formats, and speeds.
 
-## Use MacInfer from other apps
+## Use MacInfer with coding agents
 
-`macinfer serve` starts a local server that speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs. Apps on your Mac can then use the local model in place of a cloud model.
+`macinfer serve` starts a local server on `http://127.0.0.1:8740`. It speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs.
 
-The server can ask apps for an API key. The key is a password that you choose. MacInfer does not create it, and no account or service gives it to you. To make a random key in a file that only your user can read, and to start the server with it:
+1. Start the server with a model folder:
 
-```bash
-openssl rand -hex 32 > ~/.macinfer-key
-chmod 600 ~/.macinfer-key
-macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8 --api-key-file ~/.macinfer-key
-```
+   ```bash
+   macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8
+   ```
 
-Give the same key to your app. If you start the server without `--api-key-file`, it accepts any key. The server listens only on `127.0.0.1`, so other computers cannot connect to it.
+   The model id is the folder name, such as `qwen4-35b-a3b-fp8` or `inkling-2-mini`. Without `--api-key-file`, the server accepts any API key, such as `macinfer`. Only this Mac can connect to it.
 
-While the server runs, send it a request from a second Terminal window. The model id is the name of the model folder, and the key goes in the `x-api-key` header:
+2. Connect your coding agent. To start Claude Code in a second Terminal window, run:
 
-```bash
-curl http://127.0.0.1:8740/v1/messages \
-  -H "content-type: application/json" \
-  -H "x-api-key: $(head -n 1 ~/.macinfer-key)" \
-  -d '{
-    "model": "qwen4-35b-a3b-fp8",
-    "max_tokens": 1024,
-    "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
-  }'
-```
+   ```bash
+   export ANTHROPIC_BASE_URL=http://127.0.0.1:8740
+   export ANTHROPIC_API_KEY=macinfer
+   export ANTHROPIC_MODEL=qwen4-35b-a3b-fp8
+   export ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4-35b-a3b-fp8
+   export ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4-35b-a3b-fp8
+   export ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b-fp8
+   claude
+   ```
 
-Apps that speak the OpenAI API use the base URL `http://127.0.0.1:8740/v1` and send the key as a Bearer token:
+3. For another coding agent, use its base URL and configuration file from the table below. Follow each link for the full configuration snippet:
 
-```bash
-curl http://127.0.0.1:8740/v1/chat/completions \
-  -H "content-type: application/json" \
-  -H "authorization: Bearer $(head -n 1 ~/.macinfer-key)" \
-  -d '{
-    "model": "qwen4-35b-a3b-fp8",
-    "max_completion_tokens": 1024,
-    "messages": [{"role": "user", "content": "Explain hash tables in three sentences."}]
-  }'
-```
+| Coding agent | Status | Base URL | Configuration |
+| --- | --- | --- | --- |
+| [Claude Code](docs/coding-agents.md#claude-code-tested) | Tested | `http://127.0.0.1:8740` | Shell variables (`ANTHROPIC_*`) |
+| [Codex](docs/coding-agents.md#codex-tested) | Tested | `http://127.0.0.1:8740/v1` | `~/.codex/config.toml` |
+| [fx](docs/coding-agents.md#fx-tested) | Tested | `http://127.0.0.1:8740/v1` | `~/.fx/settings.json` |
+| [Pi](docs/coding-agents.md#pi-tested) | Tested | `http://127.0.0.1:8740` | `~/.pi/agent/models.json` |
+| [OpenCode](docs/coding-agents.md#opencode-tested) | Tested | `http://127.0.0.1:8740/v1` | `opencode.json` |
+| [DeepSeek Harness](docs/coding-agents.md#deepseek-harness-desktop-app-tested) | Tested | `http://127.0.0.1:8740` | `cordis.patch.yml` |
+| [Kilo Code](docs/coding-agents.md#kilo-code) | Documented | `http://127.0.0.1:8740/v1` | `kilo.json` |
+| [Zed](docs/coding-agents.md#zed) | Documented | `http://127.0.0.1:8740` | Zed `settings.json` |
 
-Read [docs/coding-agents.md](docs/coding-agents.md) for the setup of each coding agent, and the [user guide](docs/usage.md#local-api-server) for the details of the API.
+Read [docs/coding-agents.md](docs/coding-agents.md) for copy-paste configuration files, and read the [user guide](docs/usage.md#local-api-server) for API keys and direct `curl` examples.
 
 ## Contribute
 

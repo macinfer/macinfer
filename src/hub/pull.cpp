@@ -19,6 +19,7 @@
 #include "hub/digest.hpp"
 #include "hub/http.hpp"
 #include "hub/model_store.hpp"
+#include "model/gemma4/config.hpp"
 #include "model/glm5_next/config.hpp"
 #include "model/qwen4/config.hpp"
 
@@ -565,7 +566,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                 : std::string("none");
         return fail(ErrorCode::Unsupported,
                     "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4, "
-                    "inkling2_loop, qwen4_moe and glm5_next.",
+                    "inkling2_loop, qwen4_moe, glm5_next and gemma4.",
                     ref.repo, type);
     }
     // MacInfer runs Qwen 4 from its FP8 release: the repack copies the FP8 experts and n-gram
@@ -600,6 +601,15 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                         "its FP8 release, which `macinfer pull` knows as glm-5.3-flash "
                         "(zai-org/GLM-5.3-Flash), and never quantizes weights itself.",
                         ref.repo);
+        }
+    }
+
+    if (family == ModelFamily::Gemma4) {
+        auto gemma = gemma4::Gemma4Config::parse(*config);
+        if (!gemma) {
+            return fail(ErrorCode::Unsupported,
+                        "{} is a Gemma 4 model that MacInfer cannot run: {}", ref.repo,
+                        gemma.error().message);
         }
     }
 

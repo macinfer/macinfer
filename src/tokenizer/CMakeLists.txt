@@ -16,4 +16,6 @@ target_sources(macinfer_engine PRIVATE
   qwen4_parser.cpp
   glm5_next_chat.cpp
   glm5_next_parser.cpp
+  gemma4_chat.cpp
+  gemma4_parser.cpp
 )

@@ -104,6 +104,35 @@ TEST(Sampler, TopPDropsTheUnlikelyTail) {
     }
 }
 
+TEST(Sampler, TopPPartialSortAndFallbackMatchExactNucleus) {
+    // Peaked 2048-token vocab: top 3 tokens hold >99% mass (exercises fast partial_sort path).
+    std::vector<float> peaked(2048, -20.0f);
+    peaked[500] = 2.0f;
+    peaked[1000] = 1.0f;
+    peaked[1500] = 0.0f;
+    Sampler peaked_sampler({.temperature = 1.0f, .top_p = 0.9f, .seed = 19});
+    for (int i = 0; i < 500; ++i) {
+        const auto id = peaked_sampler.sample(peaked);
+        ASSERT_TRUE(id);
+        EXPECT_TRUE(*id == 500 || *id == 1000 || *id == 1500) << "unexpected id " << *id;
+    }
+
+    // Uniform 1024-token vocab with top_p = 0.5 needs 512 tokens (>256, exercises tail sort).
+    // Equal weights break ties by lower token ID, so only IDs [0, 512) are in the nucleus.
+    const std::vector<float> uniform(1024, 0.0f);
+    Sampler flat_sampler({.temperature = 1.0f, .top_p = 0.5f, .seed = 23});
+    bool saw_over_256 = false;
+    for (int i = 0; i < 1000; ++i) {
+        const auto id = flat_sampler.sample(uniform);
+        ASSERT_TRUE(id);
+        EXPECT_LT(*id, 512);
+        if (*id >= 256) {
+            saw_over_256 = true;
+        }
+    }
+    EXPECT_TRUE(saw_over_256);
+}
+
 TEST(Sampler, RejectsBadInput) {
     Sampler sampler({.temperature = 1.0f});
     EXPECT_FALSE(sampler.sample(std::vector<float>{}));

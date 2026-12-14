@@ -53,6 +53,16 @@ const MODELS = {
     commands: "chat / serve",
     defaultCmd: "macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8"
   },
+  "gemma-4-26b-a4b": {
+    name: "Gemma 4 26B-A4B",
+    fixedGb: 4.79,
+    stateGb: 0.5,
+    expertsGb: 45.68,
+    repackGb: 50.5,
+    marginGb: 2.0,
+    commands: "chat / serve",
+    defaultCmd: "macinfer chat ~/.macinfer/models/gemma-4-26b-a4b-it"
+  },
   "gpt-oss-20b": {
     name: "gpt-oss-20b",
     fixedGb: 3.60,
@@ -111,7 +121,9 @@ const BENCHMARKS = {
           { name: "Qwen4-35B-A3B (10 GB cache)", val: "32.0 tok/s", pct: 47.9, cls: "" },
           { name: "Qwen4-35B-A3B (6 GB cache, cache bonus 0.32, 2.4K prompt)", val: "25.2 tok/s", pct: 37.7, cls: "" },
           { name: "Qwen4-35B-A3B (6 GB cache, exact router, 2.4K prompt)", val: "21.5 tok/s", pct: 32.2, cls: "" },
+          { name: "Gemma 4 26B-A4B (auto cache, warmed coding turn)", val: "13.4 tok/s", pct: 20.1, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, cache bonus 0.32)", val: "10.0 tok/s", pct: 15.0, cls: "" },
+          { name: "Gemma 4 26B-A4B (auto cache, 2.3K context, split-KV)", val: "9.2 tok/s", pct: 13.8, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, exact router)", val: "7.7 tok/s", pct: 11.5, cls: "" }
         ]
       },
@@ -181,6 +193,23 @@ const QUICKSTART = {
       title: "3. Start a chat",
       desc: "Keep conversation state across turns in the terminal",
       cmd: "macinfer chat ~/.macinfer/models/inkling-2-mini"
+    }
+  ],
+  gemma4: [
+    {
+      title: "1. Install MacInfer",
+      desc: "Install macinfer and macinfer-repack with Homebrew",
+      cmd: "brew install macinfer/tap/macinfer"
+    },
+    {
+      title: "2. Download Gemma 4 26B-A4B (51.6 GB)",
+      desc: "Pull downloads the official BF16 checkpoint from Hugging Face, checks every file, drops the vision tower, and repacks 50.5 GB of text weights.",
+      cmd: "macinfer pull gemma-4-26b-a4b-it"
+    },
+    {
+      title: "3. Start a chat",
+      desc: "Uses split-KV attention, automatic cache sizing, and dynamic memory watch. Pass --effort high for thinking mode.",
+      cmd: "macinfer chat ~/.macinfer/models/gemma-4-26b-a4b-it"
     }
   ],
   gptoss: [

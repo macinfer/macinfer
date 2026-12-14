@@ -27,11 +27,27 @@ struct pcre2_real_code_8;
 
 namespace macinfer::tokenizer {
 
+// How a Split step places each match relative to surrounding text, matching Hugging Face
+// tokenizers.
+enum class SplitBehavior {
+    Isolated,
+    MergedWithPrevious,
+    MergedWithNext,
+};
+
+struct SplitRule {
+    std::string pattern;
+    SplitBehavior behavior = SplitBehavior::Isolated;
+};
+
 class PreSplitter {
 public:
     static Result<PreSplitter> create(std::string_view pattern);
     // Several patterns that run in this order. Each one cuts every piece of the one before.
     static Result<PreSplitter> create(std::span<const std::string> patterns);
+    static Result<PreSplitter> create(std::span<const SplitRule> rules);
+    // A splitter with no patterns that returns the input as one piece.
+    static PreSplitter passthrough();
 
     PreSplitter(PreSplitter&& other) noexcept;
     PreSplitter& operator=(PreSplitter&& other) noexcept;
@@ -39,9 +55,7 @@ public:
     PreSplitter& operator=(const PreSplitter&) = delete;
     ~PreSplitter();
 
-    // Cuts text into consecutive pieces that cover all of it. A match is one piece, and
-    // text between two matches is also one piece. Hugging Face calls this the "Isolated"
-    // behavior. The text must be valid UTF-8.
+    // Cuts text into consecutive pieces that cover all of it. The text must be valid UTF-8.
     Result<std::vector<std::string_view>> split(std::string_view text) const;
 
     // True when every pattern runs as JIT machine code. False means that some run in the
@@ -50,10 +64,12 @@ public:
     std::size_t pattern_count() const { return codes_.size(); }
 
 private:
-    explicit PreSplitter(std::vector<pcre2_real_code_8*> codes) : codes_(std::move(codes)) {}
+    PreSplitter(std::vector<pcre2_real_code_8*> codes, std::vector<SplitBehavior> behaviors)
+        : codes_(std::move(codes)), behaviors_(std::move(behaviors)) {}
     void free_codes();
 
     std::vector<pcre2_real_code_8*> codes_;
+    std::vector<SplitBehavior> behaviors_;
 };
 
 } // namespace macinfer::tokenizer

@@ -10,7 +10,7 @@ MacInfer runs large open-weight MoE models on standard Apple silicon Macs with 1
 
 Goals:
 
-- Run official 4-bit and 8-bit MoE releases without re-quantization (MXFP4, NVFP4, MXFP8, FP8 with block scales, and BF16).
+- Run official 4-bit, 8-bit, and BF16 MoE releases without re-quantization (MXFP4, NVFP4, MXFP8, FP8 with block scales, and BF16).
 - Stream cold experts from the internal NVMe SSD and overlap SSD reads with GPU math.
 - Support every Apple silicon Mac from the M2 family onward (see [ADR-081](adr/ADR-081-supported-macs-m2-and-later.md)). Keep the default arm64 build target and guard features newer than the M2 behind runtime feature tests.
 - Before you optimize kernels, match the reference implementation of each supported model. Compare teacher-forced logits (raw next-token scores on fixed inputs) and greedy decoding (always the highest-scoring token).
@@ -39,11 +39,11 @@ MacInfer compiles into one static library, `macinfer_engine`, linked by `macinfe
 - `src/cpu/`: NEON and Accelerate CPU math used as the bit-exact reference before GPU kernels land.
 - `src/kernels/`: Metal Shading Language kernels compiled into one `engine.metallib` library.
 - `src/experts/`: repacked expert file format, expert table, cache eviction policy, Metal buffer slot pool, multi-threaded SSD reader, prefetch scheduler, routing traces, and the memory watch.
-- `src/model/`: shared KV cache, fixed-weight loader, model family detector (`family.hpp`), and one subfolder per model family (`gpt_oss/`, `deepseek_v4/`, `inkling2/`).
+- `src/model/`: shared KV cache, fixed-weight loader, model family detector (`family.hpp`), and one subfolder per model family (`gpt_oss/`, `deepseek_v4/`, `inkling2/`, `qwen4/`, `glm5_next/`, `gemma4/`).
 - `src/tokenizer/`: PCRE2 JIT pre-split, flat-table byte-level BPE, streaming UTF-8 decoder, model chat formats, and output parsers for reasoning and tool calls.
 - `src/sampler/`: greedy, temperature, and top-p sampling.
 - `src/generate/`: token loop, single-prompt session, multi-turn conversation state, prefix checkpoints, and SSD conversation slots.
-- `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the OpenAI Chat Completions API (`POST /v1/chat/completions`), the OpenAI Responses API (`POST /v1/responses`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). All three APIs share the prompt tokens, the answer memory and the engine. One server in `src/server/shared/` runs every model family. Each family gives its chat format and its output parser in `src/server/deepseek_v4/`, `src/server/inkling2/` or `src/server/qwen4/`. See [ADR-062](adr/ADR-062-macinfer-serve.md), [ADR-077](adr/ADR-077-inkling-2-mini-serve.md), [ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md), [ADR-093](adr/ADR-093-shared-code-for-new-families.md) and [ADR-095](adr/ADR-095-one-server-for-every-family.md).
+- `src/server/`: the local HTTP server (`macinfer serve`). It serves the Anthropic Messages API (`POST /v1/messages`), the OpenAI Chat Completions API (`POST /v1/chat/completions`), the OpenAI Responses API (`POST /v1/responses`), the model list (`GET /v1/models`), and the control API (`/macinfer/v1/`). All three APIs share the prompt tokens, the answer memory and the engine. One server in `src/server/shared/` runs every model family. Each family gives its chat format and its output parser in `src/server/deepseek_v4/`, `src/server/inkling2/`, `src/server/qwen4/`, `src/server/glm5_next/`, or `src/server/gemma4/`. See [ADR-062](adr/ADR-062-macinfer-serve.md), [ADR-077](adr/ADR-077-inkling-2-mini-serve.md), [ADR-089](adr/ADR-089-serve-openai-chat-completions.md), [ADR-090](adr/ADR-090-serve-openai-responses.md), [ADR-093](adr/ADR-093-shared-code-for-new-families.md), [ADR-095](adr/ADR-095-one-server-for-every-family.md), and [ADR-101](adr/ADR-101-gemma-4-serve.md).
 - `src/hub/`: model downloads for `macinfer pull`. It holds the Hugging Face Hub API, checksums, resumable downloads, and the catalog of short model names ([ADR-087](adr/ADR-087-macinfer-pull.md)). It also gives the size, the state and the removal of model folders for `macinfer models` and `macinfer rm` ([ADR-088](adr/ADR-088-model-folders-on-the-ssd.md)).
 - `src/profile/`: per-token profile row types and `macinfer profile-report`.
 - `src/cli/`: the `macinfer` command-line interface.
@@ -76,6 +76,8 @@ All GPU kernels live in `src/kernels/` and compile through `src/kernels/engine.m
 - DeepSeek-V4 kernels: `v4_linear.h`, `v4_ops.h`, `v4_attention.h`, `v4_matmul.h`, `v4_prompt.h`.
 - Inkling-2-Mini kernels: `inkling2_ops.h`, `inkling2_attention.h`, `inkling2_attention_tiled.h`, `inkling2_attention_split.h`, `inkling2_experts.h`, `inkling2_matmul.h`, `inkling2_prompt.h`.
 - Qwen 4 decode kernels (milestone 11, in progress): `qwen4_ops.h` (BF16 and FP8 products, norms, the gated residual, RoPE, the router, the n-gram gate, convolution steps), `qwen4_deltanet.h` (the Gated DeltaNet step), `qwen4_attention.h` (the indexer, its top-k and the sparse attention).
+- GLM-5.3-Flash kernels: `glm5_next_params.h`, `glm5_next_common.h`, `glm5_next_ops.h`, `glm5_next_kda.h`, `glm5_next_dsa.h`.
+- Gemma 4 kernels: `gemma4_params.h`, `gemma4_ops.h`, `gemma4_attention.h`.
 
 Decode uses custom matrix-vector kernels (bound by memory bandwidth) that decode MXFP4, NVFP4, MXFP8, and FP8 weights in registers without constant lookup tables ([ADR-022](adr/ADR-022-mxfp4-decode-without-a-table.md)). Prompt passes group tokens by selected expert ([ADR-030](adr/ADR-030-prefill-expert-groups.md)). They run tiled matrix multiplications and tiled attention on Metal 4 TensorOps (`matmul2d`, Apple GPU matrix units, see [ADR-028](adr/ADR-028-tensorops-matmul.md), [ADR-036](adr/ADR-036-tiled-prompt-attention.md), and [ADR-075](adr/ADR-075-inkling-2-mini-attention-on-the-matrix-units.md)).
 
@@ -83,13 +85,16 @@ When all experts fit in RAM for gpt-oss, the GPU builds expert tables itself. It
 
 ## Models and weight formats
 
-MacInfer currently supports three MoE model families. Each model family runs text generation only. Vision towers (image encoders) and speculative drafters (`mtp.*`, modules that draft extra tokens ahead) stay out of the repack ([ADR-041](adr/ADR-041-speculative-decoding-later.md), [ADR-046](adr/ADR-046-v4-expert-repack.md), [ADR-066](adr/ADR-066-inkling-2-mini-formats-and-reference.md)).
+MacInfer currently supports six MoE model families. Each model family runs text generation only. Vision towers (image encoders) and speculative drafters (`mtp.*`, modules that draft extra tokens ahead) stay out of the repack ([ADR-041](adr/ADR-041-speculative-decoding-later.md), [ADR-046](adr/ADR-046-v4-expert-repack.md), [ADR-066](adr/ADR-066-inkling-2-mini-formats-and-reference.md), [ADR-096](adr/ADR-096-glm5-3-flash-architecture-and-gpu.md), [ADR-100](adr/ADR-100-gemma-4-repack-and-metal-runner.md)).
 
 | Model family | Checkpoint | Total / active params | Layers and experts | Official weight formats | Repack size |
 | --- | --- | --- | --- | --- | --- |
 | `gpt-oss` | `openai/gpt-oss-20b` | 20B / 3.6B | 24 layers, 32 routed (4 active) | Experts MXFP4, dense weights BF16 | 13.8 GB (3.6 GB fixed + 10.2 GB experts) |
 | `deepseek-v4` | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | 43 layers, 256 routed (6 active) + 1 shared | Experts FP4 E2M1 + E8M0, attention and shared FP8 E4M3 (128x128), embed and head BF16 | 156.0 GB (8.85 GB fixed + 147.17 GB experts) |
 | `inkling-2-mini` | `thinkingmachines/Inkling-2-Mini` | 26.4B / 3.4B | 24 layers (layers 6 to 17 loop 3 times), 128 routed (8 active) | Layers 0 to 19 experts NVFP4, layers 20 to 23 experts MXFP8, dense BF16 | 18.9 GB (3.22 GB fixed + 15.70 GB experts) |
+| `qwen4` | `Qwen/Qwen4-35B-A3B-FP8` | 35B / 3B | 40 layers, 128 routed (8 active) + 1 shared | FP8 E4M3 (128x128), dense BF16 | 58.5 GB |
+| `glm5-next` | `zai-org/GLM-5.3-Flash` | 320B / 18B | 45 layers (3 dense + 42 MoE), 288 routed (8 active) + 1 shared | FP8 E4M3 (128x128), dense BF16 | 319.8 GB (15.23 GB fixed + 304.48 GB experts) |
+| `gemma4` | `google/gemma-4-26B-A4B-it` | 25.2B / 3.8B | 30 layers (25 sliding window 1,024 + 5 global), 128 routed (8 active) + 1 dense | BF16 text weights (356 vision tensors dropped) | 50.5 GB (4.79 GB fixed + 45.68 GB experts) |
 
 ## Model downloads
 
@@ -183,3 +188,5 @@ Each item below records a measured result or architectural decision from real ha
 - `macinfer serve` answers the OpenAI Responses API too, so Codex can use a local model. The reasoning item carries the model's reasoning in `encrypted_content`, so Codex sends it back. On the M5 Pro with Inkling-2-Mini, Codex 0.174.0 fixed and ran a Python file in 31.7 s. Its second and third turns read only 95 and 48 of about 12,000 prompt tokens ([ADR-090](adr/ADR-090-serve-openai-responses.md)).
 - One server runs DeepSeek-V4, Inkling-2-Mini and Qwen 4, each through its own chat format, so Codex can use Qwen 4 too. On the M5 Pro, the old and new servers gave the same answers at the same speed: 26.2 to 27.5 tokens/s for Inkling-2-Mini, and 5.9 to 7.1 tokens/s for DeepSeek-V4 with the exact router. Codex 0.174.0 fixed and ran a Python file with Qwen 4 in 65 s ([ADR-095](adr/ADR-095-one-server-for-every-family.md)).
 - `macinfer serve` takes `tool_choice: "required"` with one function tool, and the `tool_choice` of the Messages API, so the safety reviewer of fx gets its decision as a call. On the M5 Pro with Qwen 4, fx 0.0.20 ran a command after its reviewer cleared it in 11.5 s, and the turn with the tool result reused 6,261 of 6,293 prompt tokens ([ADR-089](adr/ADR-089-serve-openai-chat-completions.md#amended-on-2026-12-13-tool_choice-required-with-one-tool), [docs/coding-agents.md](coding-agents.md#fx-tested)).
+- Gemma 4 26B-A4B matches Hugging Face `tokenizers` on 10,000 of 10,000 strings in 38 ms and matches `transformers` v5.24.1 on real sliding and global layers (cosine similarity 1.0, max row error `4.83e-6`, exact router picks). Its text-only BF16 repack drops 356 vision tensors and writes 45.68 GB of experts plus 4.79 GB of fixed weights verified byte for byte in 56.3 s ([ADR-099](adr/ADR-099-gemma-4-26b-a4b-target-and-reference.md), [ADR-100](adr/ADR-100-gemma-4-repack-and-metal-runner.md)).
+- On the M5 Pro (24 GB), Gemma 4 26B-A4B uses encode-ahead, keep-awake pings, vectorized split-KV decode attention, parallel ranked down projection, and 512 MiB shrinkable cache blocks with `experts::CacheWatch` ([ADR-101](adr/ADR-101-gemma-4-serve.md), [ADR-102](adr/ADR-102-gemma-4-split-attention-and-memory-watch.md)). On a two-turn C++23 chat reaching 2,315 positions, Turn 1 reached 13.4 tokens/s (up from 7.2) and Turn 2 reached 9.2 tokens/s (up from 6.0). Wall time dropped from 5m 11s to 3m 19s, GPU busy dropped by 31% to 34.8 ms/token, and non-SSD GPU idle dropped 4.9x to 14.0 ms/token across 6 dynamic shrinks.

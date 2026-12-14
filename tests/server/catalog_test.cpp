@@ -15,6 +15,7 @@
 #include "server/anthropic.hpp"
 #include "server/catalog.hpp"
 #include "server/deepseek_v4/format.hpp"
+#include "server/gemma4/format.hpp"
 #include "server/glm5_next/format.hpp"
 #include "server/inkling2/format.hpp"
 #include "server/model_folders.hpp"
@@ -39,17 +40,19 @@ std::string thinking_request(std::string_view effort) {
 constexpr std::string_view kSilentRequest =
     R"({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "Hello"}]})";
 
-TEST(Catalog, ServesDeepseekV4Inkling2Qwen4AndGlm5Next) {
+TEST(Catalog, ServesDeepseekV4Inkling2Qwen4Glm5NextAndGemma4) {
     const auto families = served_families();
-    ASSERT_EQ(families.size(), 4u);
+    ASSERT_EQ(families.size(), 5u);
     EXPECT_EQ(families[0].id, "deepseek-v4");
     EXPECT_EQ(families[1].id, "inkling-2-mini");
     EXPECT_EQ(families[2].id, "qwen4");
     EXPECT_EQ(families[3].id, "glm5-next");
+    EXPECT_EQ(families[4].id, "gemma4");
     EXPECT_FALSE(families[0].default_thinking);
     EXPECT_TRUE(families[1].default_thinking);
     EXPECT_TRUE(families[2].default_thinking);
     EXPECT_TRUE(families[3].default_thinking);
+    EXPECT_FALSE(families[4].default_thinking);
     for (const ServedFamily& family : families) {
         EXPECT_EQ(family_id(family.family), family.id);
         EXPECT_EQ(served_family(family.family), &family);
@@ -129,6 +132,22 @@ TEST(Catalog, EffortsAreWhatEachServerAccepts) {
     auto glm5_silent = shared::parse_messages_request(kSilentRequest, *glm5_format);
     ASSERT_TRUE(glm5_silent);
     EXPECT_EQ(glm5_next::glm5_next_effort(*glm5_silent)->thinking, glm5.default_thinking);
+
+    const ServedFamily& gemma4 = *served_family(ModelFamily::Gemma4);
+    const auto g4_format = gemma4::gemma4_format();
+    for (const std::string_view effort : gemma4.efforts) {
+        auto request = shared::parse_messages_request(thinking_request(effort), *g4_format);
+        ASSERT_TRUE(request) << effort << ": " << request.error().message;
+        EXPECT_TRUE(g4_format->check(*request)) << effort;
+        EXPECT_EQ(gemma4::gemma4_effort(*request)->effort, effort);
+    }
+    auto g4_plain = shared::parse_messages_request(thinking_request(""), *g4_format);
+    ASSERT_TRUE(g4_plain);
+    EXPECT_EQ(gemma4::gemma4_effort(*g4_plain)->effort, gemma4.default_effort);
+    EXPECT_TRUE(gemma4::gemma4_effort(*g4_plain)->thinking);
+    auto g4_silent = shared::parse_messages_request(kSilentRequest, *g4_format);
+    ASSERT_TRUE(g4_silent);
+    EXPECT_EQ(gemma4::gemma4_effort(*g4_silent)->thinking, gemma4.default_thinking);
 }
 
 TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
@@ -136,7 +155,7 @@ TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
     EXPECT_TRUE(json["server_version"].is_string());
     EXPECT_EQ(json["control_api_version"], kControlApiVersion);
     EXPECT_EQ(json["active_family"], "inkling-2-mini");
-    ASSERT_EQ(json["supported_families"].size(), 4u);
+    ASSERT_EQ(json["supported_families"].size(), 5u);
     const auto& deepseek = json["supported_families"][0];
     EXPECT_EQ(deepseek["id"], "deepseek-v4");
     EXPECT_EQ(deepseek["serve"], true);
@@ -161,6 +180,12 @@ TEST(Catalog, TheCapabilitiesNameTheActiveFamily) {
     EXPECT_EQ(glm5["efforts"], nlohmann::ordered_json({"low", "high", "max"}));
     EXPECT_EQ(glm5["default_effort"], "max");
     EXPECT_EQ(glm5["default_context"], 65536);
+    const auto& gemma4 = json["supported_families"][4];
+    EXPECT_EQ(gemma4["id"], "gemma4");
+    EXPECT_EQ(gemma4["default_thinking"], false);
+    EXPECT_EQ(gemma4["efforts"], nlohmann::ordered_json({"high"}));
+    EXPECT_EQ(gemma4["default_effort"], "high");
+    EXPECT_EQ(gemma4["default_context"], 65536);
 }
 
 TEST(Catalog, FindsModelFoldersWithTheirFamilyAndRepack) {

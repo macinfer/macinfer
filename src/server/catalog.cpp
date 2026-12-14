@@ -24,8 +24,10 @@ constexpr std::array<std::string_view, 3> kQwen4Efforts = {"low", "high", "max"}
 
 // GLM-5.3-Flash supports low, high and max reasoning efforts (glm5_next_chat.hpp).
 constexpr std::array<std::string_view, 3> kGlm5NextEfforts = {"low", "high", "max"};
+// Gemma 4 toggles thinking on or off with no effort levels in chat_template.jinja.
+constexpr std::array<std::string_view, 1> kGemma4Efforts = {"high"};
 
-constexpr std::array<ServedFamily, 4> kServedFamilies = {{
+constexpr std::array<ServedFamily, 5> kServedFamilies = {{
     {.family = ModelFamily::DeepseekV4,
      .id = "deepseek-v4",
      .default_thinking = false,
@@ -54,6 +56,14 @@ constexpr std::array<ServedFamily, 4> kServedFamilies = {{
      .default_effort = "max",
      // Only 11 of its 45 layers are DSA with 512-dim latent KV cache: 65,536 positions take 1.48
      // GB.
+     .default_context = 65536},
+    {.family = ModelFamily::Gemma4,
+     .id = "gemma4",
+     .default_thinking = false,
+     .efforts = kGemma4Efforts,
+     .default_effort = "high",
+     // 25 sliding layers (window 1,024) plus 5 global k_eq_v layers in bfloat16: 65,536 positions
+     // take 0.89 GB.
      .default_context = 65536},
 }};
 

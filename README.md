@@ -8,6 +8,10 @@
   <a href="https://github.com/sponsors/JonathanBerhe"><img src="https://img.shields.io/badge/sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors" alt="Sponsor"></a>
 </p>
 
+<p align="center">
+  English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.ru.md">Русский</a>
+</p>
+
 MacInfer runs large open language models on your Mac. It needs no cloud service and no account, and your prompts stay on your computer.
 
 MacInfer is made for mixture-of-experts models. Such a model splits its knowledge into many small parts, called experts. For each token (a word or a part of a word), it uses only a few experts. MacInfer keeps the experts that the model uses most in RAM. If the model needs another expert, MacInfer reads it from the SSD. So your Mac can run a model that is much larger than its memory.

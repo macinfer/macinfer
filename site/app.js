@@ -3,6 +3,24 @@
 // Public GitHub repository URL.
 const REPO_URL = "https://github.com/macinfer/macinfer";
 
+const SUPPORTED_LANGS = [
+  "en",
+  "zh-CN",
+  "zh-TW",
+  "it",
+  "ja",
+  "ko",
+  "id",
+  "pt-BR",
+  "es",
+  "fr",
+  "de",
+  "ru"
+];
+
+const LANG_STORAGE_KEY = "macinfer-lang";
+window.MACINFER_I18N = window.MACINFER_I18N || {};
+
 // Real chip bandwidth figures from src/core/chip_specs.cpp (M2 and later).
 const CHIPS = {
   "m2": { name: "Apple M2", bw: 100 },
@@ -265,15 +283,256 @@ const QUICKSTART = {
   ]
 };
 
+const EN_DYNAMIC = {
+  "nav.close": "Close",
+  "ui.copy": "Copy",
+  "ui.copied": "Copied",
+  "calc.verdictLow": "Fixed weights ({fixed} GB) leave little RAM for experts on {ram} GB",
+  "calc.verdictFull": "Every expert fits in unified RAM on {ram} GB. Zero SSD reads after warm-up.",
+  "calc.verdictGptOss16":
+    "Pass --cache-gb 4 on 16 GB Macs to leave RAM for macOS and other apps while cold experts stream from SSD",
+  "calc.verdictStream":
+    "About {pct}% of experts stay hot in RAM while cold experts stream from SSD"
+};
+
+const enDefaults = {
+  metaDescription: "",
+  text: {},
+  html: {},
+  aria: {}
+};
+
+let currentLang = "en";
+let langLoadSeq = 0;
+let currentDemo = "chat";
+let currentBench = "models";
+let currentQs = "qwen";
+
+function resolveLang(candidate) {
+  if (!candidate || typeof candidate !== "string") {
+    return null;
+  }
+  const clean = candidate.trim().replace(/_/g, "-");
+  if (!clean) {
+    return null;
+  }
+  const lower = clean.toLowerCase();
+  const exact = SUPPORTED_LANGS.find((l) => l.toLowerCase() === lower);
+  if (exact) {
+    return exact;
+  }
+  if (lower.startsWith("zh-")) {
+    if (lower.includes("hant") || lower.includes("-tw") || lower.includes("-hk") || lower.includes("-mo")) {
+      return "zh-TW";
+    }
+    return "zh-CN";
+  }
+  if (lower === "zh") {
+    return "zh-CN";
+  }
+  if (lower === "pt" || lower.startsWith("pt-")) {
+    return "pt-BR";
+  }
+  const base = lower.split("-")[0];
+  const baseMatch = SUPPORTED_LANGS.find((l) => l.toLowerCase() === base);
+  return baseMatch || null;
+}
+
+function detectInitialLang() {
+  const params = new URLSearchParams(window.location.search);
+  const fromUrl = resolveLang(params.get("lang"));
+  if (fromUrl) {
+    return fromUrl;
+  }
+  try {
+    const fromStorage = resolveLang(window.localStorage.getItem(LANG_STORAGE_KEY));
+    if (fromStorage) {
+      return fromStorage;
+    }
+  } catch (_) {
+    // Ignore storage access errors in private browsing modes.
+  }
+  const navLangs = Array.isArray(navigator.languages) && navigator.languages.length
+    ? navigator.languages
+    : [navigator.language];
+  for (const tag of navLangs) {
+    const matched = resolveLang(tag);
+    if (matched) {
+      return matched;
+    }
+  }
+  return "en";
+}
+
+function captureEnglishDefaults() {
+  const descEl = document.querySelector('meta[name="description"]');
+  if (descEl) {
+    enDefaults.metaDescription = descEl.getAttribute("content") || "";
+  }
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n;
+    if (!(key in enDefaults.text)) {
+      enDefaults.text[key] = el.textContent;
+    }
+  });
+  document.querySelectorAll("[data-i18n-html]").forEach((el) => {
+    const key = el.dataset.i18nHtml;
+    if (!(key in enDefaults.html)) {
+      enDefaults.html[key] = el.innerHTML;
+    }
+  });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+    const key = el.dataset.i18nAria;
+    if (!(key in enDefaults.aria)) {
+      enDefaults.aria[key] = el.getAttribute("aria-label") || "";
+    }
+  });
+}
+
+function getLocaleDict() {
+  if (currentLang === "en") {
+    return null;
+  }
+  return window.MACINFER_I18N[currentLang] || null;
+}
+
+function t(key, vars) {
+  const dict = getLocaleDict();
+  let str =
+    (dict && dict.strings && Object.prototype.hasOwnProperty.call(dict.strings, key)
+      ? dict.strings[key]
+      : null) ||
+    EN_DYNAMIC[key] ||
+    enDefaults.text[key] ||
+    enDefaults.aria[key] ||
+    "";
+  if (vars) {
+    Object.keys(vars).forEach((name) => {
+      str = str.replace(new RegExp(`\\{${name}\\}`, "g"), String(vars[name]));
+    });
+  }
+  return str;
+}
+
+function loadLocaleScript(lang) {
+  if (lang === "en" || window.MACINFER_I18N[lang]) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = `i18n/${lang}.js`;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(`Failed to load locale ${lang}`));
+    document.head.appendChild(script);
+  });
+}
+
+async function applyLanguage(lang, opts = {}) {
+  const target = resolveLang(lang) || "en";
+  const seq = ++langLoadSeq;
+  try {
+    await loadLocaleScript(target);
+  } catch (_) {
+    if (seq !== langLoadSeq) {
+      return;
+    }
+    currentLang = "en";
+  }
+  if (seq !== langLoadSeq) {
+    return;
+  }
+
+  currentLang = target === "en" || window.MACINFER_I18N[target] ? target : "en";
+  const dict = getLocaleDict();
+  document.documentElement.lang = currentLang;
+
+  const descEl = document.querySelector('meta[name="description"]');
+  if (descEl) {
+    descEl.setAttribute("content", (dict && dict.metaDescription) || enDefaults.metaDescription);
+  }
+
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n;
+    const translated = dict && dict.strings && Object.prototype.hasOwnProperty.call(dict.strings, key)
+      ? dict.strings[key]
+      : enDefaults.text[key];
+    if (translated !== undefined) {
+      el.textContent = translated;
+    }
+  });
+
+  document.querySelectorAll("[data-i18n-html]").forEach((el) => {
+    const key = el.dataset.i18nHtml;
+    const translated = dict && dict.html && Object.prototype.hasOwnProperty.call(dict.html, key)
+      ? dict.html[key]
+      : enDefaults.html[key];
+    if (translated !== undefined) {
+      el.innerHTML = translated;
+    }
+  });
+
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => {
+    const key = el.dataset.i18nAria;
+    const translated = dict && dict.strings && Object.prototype.hasOwnProperty.call(dict.strings, key)
+      ? dict.strings[key]
+      : enDefaults.aria[key];
+    if (translated !== undefined) {
+      el.setAttribute("aria-label", translated);
+    }
+  });
+
+  const readmePath = currentLang === "en" ? "blob/main/README.md" : `blob/main/README.${currentLang}.md`;
+  document.querySelectorAll("a[data-readme-link]").forEach((link) => {
+    link.dataset.repoPath = readmePath;
+  });
+  wireRepoLinks();
+
+  const menuBtn = document.getElementById("menu-toggle");
+  const mobileNav = document.getElementById("mobile-nav");
+  if (menuBtn && mobileNav) {
+    menuBtn.textContent = mobileNav.hidden ? t("nav.menu") : t("nav.close");
+  }
+
+  const select = document.getElementById("lang-select");
+  if (select && select.value !== currentLang) {
+    select.value = currentLang;
+  }
+
+  updateCalculator();
+  renderBenchmarks(currentBench);
+  renderQuickStart(currentQs);
+
+  if (opts.persist) {
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, currentLang);
+    } catch (_) {
+      // Ignore storage access errors.
+    }
+  }
+  if (opts.updateUrl && window.history && typeof window.history.replaceState === "function") {
+    try {
+      const url = new URL(window.location.href);
+      if (currentLang === "en") {
+        url.searchParams.delete("lang");
+      } else {
+        url.searchParams.set("lang", currentLang);
+      }
+      window.history.replaceState(null, "", url.toString());
+    } catch (_) {
+      // Ignore URL update errors (for example on file://).
+    }
+  }
+}
+
 function copyText(text, button) {
   if (!navigator.clipboard) {
     return;
   }
   navigator.clipboard.writeText(text).then(() => {
-    const prev = button.textContent;
-    button.textContent = "Copied";
+    button.textContent = t("ui.copied");
     setTimeout(() => {
-      button.textContent = prev;
+      button.textContent = t("ui.copy");
     }, 1400);
   });
 }
@@ -286,7 +545,6 @@ function wireRepoLinks() {
   });
 }
 
-let currentDemo = "chat";
 function renderHeroDemo(key) {
   currentDemo = key;
   const demo = HERO_DEMOS[key];
@@ -321,19 +579,24 @@ function updateCalculator() {
 
   if (rawCache < 1.5) {
     headline.className = "verdict-text status-neutral";
-    headline.textContent = `Fixed weights (${model.fixedGb.toFixed(1)} GB) leave little RAM for experts on ${ram} GB`;
+    headline.textContent = t("calc.verdictLow", {
+      fixed: model.fixedGb.toFixed(1),
+      ram: ram
+    });
     cmd = `${model.defaultCmd} --cache-gb 2`;
   } else if (pctCached >= 99.5) {
     headline.className = "verdict-text status-green";
-    headline.textContent = `Every expert fits in unified RAM on ${ram} GB. Zero SSD reads after warm-up.`;
+    headline.textContent = t("calc.verdictFull", { ram: ram });
     isFull = true;
   } else if (calcState.model === "gpt-oss-20b" && ram <= 16) {
     headline.className = "verdict-text status-blue";
-    headline.textContent = "Pass --cache-gb 4 on 16 GB Macs to leave RAM for macOS and other apps while cold experts stream from SSD";
+    headline.textContent = t("calc.verdictGptOss16");
     cmd = `${model.defaultCmd} --cache-gb 4`;
   } else {
     headline.className = "verdict-text status-blue";
-    headline.textContent = `About ${pctCached.toFixed(pctCached < 10 ? 1 : 0)}% of experts stay hot in RAM while cold experts stream from SSD`;
+    headline.textContent = t("calc.verdictStream", {
+      pct: pctCached.toFixed(pctCached < 10 ? 1 : 0)
+    });
   }
 
   cacheSeg.classList.toggle("is-full", isFull);
@@ -358,36 +621,44 @@ function updateCalculator() {
 }
 
 function renderBenchmarks(key) {
+  currentBench = key;
   const data = BENCHMARKS[key];
+  const dict = getLocaleDict();
+  const locBench = dict && dict.benchmarks && dict.benchmarks[key];
   const container = document.getElementById("bench-content");
   const groupsHtml = data.groups
-    .map((group) => {
+    .map((group, gIdx) => {
+      const locGroup = locBench && locBench.groups && locBench.groups[gIdx];
+      const title = (locGroup && locGroup.title) || group.title;
+      const sub = (locGroup && locGroup.sub) || group.sub;
       const bars = group.bars
-        .map(
-          (bar) => `
+        .map((bar, bIdx) => {
+          const barName = (locGroup && locGroup.bars && locGroup.bars[bIdx]) || bar.name;
+          return `
           <div class="bar-row">
             <div class="bar-top">
-              <span>${bar.name}</span>
+              <span>${barName}</span>
               <span class="bar-val">${bar.val}</span>
             </div>
             <div class="bar-track">
               <div class="bar-fill ${bar.cls}" style="width: ${bar.pct}%"></div>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
       return `
         <div>
-          <h3>${group.title}</h3>
-          <p class="bench-sub">${group.sub}</p>
+          <h3>${title}</h3>
+          <p class="bench-sub">${sub}</p>
           <div class="bar-list">${bars}</div>
         </div>`;
     })
     .join("");
 
+  const footnote = (locBench && locBench.footnote) || data.footnote;
   container.innerHTML = `
     <div class="bench-groups">${groupsHtml}</div>
-    <div class="bench-foot">${data.footnote}</div>`;
+    <div class="bench-foot">${footnote}</div>`;
 
   document.querySelectorAll("[data-bench]").forEach((btn) => {
     const active = btn.dataset.bench === key;
@@ -397,20 +668,34 @@ function renderBenchmarks(key) {
 }
 
 function renderQuickStart(key) {
+  currentQs = key;
   const steps = QUICKSTART[key];
+  const dict = getLocaleDict();
+  const locQs = dict && dict.quickstart;
+  const locModel = locQs && locQs.models && locQs.models[key];
+  const copyLabel = t("ui.copy");
   const container = document.getElementById("qs-steps");
   container.innerHTML = steps
-    .map(
-      (step, idx) => `
+    .map((step, idx) => {
+      let title = step.title;
+      let desc = step.desc;
+      if (idx === 0 && locQs && locQs.step1) {
+        title = locQs.step1.title || title;
+        desc = locQs.step1.desc || desc;
+      } else if (idx > 0 && locModel && locModel[idx - 1]) {
+        title = locModel[idx - 1].title || title;
+        desc = locModel[idx - 1].desc || desc;
+      }
+      return `
       <li class="step-item">
         <div class="step-head">
-          <span class="step-title">${step.title}</span>
-          <button type="button" class="copy-btn" data-qs-copy="${idx}">Copy</button>
+          <span class="step-title">${title}</span>
+          <button type="button" class="copy-btn" data-qs-copy="${idx}">${copyLabel}</button>
         </div>
-        <p>${step.desc}</p>
+        <p>${desc}</p>
         <pre><code>${step.cmd}</code></pre>
-      </li>`
-    )
+      </li>`;
+    })
     .join("");
 
   container.querySelectorAll("[data-qs-copy]").forEach((btn) => {
@@ -427,11 +712,27 @@ function renderQuickStart(key) {
 }
 
 function init() {
+  captureEnglishDefaults();
   wireRepoLinks();
   renderHeroDemo("chat");
   updateCalculator();
   renderBenchmarks("models");
   renderQuickStart("qwen");
+
+  const langSelect = document.getElementById("lang-select");
+  if (langSelect) {
+    langSelect.addEventListener("change", (event) => {
+      applyLanguage(event.target.value, { persist: true, updateUrl: true });
+    });
+  }
+
+  const initialLang = detectInitialLang();
+  if (initialLang !== "en") {
+    if (langSelect) {
+      langSelect.value = initialLang;
+    }
+    applyLanguage(initialLang, { persist: false, updateUrl: false });
+  }
 
   const menuBtn = document.getElementById("menu-toggle");
   const mobileNav = document.getElementById("mobile-nav");
@@ -439,13 +740,13 @@ function init() {
     const open = mobileNav.hidden;
     mobileNav.hidden = !open;
     menuBtn.setAttribute("aria-expanded", String(open));
-    menuBtn.textContent = open ? "Close" : "Menu";
+    menuBtn.textContent = open ? t("nav.close") : t("nav.menu");
   });
   mobileNav.querySelectorAll("a").forEach((link) => {
     link.addEventListener("click", () => {
       mobileNav.hidden = true;
       menuBtn.setAttribute("aria-expanded", "false");
-      menuBtn.textContent = "Menu";
+      menuBtn.textContent = t("nav.menu");
     });
   });
 

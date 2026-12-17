@@ -1,5 +1,6 @@
 #include "experts/expert_store.hpp"
 
+#include <cassert>
 #include <chrono>
 
 #include "core/trace.hpp"
@@ -68,6 +69,7 @@ Status ExpertStore::start_load(ExpertId id, bool is_prefetch, std::uint64_t comp
     entry.loading = true;
     entry.prefetched = is_prefetch;
     entry.in_use_until = 0;
+    loading_count_ += 1;
     slot_errors_[static_cast<std::size_t>(choice->slot)] = Status{};
 
     const int slot = choice->slot;
@@ -79,7 +81,9 @@ Status ExpertStore::start_load(ExpertId id, bool is_prefetch, std::uint64_t comp
             {
                 const std::scoped_lock lock(mutex_);
                 ExpertEntry& done = table_.at(id);
+                assert(done.loading && loading_count_ > 0);
                 done.loading = false;
+                loading_count_ -= 1;
                 slot_errors_[static_cast<std::size_t>(slot)] = status;
             }
             loaded_.notify_all();
@@ -154,12 +158,18 @@ Result<Acquisition> ExpertStore::begin_acquire(int layer, std::span<const int> e
         // Cancel those whose reads have not started, so that the SSD time goes to reads
         // that steps need, and give their slots back for the misses below (ADR-008).
         // A guess whose read is running stays: the read writes into its slot.
-        for (int expert = 0; cancel_guesses && expert < table_.num_experts(layer); ++expert) {
-            const ExpertEntry& entry = table_.at({layer, expert});
-            if (entry.prefetched && entry.loading &&
-                reader_->cancel(slot_reads_[static_cast<std::size_t>(entry.slot)])) {
-                table_.release(entry.slot);
-                stats_.prefetch_cancelled += 1;
+        // Walk backwards over the layer's resident list because release() swaps with back.
+        if (cancel_guesses && loading_count_ > 0) {
+            for (std::size_t i = table_.resident_experts(layer).size(); i-- > 0;) {
+                const int expert = table_.resident_experts(layer)[i];
+                const ExpertEntry& entry = table_.at({layer, expert});
+                if (entry.prefetched && entry.loading &&
+                    reader_->cancel(slot_reads_[static_cast<std::size_t>(entry.slot)])) {
+                    assert(loading_count_ > 0);
+                    loading_count_ -= 1;
+                    table_.release(entry.slot);
+                    stats_.prefetch_cancelled += 1;
+                }
             }
         }
         // Pass 3: start the reads of the misses. When no slot is free or evictable but some
@@ -190,6 +200,8 @@ Result<Acquisition> ExpertStore::begin_acquire(int layer, std::span<const int> e
                             .slots = {},
                             .loading = {},
                             .use_until = use_until};
+    acquisition.slots.reserve(experts.size());
+    acquisition.loading.reserve(experts.size());
     for (const int expert : experts) {
         const ExpertEntry& entry = table_.at({layer, expert});
         if (!entry.loading) {
@@ -225,6 +237,7 @@ Result<std::vector<std::size_t>> ExpertStore::wait_any(Acquisition& acquisition,
     {
         const trace::Interval waiting(trace::Phase::ExpertWait);
         loaded_.wait(lock, [&] {
+            ready.reserve(acquisition.loading.size());
             for (std::size_t p = 0; p < acquisition.loading.size(); ++p) {
                 if (is_ready(p)) {
                     return true;
@@ -238,6 +251,7 @@ Result<std::vector<std::size_t>> ExpertStore::wait_any(Acquisition& acquisition,
     if (waited_seconds != nullptr) {
         *waited_seconds = waited.count();
     }
+    ready.reserve(acquisition.loading.size());
     for (std::size_t p = 0; p < acquisition.loading.size(); ++p) {
         if (!is_ready(p)) {
             continue;
@@ -266,13 +280,12 @@ void ExpertStore::prefetch(int layer, std::span<const int> experts, std::uint64_
     // Slots that a read could take now: free, or holding an expert that no command buffer
     // still reads. A loading slot is neither until its read ends. The experts of an open
     // acquisition are in use, so a guess can run while they load and never evicts them.
-    std::size_t available = 0;
-    for (std::size_t slot = 0; slot < table_.num_slots(); ++slot) {
+    // Stop as soon as enough slots are available to cover the reserve plus every guess.
+    std::size_t available = table_.free_count();
+    const std::size_t needed = static_cast<std::size_t>(prefetch_reserve_) + experts.size();
+    for (std::size_t slot = 0; available < needed && slot < table_.num_slots(); ++slot) {
         const auto owner = table_.owner(static_cast<int>(slot));
-        if (table_.lent(static_cast<int>(slot)) || table_.retired(static_cast<int>(slot))) {
-            continue;
-        }
-        if (!owner || CachePolicy::evictable(table_.at(*owner), completed_value)) {
+        if (owner && CachePolicy::evictable(table_.at(*owner), completed_value)) {
             ++available;
         }
     }
@@ -294,13 +307,7 @@ void ExpertStore::prefetch(int layer, std::span<const int> experts, std::uint64_
 }
 
 bool ExpertStore::any_loading() const {
-    for (std::size_t slot = 0; slot < table_.num_slots(); ++slot) {
-        const auto owner = table_.owner(static_cast<int>(slot));
-        if (owner && table_.at(*owner).loading) {
-            return true;
-        }
-    }
-    return false;
+    return loading_count_ > 0;
 }
 
 std::optional<SlotLoan> ExpertStore::lend(std::size_t count, std::uint64_t completed_value) {
@@ -462,9 +469,9 @@ Status ExpertStore::save_scores(const std::filesystem::path& scores_path) const 
 
 std::vector<bool> ExpertStore::cached(int layer) const {
     const std::scoped_lock lock(mutex_);
-    std::vector<bool> out(static_cast<std::size_t>(table_.num_experts(layer)));
-    for (std::size_t e = 0; e < out.size(); ++e) {
-        out[e] = table_.at({layer, static_cast<int>(e)}).slot >= 0;
+    std::vector<bool> out(static_cast<std::size_t>(table_.num_experts(layer)), false);
+    for (const int e : table_.resident_experts(layer)) {
+        out[static_cast<std::size_t>(e)] = true;
     }
     return out;
 }

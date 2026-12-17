@@ -43,10 +43,8 @@ void CachePolicy::record_lookup(ExpertTable& table, ExpertId id, bool hit) {
 void CachePolicy::end_token(ExpertTable& table) {
     tokens_ += 1;
     if (config_.halving_period > 0 && tokens_ % config_.halving_period == 0) {
-        for (int l = 0; l < table.num_layers(); ++l) {
-            for (int e = 0; e < table.num_experts(l); ++e) {
-                table.at({l, e}).score *= 0.5f;
-            }
+        for (ExpertEntry& entry : table.entries()) {
+            entry.score *= 0.5f;
         }
     }
     if (config_.rebalance_period > 0 && tokens_ % config_.rebalance_period == 0) {
@@ -91,31 +89,38 @@ bool CachePolicy::leaves_before(const ExpertTable& table, ExpertId a, ExpertId b
 
 std::optional<ExpertId> CachePolicy::lowest_evictable(const ExpertTable& table, int layer,
                                                       std::uint64_t completed_value) const {
-    // On a tie the expert with the lower id leaves, so that a replay gives the same counts on
-    // every run.
-    std::optional<ExpertId> best;
+    // Scan only resident experts of the layer. The resident list is unordered, so break ties
+    // by lower expert id to keep replays identical on every run.
+    const auto entries = table.layer_entries(layer);
+    const auto resident = table.resident_experts(layer);
     if (config_.eviction == Eviction::Lru) {
+        int best_expert = -1;
         std::uint64_t best_use = 0;
-        for (int e = 0; e < table.num_experts(layer); ++e) {
-            const ExpertId id{layer, e};
-            if (evictable(table.at(id), completed_value) && (!best || last_use(id) < best_use)) {
-                best = id;
-                best_use = last_use(id);
+        for (const int e : resident) {
+            const ExpertEntry& entry = entries[static_cast<std::size_t>(e)];
+            if (evictable(entry, completed_value)) {
+                const std::uint64_t used = last_use({layer, e});
+                if (best_expert < 0 || used < best_use || (used == best_use && e < best_expert)) {
+                    best_expert = e;
+                    best_use = used;
+                }
             }
         }
-        return best;
+        return best_expert >= 0 ? std::optional<ExpertId>{{layer, best_expert}} : std::nullopt;
     }
     // The engine runs this loop for each miss and each guess. It compares the float scores
     // directly: a comparison through a shared helper made the policy 3 to 4% slower (ADR-050).
+    int best_expert = -1;
     float best_score = 0.0f;
-    for (int e = 0; e < table.num_experts(layer); ++e) {
-        const ExpertEntry& entry = table.at({layer, e});
-        if (evictable(entry, completed_value) && (!best || entry.score < best_score)) {
-            best = ExpertId{layer, e};
+    for (const int e : resident) {
+        const ExpertEntry& entry = entries[static_cast<std::size_t>(e)];
+        if (evictable(entry, completed_value) && (best_expert < 0 || entry.score < best_score ||
+                                                  (entry.score == best_score && e < best_expert))) {
+            best_expert = e;
             best_score = entry.score;
         }
     }
-    return best;
+    return best_expert >= 0 ? std::optional<ExpertId>{{layer, best_expert}} : std::nullopt;
 }
 
 std::optional<ExpertId>
@@ -123,6 +128,23 @@ CachePolicy::lowest_evictable_of_layers(const ExpertTable& table, int skip_layer
                                         bool over_quota_only, std::uint64_t completed_value) const {
     // On a tie the expert of the lower layer leaves.
     std::optional<ExpertId> best;
+    if (config_.eviction == Eviction::Scores) {
+        float best_score = 0.0f;
+        for (int l = 0; l < table.num_layers(); ++l) {
+            if (l == skip_layer || (over_quota_only && table.resident_count(l) <= quota(l))) {
+                continue;
+            }
+            const auto candidate = lowest_evictable(table, l, completed_value);
+            if (candidate) {
+                const float score = table.at(*candidate).score;
+                if (!best || score < best_score) {
+                    best = candidate;
+                    best_score = score;
+                }
+            }
+        }
+        return best;
+    }
     for (int l = 0; l < table.num_layers(); ++l) {
         if (l == skip_layer || (over_quota_only && table.resident_count(l) <= quota(l))) {
             continue;

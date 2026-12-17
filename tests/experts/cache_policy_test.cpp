@@ -46,6 +46,46 @@ TEST(ExpertTable, AssignAndRelease) {
     EXPECT_EQ(table.at({1, 2}).slot, -1);
     EXPECT_FALSE(table.owner(0));
     EXPECT_EQ(table.resident_count(1), 0);
+    EXPECT_TRUE(table.resident_experts(1).empty());
+}
+
+TEST(ExpertTable, ResidentListAndFreeSlotsStayConsistentAcrossMutations) {
+    ExpertTable table(make_index(2, 8), 5);
+    // Assign out of order and remove middle slots from the free stack via lend/retire.
+    table.assign(2, {0, 5});
+    table.assign(0, {0, 1});
+    table.assign(4, {0, 7});
+    EXPECT_EQ(table.free_count(), 2u);
+    EXPECT_EQ(table.resident_count(0), 3);
+
+    table.lend(1);
+    table.retire(3);
+    EXPECT_EQ(table.free_count(), 0u);
+    EXPECT_FALSE(table.free_slot());
+    EXPECT_TRUE(table.lent(1));
+    EXPECT_TRUE(table.retired(3));
+
+    // Releasing an interior resident expert swaps the tail into its spot.
+    table.release(0); // releases {0, 1}
+    EXPECT_EQ(table.resident_count(0), 2);
+    EXPECT_EQ(table.free_count(), 1u);
+    EXPECT_EQ(table.free_slot(), 0);
+
+    // Return the lent slot and confirm both free slots can be assigned again.
+    table.take_back(1);
+    EXPECT_FALSE(table.lent(1));
+    EXPECT_EQ(table.free_count(), 2u);
+
+    // Equal scores must still evict the lowest expert id even after resident swaps.
+    CachePolicy policy(2, 5);
+    table.assign(0, {0, 2});
+    table.assign(1, {1, 0});
+    table.at({0, 5}).score = 1.0f;
+    table.at({0, 7}).score = 1.0f;
+    table.at({0, 2}).score = 1.0f;
+    const auto choice = policy.choose_slot(table, 0, 0);
+    ASSERT_TRUE(choice);
+    EXPECT_EQ(choice->victim, (ExpertId{0, 2}));
 }
 
 TEST(CachePolicy, EqualQuotasThatSumToTheSlots) {

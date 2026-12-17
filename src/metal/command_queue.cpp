@@ -1,7 +1,8 @@
 #include "metal/command_queue.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <condition_variable>
-#include <map>
 #include <mutex>
 #include <utility>
 
@@ -14,38 +15,78 @@ namespace macinfer::metal {
 struct CommandQueue::SharedStats {
     std::mutex mutex;
     QueueStats totals;
-    // Timings that arrived before their predecessor, keyed by timeline value. The idle
-    // gap of a submit needs the end time of the previous one.
-    std::map<std::uint64_t, GpuTiming> pending;
+    // Out-of-order timings indexed by timeline value modulo a power-of-two ring. In-order
+    // completions bypass the ring with zero allocations; out-of-order completions fit inside
+    // the preallocated ring and double it only if many callbacks stall behind one slow submit.
+    std::vector<std::optional<GpuTiming>> pending;
+    std::size_t pending_count = 0;
     std::uint64_t next_in_order = 1;
     double previous_end_s = 0;
     std::vector<GpuTiming> log;     // in timeline order, until drain_timings()
     std::condition_variable logged; // record() moved next_in_order forward
 
-    void record(const GpuTiming& timing) {
+    explicit SharedStats(std::size_t max_in_flight) {
+        const std::size_t capacity = std::bit_ceil(std::max<std::size_t>(max_in_flight * 2, 16));
+        pending.resize(capacity);
+    }
+
+    void commit_in_order(GpuTiming&& done) {
+        if (next_in_order > 1 && done.gpu_start_s > previous_end_s) {
+            done.idle_before_s = done.gpu_start_s - previous_end_s;
+            totals.gpu_idle_s += done.idle_before_s;
+        }
+        previous_end_s = done.gpu_end_s;
+        if (log.size() < kMaxLoggedTimings) {
+            log.push_back(std::move(done));
+        } else {
+            totals.timings_dropped += 1;
+        }
+        next_in_order += 1;
+    }
+
+    void grow_ring(std::size_t min_capacity) {
+        const std::size_t next_cap = std::bit_ceil(min_capacity);
+        const std::size_t next_mask = next_cap - 1;
+        std::vector<std::optional<GpuTiming>> next(next_cap);
+        for (auto& entry : pending) {
+            if (entry) {
+                next[static_cast<std::size_t>(entry->value) & next_mask] = std::move(entry);
+            }
+        }
+        pending = std::move(next);
+    }
+
+    void record(GpuTiming timing) {
         const std::scoped_lock lock(mutex);
         totals.completed += 1;
         if (timing.error) {
             totals.errors += 1;
         }
         totals.gpu_busy_s += timing.gpu_seconds();
-        pending.emplace(timing.value, timing);
-        // Walk forward through every submit whose predecessor is now known.
-        for (auto it = pending.find(next_in_order); it != pending.end();
-             it = pending.find(next_in_order)) {
-            GpuTiming& done = it->second;
-            if (next_in_order > 1 && done.gpu_start_s > previous_end_s) {
-                done.idle_before_s = done.gpu_start_s - previous_end_s;
-                totals.gpu_idle_s += done.idle_before_s;
+        if (timing.value == next_in_order) {
+            commit_in_order(std::move(timing));
+            // Walk forward through any buffered submits whose predecessor just finished.
+            while (pending_count > 0) {
+                const std::size_t mask = pending.size() - 1;
+                auto& slot = pending[static_cast<std::size_t>(next_in_order) & mask];
+                if (!slot || slot->value != next_in_order) {
+                    break;
+                }
+                commit_in_order(std::move(*slot));
+                slot.reset();
+                pending_count -= 1;
             }
-            previous_end_s = done.gpu_end_s;
-            if (log.size() < kMaxLoggedTimings) {
-                log.push_back(std::move(done));
-            } else {
-                totals.timings_dropped += 1;
+        } else if (timing.value > next_in_order) {
+            const std::uint64_t delta = timing.value - next_in_order;
+            if (delta >= pending.size()) {
+                grow_ring(static_cast<std::size_t>(delta) + 1);
             }
-            pending.erase(it);
-            next_in_order += 1;
+            const std::size_t mask = pending.size() - 1;
+            auto& slot = pending[static_cast<std::size_t>(timing.value) & mask];
+            if (!slot) {
+                pending_count += 1;
+            }
+            slot = std::move(timing);
         }
         logged.notify_all();
     }
@@ -89,7 +130,7 @@ Result<CommandQueue> CommandQueue::create(const Device& device, std::string_view
         }
         queue.slots_.push_back(std::move(slot));
     }
-    queue.stats_ = std::make_shared<SharedStats>();
+    queue.stats_ = std::make_shared<SharedStats>(max_in_flight);
     return queue;
 }
 
@@ -156,9 +197,11 @@ std::uint64_t CommandQueue::submit_gated(CommandList& list, MTL::SharedEvent* ga
             if (feedback->error() != nullptr) {
                 timing.error = Error{ErrorCode::Metal, error_text(feedback->error())};
             }
-            stats->record(timing);
             if (on_complete) {
+                stats->record(timing);
                 on_complete(timing);
+            } else {
+                stats->record(std::move(timing));
             }
         });
 

@@ -39,10 +39,10 @@ Ti serve un Mac con Apple silicon, M2 o successivo, e macOS 27.2 o successivo.
 3. Avvia una chat:
 
    ```bash
-   macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
+   macinfer chat qwen4-35b-a3b-fp8
    ```
 
-Per provare un altro modello, cambia il nome. Ad esempio, `macinfer pull inkling-2-mini` scarica un modello più piccolo di circa 20 GB. Per elencare tutti i nomi dei modelli, esegui `macinfer pull` senza argomenti.
+Esegui `macinfer pull` o `macinfer chat` senza argomenti per scegliere un modello in modo interattivo sul tuo Mac. Il selettore controlla la RAM e lo spazio libero su SSD.
 
 ## Perché MacInfer
 
@@ -71,13 +71,13 @@ Altre famiglie hanno delle [issue di tracciamento](https://github.com/macinfer/m
 
 `macinfer serve` avvia un server locale su `http://127.0.0.1:8740`. Parla l'Anthropic Messages API e le API OpenAI Chat Completions e Responses.
 
-1. Avvia il server con una cartella di modello:
+1. Avvia il server con il nome o la cartella di un modello:
 
    ```bash
-   macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8
+   macinfer serve qwen4-35b-a3b-fp8
    ```
 
-   L'ID del modello è il nome della cartella, come `qwen4-35b-a3b-fp8` o `inkling-2-mini`. Senza `--api-key-file`, il server accetta qualsiasi chiave API, ad esempio `macinfer`. Solo questo Mac può collegarsi.
+   Puoi anche eseguire `macinfer serve` senza argomenti per scegliere un modello e stampare i comandi di configurazione pronti da copiare per il tuo agente di coding. Senza `--api-key-file`, il server accetta qualsiasi chiave API, ad esempio `macinfer`. Solo questo Mac può collegarsi.
 
 2. Collega il tuo agente di coding. Per avviare Claude Code in una seconda finestra di Terminale, esegui:
 

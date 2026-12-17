@@ -39,10 +39,10 @@ Qwen4-35B-A3B 解釋混合專家模型，接著將它的 NumPy 程式碼改寫�
 3. 開始對話：
 
    ```bash
-   macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
+   macinfer chat qwen4-35b-a3b-fp8
    ```
 
-如果想試用其他模型，請更換名稱。例如，`macinfer pull inkling-2-mini` 會下載約 20 GB 的較小模型。不加名稱執行 `macinfer pull` 可以列出所有模型名稱。
+不帶參數執行 `macinfer pull` 或 `macinfer chat` 可在你的 Mac 上以互動選單挑選模型。選單會檢查你的記憶體與可用 SSD 空間。
 
 ## 為什麼選擇 MacInfer
 
@@ -71,13 +71,13 @@ MacInfer 目前支援六個開源模型家族。每個模型在準備階段大�
 
 `macinfer serve` 會在 `http://127.0.0.1:8740` 啟動本機伺服器。它支援 Anthropic Messages API，以及 OpenAI Chat Completions 與 Responses API。
 
-1. 指定模型資料夾啟動伺服器：
+1. 指定模型名稱或資料夾啟動伺服器：
 
    ```bash
-   macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8
+   macinfer serve qwen4-35b-a3b-fp8
    ```
 
-   模型 ID 就是資料夾名稱，例如 `qwen4-35b-a3b-fp8` 或 `inkling-2-mini`。若未加上 `--api-key-file`，伺服器會接受任何 API 金鑰，例如 `macinfer`。只有這台 Mac 能連上它。
+   你也可以不帶參數執行 `macinfer serve` 互動挑選模型，並直接印出可直接複製的程式開發助手設定片段。若未加上 `--api-key-file`，伺服器會接受任何 API 金鑰，例如 `macinfer`。只有這台 Mac 能連上它。
 
 2. 連接你的程式開發助手。若要在第二個終端機視窗中啟動 Claude Code，請執行：
 

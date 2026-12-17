@@ -345,22 +345,25 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "Downloads a model from Hugging Face into the models folder, makes sure that every file "
      "matches its checksum, and prepares the model with macinfer-repack. <model> is a short "
      "name, or a Hugging Face repo id such as owner/name or owner/name@revision. Without "
-     "<model>, pull lists the short names.\n"
+     "<model>, pull opens an interactive picker on a terminal, or lists the short names in a "
+     "pipe.\n"
      "If a download stops, run the same command again. It continues the unfinished files.",
      kPullOptions,
      "Environment variables:\n"
      "  HF_TOKEN     A Hugging Face token, for a repo that needs one\n"
      "  HF_ENDPOINT  The address of a Hugging Face mirror\n",
      kPullExamples},
-    {"chat", kGetStarted, "Chat with a model in the terminal", "chat <model_dir> [options]",
+    {"chat", kGetStarted, "Chat with a model in the terminal", "chat [<model>] [options]",
      kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next | kGemma4,
      "Starts a conversation in the terminal with a DeepSeek-V4, Inkling-2-Mini, Qwen 4, "
-     "GLM-5.3-Flash or Gemma 4 model folder. Each turn reads only its new tokens.\n"
+     "GLM-5.3-Flash or Gemma 4 model. <model> is a folder path or a short name in the models "
+     "folder. Without <model>, chat opens an interactive picker on a terminal. Each turn reads "
+     "only its new tokens.\n"
      "In the chat, /reset starts a new conversation, /stats shows the expert cache, /help "
      "lists these commands, and /exit quits. For gpt-oss, use generate.",
      kChatOptions, kChatNotes, kChatExamples},
-    {"serve", kGetStarted, "Serve a model to coding agents and apps",
-     "serve [<model_dir>] [options]", kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next | kGemma4,
+    {"serve", kGetStarted, "Serve a model to coding agents and apps", "serve [<model>] [options]",
+     kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next | kGemma4,
      "Starts a server on 127.0.0.1, so only this Mac can connect to it. It answers three "
      "APIs:\n"
      "  Anthropic Messages        POST /v1/messages\n"
@@ -368,8 +371,9 @@ inline constexpr auto kCommands = std::to_array<CommandHelp>({
      "  OpenAI Responses          POST /v1/responses\n"
      "GET /v1/models lists the loaded model. The control API under /macinfer/v1/ shows the "
      "status, cancels a request, and loads or unloads the model.\n"
-     "One server runs one model family, and the model folder picks it. Without <model_dir>, "
-     "the server starts with no model, and the control API can load a DeepSeek-V4 folder.",
+     "One server runs one model family, and <model> (a folder path or a short name in the "
+     "models folder) picks it. Without <model>, serve opens an interactive picker on a "
+     "terminal, or starts unloaded in a pipe or with --exit-with-stdin.",
      kServeOptions,
      "Default sampling, when a request gives none:\n"
      "  DeepSeek-V4 and Inkling-2-Mini  temperature 1, top-p 1\n"

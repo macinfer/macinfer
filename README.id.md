@@ -39,10 +39,10 @@ Anda memerlukan Mac dengan Apple silicon, M2 atau lebih baru, serta macOS 27.2 a
 3. Mulai obrolan:
 
    ```bash
-   macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
+   macinfer chat qwen4-35b-a3b-fp8
    ```
 
-Untuk mencoba model lain, ganti namanya. Misalnya, `macinfer pull inkling-2-mini` mengunduh model yang lebih kecil sekitar 20 GB. Untuk melihat daftar nama model, jalankan `macinfer pull` tanpa nama.
+Jalankan `macinfer pull` atau `macinfer chat` tanpa argumen untuk memilih model secara interaktif di Mac Anda. Pemilih memeriksa RAM dan ruang SSD kosong Anda.
 
 ## Mengapa MacInfer
 
@@ -71,13 +71,13 @@ Keluarga model lainnya tersedia di [issue pelacakan](https://github.com/macinfer
 
 `macinfer serve` menjalankan server lokal di `http://127.0.0.1:8740`. Server ini mendukung Anthropic Messages API serta OpenAI Chat Completions dan Responses API.
 
-1. Jalankan server dengan folder model:
+1. Jalankan server dengan nama atau folder model:
 
    ```bash
-   macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8
+   macinfer serve qwen4-35b-a3b-fp8
    ```
 
-   ID model adalah nama foldernya, seperti `qwen4-35b-a3b-fp8` atau `inkling-2-mini`. Tanpa `--api-key-file`, server menerima kunci API apa saja, seperti `macinfer`. Hanya Mac ini yang dapat terhubung ke server tersebut.
+   Anda juga dapat menjalankan `macinfer serve` tanpa argumen untuk memilih model dan mencetak perintah konfigurasi siap salin untuk agen coding Anda. Tanpa `--api-key-file`, server menerima kunci API apa saja, seperti `macinfer`. Hanya Mac ini yang dapat terhubung ke server tersebut.
 
 2. Hubungkan agen coding Anda. Untuk menjalankan Claude Code di jendela Terminal kedua, jalankan:
 

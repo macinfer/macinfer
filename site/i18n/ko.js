@@ -108,7 +108,7 @@ window.MACINFER_I18N["ko"] = {
   html: {
     "hero.proof3DescHtml": "코딩 에이전트와 SDK를 위한 로컬 <code>127.0.0.1:8740</code> 백엔드",
     "qs.footnoteHtml":
-      '소스에서 직접 빌드하고 싶다면 <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.ko.md" data-repo-path="blob/main/README.ko.md" data-readme-link="true" target="_blank" rel="noopener">README</a>의 CMake 안내를 따라 하세요.',
+      '또는 인자 없이 <code>macinfer pull</code>, <code>macinfer chat</code>, <code>macinfer serve</code>를 실행해 대화형으로 모델을 고를 수 있습니다. 소스에서 직접 빌드하고 싶다면 <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.ko.md" data-repo-path="blob/main/README.ko.md" data-readme-link="true" target="_blank" rel="noopener">README</a>의 CMake 안내를 따라 하세요.',
     "server.leadHtml":
       "<code>macinfer serve</code>는 이 Mac에서만 접근할 수 있는 서버를 <code>127.0.0.1:8740</code>에서 실행합니다. 세 가지 API를 지원합니다:",
     "bench.leadHtml":

@@ -163,7 +163,7 @@ if(TARGET macinfer)
   target_sources(macinfer_tests PRIVATE cli/models_command_test.cpp cli/bench_command_test.cpp
                                         cli/rm_command_test.cpp cli/info_command_test.cpp
                                         cli/help_command_test.cpp cli/tokenize_command_test.cpp
-                                        cli/generate_command_test.cpp)
+                                        cli/generate_command_test.cpp cli/interactive_test.cpp)
   target_compile_definitions(macinfer_tests PRIVATE MACINFER_CLI_PATH="$<TARGET_FILE:macinfer>")
   add_dependencies(macinfer_tests macinfer)
 endif()

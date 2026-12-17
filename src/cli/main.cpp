@@ -45,6 +45,8 @@
 
 #include "cli/flags.hpp"
 #include "cli/help.hpp"
+#include "cli/interactive.hpp"
+#include "cli/prompt.hpp"
 #include "core/chip_specs.hpp"
 #include "core/file_io.hpp"
 #include "core/memory_stats.hpp"
@@ -1084,12 +1086,131 @@ constexpr std::string_view kChatHelp =
 
 // `chat`: a conversation of many turns with DeepSeek-V4 that keeps the model's state, so each
 // turn reads only its new tokens (generate/conversation.hpp).
+std::filesystem::path models_dir(const std::vector<std::string>& args);
+int run_repack(const std::filesystem::path& folder);
+int run_pull(const std::vector<std::string>& args, bool offer_next_step,
+             std::filesystem::path* pulled_folder_out = nullptr);
+int cmd_generate(const std::vector<std::string>& args);
+int cmd_serve(const std::vector<std::string>& given, bool prompt_agent = false);
 int cmd_chat_inkling2(const std::vector<std::string>& args);
 int cmd_chat_qwen4(const std::vector<std::string>& args);
 int cmd_chat_glm5_next(const std::vector<std::string>& args);
 int cmd_chat_gemma4(const std::vector<std::string>& args);
 
-int cmd_chat(const std::vector<std::string>& args) {
+// Lists installed model folders under `dir`, returning an empty list if `dir` does not exist.
+std::vector<server::ModelFolder> installed_model_folders(const std::filesystem::path& dir) {
+    if (dir.empty()) {
+        return {};
+    }
+    std::error_code error;
+    if (!std::filesystem::is_directory(dir, error)) {
+        return {};
+    }
+    auto found = server::find_model_folders(dir);
+    return found ? std::move(*found) : std::vector<server::ModelFolder>{};
+}
+
+// On an interactive terminal, offers to finish a stopped download or run macinfer-repack
+// when the selected model folder is not ready yet. Returns true when ready to continue.
+bool ensure_model_ready_interactive(const std::filesystem::path& folder, Prompter& prompter) {
+    std::error_code error;
+    if (!std::filesystem::is_directory(folder, error)) {
+        return true;
+    }
+    const hub::FolderDisk disk = hub::read_folder_disk(folder);
+    if (disk.state == hub::FolderState::Ready) {
+        return true;
+    }
+    const std::string name = folder.filename().string();
+    if (disk.state == hub::FolderState::DownloadStopped) {
+        if (!disk.repo) {
+            return true;
+        }
+        const auto resume = prompter.confirm(
+            std::format("Model {} has an unfinished download. Resume pull now?", name), true);
+        if (!resume || !*resume) {
+            return false;
+        }
+        const std::vector<std::string> pull_args = {*disk.repo, "--dir",
+                                                    folder.parent_path().string()};
+        return run_pull(pull_args, false) == 0;
+    }
+    const auto repack = prompter.confirm(
+        std::format("Model {} needs repacking before it can run. Run macinfer-repack now?", name),
+        true);
+    if (!repack || !*repack) {
+        return false;
+    }
+    return run_repack(folder) == 0;
+}
+
+int cmd_chat(const std::vector<std::string>& given) {
+    std::vector<std::string> args = given;
+    const bool has_model_arg = !args.empty() && !args.front().starts_with("--");
+    if (!has_model_arg) {
+        if (!is_interactive_terminal()) {
+            std::println(stderr, "{}", usage_error(*find_command("chat")));
+            return 2;
+        }
+        auto prompter = Prompter::terminal();
+        const std::filesystem::path store_dir = models_dir(args);
+        const auto installed = installed_model_folders(store_dir);
+        const InstalledMenu menu = build_installed_menu(installed, false);
+        std::filesystem::path chosen;
+        if (!menu.has_usable_model) {
+            const std::string where =
+                store_dir.empty() ? std::string("your models folder") : store_dir.string();
+            const auto pull_now = prompter.confirm(
+                std::format("No chat-ready models found in {}. Download one now?", where), true);
+            if (!pull_now || !*pull_now) {
+                return 0;
+            }
+            const int pull_code = run_pull({}, false, &chosen);
+            if (pull_code != 0 || chosen.empty()) {
+                return pull_code;
+            }
+            if (model_family(chosen) == Family::GptOss) {
+                std::println("gpt-oss runs with generate, not chat. Try: macinfer generate {} "
+                             "\"Hello\"",
+                             shell_word(chosen.string()));
+                return 0;
+            }
+        } else {
+            const auto picked =
+                prompter.select("Choose a model to chat with:", menu.choices, menu.default_index);
+            if (!picked) {
+                return 0;
+            }
+            chosen = installed[*picked].path;
+        }
+        if (!ensure_model_ready_interactive(chosen, prompter)) {
+            return 0;
+        }
+        if (!flag_value(args, "--effort")) {
+            const auto effort = prompt_chat_effort(prompter, model_family(chosen));
+            if (!effort) {
+                return 0;
+            }
+            if (!effort->empty()) {
+                args.emplace_back("--effort");
+                args.push_back(*effort);
+            }
+        }
+        std::vector<std::string> shown = {"chat", chosen.filename().string()};
+        shown.insert(shown.end(), args.begin(), args.end());
+        prompter.dim_line(format_running_command(shown));
+        args.insert(args.begin(), chosen.string());
+    } else {
+        const std::filesystem::path resolved = resolve_model_arg(args[0], models_dir(args));
+        args[0] = resolved.string();
+        if (is_interactive_terminal()) {
+            auto prompter = Prompter::terminal();
+            if (!ensure_model_ready_interactive(resolved, prompter)) {
+                return 0;
+            }
+        }
+    }
+
     const std::filesystem::path dir = args[0];
     if (model_family(dir) == Family::Inkling2) {
         return cmd_chat_inkling2(args);
@@ -2484,7 +2605,8 @@ int run_repack(const std::filesystem::path& folder) {
 // `macinfer pull <model>`: downloads a model folder from Hugging Face, checks the checksum of
 // every file, and repacks it (hub/pull.hpp, ADR-087). Without a model, it lists the names that
 // it knows.
-int cmd_pull(const std::vector<std::string>& args) {
+int run_pull(const std::vector<std::string>& args, bool offer_next_step,
+             std::filesystem::path* pulled_folder_out) {
     // An app reads the lines through a pipe, so each line must go out when it is printed.
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::vector<std::string> checked = {std::string()};
@@ -2494,21 +2616,89 @@ int cmd_pull(const std::vector<std::string>& args) {
         return 2;
     }
     const std::filesystem::path dir = models_dir(args);
+    std::string chosen_model;
     if (positional->empty()) {
-        std::println("models that pull knows by name (or pass a Hugging Face repo id, "
-                     "owner/name[@revision]):");
-        for (const hub::CatalogModel& model : hub::catalog_models()) {
-            std::println("  {:<24} {:<36} {:>6.1f} GB download, {:>6.1f} GB repack", model.id,
-                         model.repo, model.download_gb, model.repack_gb);
+        if (!is_interactive_terminal()) {
+            std::println("models that pull knows by name (or pass a Hugging Face repo id, "
+                         "owner/name[@revision]):");
+            for (const hub::CatalogModel& model : hub::catalog_models()) {
+                std::println("  {:<24} {:<36} {:>6.1f} GB download, {:>6.1f} GB repack", model.id,
+                             model.repo, model.download_gb, model.repack_gb);
+            }
+            std::println("folder: {}",
+                         dir.empty() ? std::string("none (set HOME or pass --dir)") : dir.string());
+            return 0;
         }
-        std::println("folder: {}",
-                     dir.empty() ? std::string("none (set HOME or pass --dir)") : dir.string());
-        return 0;
-    }
-    if (positional->size() > 1) {
-        std::println(stderr, "error: pull takes one model, got \"{}\" and \"{}\"", (*positional)[0],
-                     (*positional)[1]);
-        return 2;
+        if (dir.empty()) {
+            std::println(stderr, "error: no models folder: pass --dir <models_dir>");
+            return 2;
+        }
+        auto prompter = Prompter::terminal();
+        const auto installed = installed_model_folders(dir);
+        const auto ram = physical_ram_bytes();
+        const auto free_ssd = free_disk_bytes(dir);
+        if (ram || free_ssd) {
+            std::string summary = "This Mac:";
+            if (ram) {
+                summary += std::format(" {:.0f} GB RAM",
+                                       static_cast<double>(*ram) / (1024.0 * 1024.0 * 1024.0));
+            }
+            if (free_ssd) {
+                summary += std::format("{} {:.0f} GB free SSD", ram ? "," : "", gb(*free_ssd));
+            }
+            summary += std::format(" ({})", dir.string());
+            prompter.dim_line(summary);
+        }
+        const auto catalog = hub::catalog_models();
+        const PullMenu menu = build_pull_menu(catalog, installed, ram, free_ssd);
+        const auto picked =
+            prompter.select("Choose a model to download:", menu.choices, menu.default_index);
+        if (!picked) {
+            return 0;
+        }
+        if (*picked == catalog.size()) {
+            const auto custom =
+                prompter.input("Hugging Face repo (owner/name or owner/name@revision)");
+            if (!custom || custom->empty()) {
+                return 0;
+            }
+            chosen_model = *custom;
+        } else {
+            chosen_model = std::string(catalog[*picked].id);
+            const std::filesystem::path existing = dir / chosen_model;
+            std::error_code error;
+            if (std::filesystem::is_directory(existing, error)) {
+                const hub::FolderDisk disk = hub::read_folder_disk(existing);
+                if (disk.state == hub::FolderState::DownloadStopped) {
+                    const auto ok = prompter.confirm(
+                        std::format("Partial download found in {}. Resume download?",
+                                    existing.string()),
+                        true);
+                    if (!ok || !*ok) {
+                        return 0;
+                    }
+                } else if (disk.state == hub::FolderState::NotRepacked ||
+                           disk.state == hub::FolderState::RepackDue) {
+                    const auto ok = prompter.confirm(
+                        std::format("{} is downloaded and needs repacking. Continue?",
+                                    chosen_model),
+                        true);
+                    if (!ok || !*ok) {
+                        return 0;
+                    }
+                }
+            }
+        }
+        std::vector<std::string> shown = {"pull", chosen_model};
+        shown.insert(shown.end(), args.begin(), args.end());
+        prompter.dim_line(format_running_command(shown));
+    } else {
+        if (positional->size() > 1) {
+            std::println(stderr, "error: pull takes one model, got \"{}\" and \"{}\"",
+                         (*positional)[0], (*positional)[1]);
+            return 2;
+        }
+        chosen_model = (*positional)[0];
     }
     if (dir.empty()) {
         std::println(stderr, "error: no models folder: pass --dir <models_dir>");
@@ -2518,7 +2708,7 @@ int cmd_pull(const std::vector<std::string>& args) {
     if (!jobs) {
         return 2;
     }
-    auto ref = hub::parse_model_ref((*positional)[0]);
+    auto ref = hub::parse_model_ref(chosen_model);
     if (!ref) {
         return report(ref.error());
     }
@@ -2556,13 +2746,54 @@ int cmd_pull(const std::vector<std::string>& args) {
     } else {
         std::println("the repack in {} is up to date", (folder / "macinfer").string());
     }
+    if (pulled_folder_out != nullptr) {
+        *pulled_folder_out = folder;
+    }
     // gpt-oss runs one prompt at a time. The other families also chat.
     if (pulled->family == ModelFamily::GptOss) {
         std::println("run: macinfer generate {} \"Hello\"", shell_word(folder.string()));
     } else {
         std::println("run: macinfer chat {}", shell_word(folder.string()));
     }
+    if (offer_next_step && repack && is_interactive_terminal()) {
+        auto prompter = Prompter::terminal();
+        const std::string short_name = folder.filename().string();
+        if (pulled->family == ModelFamily::GptOss) {
+            const std::vector<Choice> next = {
+                {"Run a test prompt", std::format("macinfer generate {} \"Hello\"", short_name)},
+                {"Exit", "stay in the terminal"},
+            };
+            const auto picked = prompter.select("What next?", next, 0);
+            if (picked && *picked == 0) {
+                prompter.dim_line(format_running_command(
+                    std::vector<std::string>{"generate", short_name, "Hello"}));
+                return cmd_generate({folder.string(), "Hello"});
+            }
+        } else {
+            const std::vector<Choice> next = {
+                {"Start chat", std::format("macinfer chat {}", short_name)},
+                {"Start local server",
+                 std::format("macinfer serve {} for coding agents", short_name)},
+                {"Exit", "stay in the terminal"},
+            };
+            const auto picked = prompter.select("What next?", next, 0);
+            if (picked && *picked == 0) {
+                prompter.dim_line(
+                    format_running_command(std::vector<std::string>{"chat", short_name}));
+                return cmd_chat({folder.string()});
+            }
+            if (picked && *picked == 1) {
+                prompter.dim_line(
+                    format_running_command(std::vector<std::string>{"serve", short_name}));
+                return cmd_serve({folder.string()}, true);
+            }
+        }
+    }
     return 0;
+}
+
+int cmd_pull(const std::vector<std::string>& args) {
+    return run_pull(args, true);
 }
 
 // `macinfer serve` for DeepSeek-V4 on 127.0.0.1: the shared server (server/shared/serve.hpp)
@@ -2573,28 +2804,188 @@ int cmd_pull(const std::vector<std::string>& args) {
 // model with POST /macinfer/v1/model. The model options on the command line are the defaults
 // of each load, and the request of a load can change the cache size, the cache bonus and the
 // context.
-int cmd_serve_inkling2(const std::vector<std::string>& args);
-int cmd_serve_qwen4(const std::vector<std::string>& args);
-int cmd_serve_glm5_next(const std::vector<std::string>& args);
-int cmd_serve_gemma4(const std::vector<std::string>& args);
+struct ServeUiOptions {
+    CodingAgent agent = CodingAgent::None;
+    bool copy_snippet = false;
+    int context_window = 65536;
+};
 
-int cmd_serve(const std::vector<std::string>& given) {
+int run_serve_with_recovery(const server::shared::Loader& loader,
+                            const std::optional<server::shared::ModelRequest>& first,
+                            server::shared::ServeOptions options, std::string_view family_label,
+                            const ServeUiOptions& ui) {
+    while (true) {
+        const auto served = server::shared::serve(loader, first, options, [&](int bound) {
+            if (family_label.empty()) {
+                std::println(stderr,
+                             "Serving on http://127.0.0.1:{}: POST /v1/messages, POST "
+                             "/v1/chat/completions, POST /v1/responses, and the control API under "
+                             "/macinfer/v1/; {}. {} "
+                             "Ctrl-C stops.",
+                             bound, options.http.api_key.empty() ? "no API key" : "an API key",
+                             first ? "The model loads now."
+                                   : "No model: POST /macinfer/v1/model loads one.");
+            } else {
+                std::println(stderr,
+                             "Serving {} on http://127.0.0.1:{}: POST /v1/messages, POST "
+                             "/v1/chat/completions, POST /v1/responses, and the control API under "
+                             "/macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
+                             family_label, bound,
+                             options.http.api_key.empty() ? "no API key" : "an API key");
+            }
+            if (ui.agent != CodingAgent::None && first) {
+                const std::filesystem::path p = first->path;
+                const std::string model_id = p.filename().empty()
+                                                 ? p.parent_path().filename().string()
+                                                 : p.filename().string();
+                const std::string snippet =
+                    format_agent_setup(ui.agent, model_id, bound, ui.context_window);
+                if (!snippet.empty()) {
+                    std::println(stderr, "\nSetup snippet:\n{}", snippet);
+                    if (ui.copy_snippet && copy_to_clipboard(snippet)) {
+                        std::println(stderr, "Copied setup snippet to clipboard.");
+                    }
+                }
+            }
+        });
+        if (served) {
+            std::println(stderr, "Stopped.");
+            return 0;
+        }
+        const bool port_busy =
+            served.error().code == ErrorCode::Io &&
+            served.error().message.find("is the port in use") != std::string::npos;
+        if (!port_busy || options.exit_with_stdin || !is_interactive_terminal()) {
+            return report(served.error());
+        }
+        auto prompter = Prompter::terminal();
+        const int next_port = options.http.port < 65535 ? options.http.port + 1 : 0;
+        if (next_port > 0) {
+            const auto retry =
+                prompter.confirm(std::format("Port {} is already in use. Start on port {} instead?",
+                                             options.http.port, next_port),
+                                 true);
+            if (!retry) {
+                return 0;
+            }
+            if (*retry) {
+                options.http.port = next_port;
+                continue;
+            }
+        }
+        const auto custom =
+            prompter.input("Enter another port (1-65535, or press Enter to cancel)");
+        if (!custom || custom->empty()) {
+            return 0;
+        }
+        const auto parsed = whole_number<int>(*custom);
+        if (!parsed || *parsed < 1 || *parsed > 65535) {
+            std::println(stderr, "error: port must be a number from 1 to 65535");
+            return 2;
+        }
+        options.http.port = *parsed;
+    }
+}
+
+int cmd_serve_inkling2(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
+int cmd_serve_qwen4(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
+int cmd_serve_glm5_next(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
+int cmd_serve_gemma4(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
+
+int cmd_serve(const std::vector<std::string>& given, bool prompt_agent) {
     std::vector<std::string> args = given;
-    if (args.empty() || args.front().starts_with("--")) {
-        args.insert(args.begin(), std::string()); // no model folder
+    ServeUiOptions ui;
+    const bool omitted_model = args.empty() || args.front().starts_with("--");
+    if (omitted_model) {
+        if (is_interactive_terminal() && !has_flag(args, "--exit-with-stdin")) {
+            auto prompter = Prompter::terminal();
+            const std::filesystem::path store_dir = models_dir(args);
+            const auto installed = installed_model_folders(store_dir);
+            const InstalledMenu menu = build_installed_menu(installed, true);
+            std::filesystem::path chosen;
+            if (!menu.has_usable_model) {
+                const std::string where =
+                    store_dir.empty() ? std::string("your models folder") : store_dir.string();
+                const auto pull_now = prompter.confirm(
+                    std::format("No servable models found in {}. Download one now?", where), true);
+                if (!pull_now) {
+                    return 0;
+                }
+                if (*pull_now) {
+                    const int pull_code = run_pull({}, false, &chosen);
+                    if (pull_code != 0 || chosen.empty()) {
+                        return pull_code;
+                    }
+                    if (server::served_family(model_family(chosen)) == nullptr) {
+                        std::println(stderr,
+                                     "error: {} cannot be served yet; use generate for gpt-oss.",
+                                     chosen.string());
+                        return 2;
+                    }
+                } else {
+                    const auto unloaded = prompter.confirm("Start server unloaded instead?", false);
+                    if (!unloaded || !*unloaded) {
+                        return 0;
+                    }
+                }
+            } else {
+                const auto picked =
+                    prompter.select("Choose a model to serve:", menu.choices, menu.default_index);
+                if (!picked) {
+                    return 0;
+                }
+                if (*picked < installed.size()) {
+                    chosen = installed[*picked].path;
+                }
+            }
+            if (!chosen.empty()) {
+                if (!ensure_model_ready_interactive(chosen, prompter)) {
+                    return 0;
+                }
+                const auto agent = prompt_coding_agent(prompter);
+                if (!agent) {
+                    return 0;
+                }
+                ui.agent = agent->agent;
+                ui.copy_snippet = agent->copy_to_clipboard;
+                std::vector<std::string> shown = {"serve", chosen.filename().string()};
+                shown.insert(shown.end(), args.begin(), args.end());
+                prompter.dim_line(format_running_command(shown));
+            }
+            args.insert(args.begin(), chosen.string());
+        } else {
+            args.insert(args.begin(), std::string()); // no model folder
+        }
+    } else {
+        const std::filesystem::path resolved = resolve_model_arg(args[0], models_dir(args));
+        args[0] = resolved.string();
+        if (is_interactive_terminal() && !has_flag(args, "--exit-with-stdin")) {
+            auto prompter = Prompter::terminal();
+            if (!ensure_model_ready_interactive(resolved, prompter)) {
+                return 0;
+            }
+            if (prompt_agent) {
+                const auto agent = prompt_coding_agent(prompter);
+                if (!agent) {
+                    return 0;
+                }
+                ui.agent = agent->agent;
+                ui.copy_snippet = agent->copy_to_clipboard;
+            }
+        }
     }
     const std::filesystem::path dir = args[0];
     if (!dir.empty() && model_family(dir) == Family::Inkling2) {
-        return cmd_serve_inkling2(args);
+        return cmd_serve_inkling2(args, ui);
     }
     if (!dir.empty() && model_family(dir) == Family::Qwen4) {
-        return cmd_serve_qwen4(args);
+        return cmd_serve_qwen4(args, ui);
     }
     if (!dir.empty() && model_family(dir) == Family::Glm5Next) {
-        return cmd_serve_glm5_next(args);
+        return cmd_serve_glm5_next(args, ui);
     }
     if (!dir.empty() && model_family(dir) == Family::Gemma4) {
-        return cmd_serve_gemma4(args);
+        return cmd_serve_gemma4(args, ui);
     }
     if (!dir.empty() && model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
@@ -2720,21 +3111,8 @@ int cmd_serve(const std::vector<std::string>& given) {
     if (!dir.empty()) {
         first = server::shared::ModelRequest{.path = dir};
     }
-    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
-        std::println(stderr,
-                     "Serving on http://127.0.0.1:{}: POST /v1/messages, POST "
-                     "/v1/chat/completions, POST /v1/responses, and the control API under "
-                     "/macinfer/v1/; {}. {} "
-                     "Ctrl-C stops.",
-                     bound, options.http.api_key.empty() ? "no API key" : "an API key",
-                     first ? "The model loads now."
-                           : "No model: POST /macinfer/v1/model loads one.");
-    });
-    if (!served) {
-        return report(served.error());
-    }
-    std::println(stderr, "Stopped.");
-    return 0;
+    ui.context_window = static_cast<int>(flags->runner.max_context);
+    return run_serve_with_recovery(loader, first, std::move(options), {}, ui);
 }
 
 // The name of the folder for the slots of an Inkling-2-Mini model, as slot_key() names
@@ -2770,7 +3148,7 @@ std::string inkling2_slot_key(const std::filesystem::path& dir) {
 // conversation in at most 2 GB, and the automatic expert cache leaves that RAM free. The global
 // caches take GPU memory for the whole context at the load: 2 GiB for the default 65,536 positions,
 // which the expert cache gives up too.
-int cmd_serve_inkling2(const std::vector<std::string>& args) {
+int cmd_serve_inkling2(const std::vector<std::string>& args, const ServeUiOptions& ui_in) {
     const std::filesystem::path dir = args[0];
     const auto positional = positional_args(args, kServeInkling2WithValue, kServeAlone);
     if (!positional) {
@@ -2905,19 +3283,9 @@ int cmd_serve_inkling2(const std::vector<std::string>& args) {
     };
 
     const server::shared::ModelRequest first{.path = dir};
-    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
-        std::println(stderr,
-                     "Serving Inkling-2-Mini on http://127.0.0.1:{}: POST /v1/messages, POST "
-                     "/v1/chat/completions, POST /v1/responses, and the control API under "
-                     "/macinfer/v1/; {}. The "
-                     "model loads now. Ctrl-C stops.",
-                     bound, options.http.api_key.empty() ? "no API key" : "an API key");
-    });
-    if (!served) {
-        return report(served.error());
-    }
-    std::println(stderr, "Stopped.");
-    return 0;
+    ServeUiOptions ui = ui_in;
+    ui.context_window = static_cast<int>(runner_flags.max_context);
+    return run_serve_with_recovery(loader, first, std::move(options), "Inkling-2-Mini", ui);
 }
 
 // The name of the folder for the slots of a model, as slot_key() names DeepSeek-V4's: the
@@ -2957,7 +3325,7 @@ std::string repack_slot_key(const std::filesystem::path& dir, std::string_view f
 // layers and the n-gram context. The attention caches are the entries, which a parked
 // conversation keeps as far as they are written. The automatic expert cache leaves room for
 // the checkpoints and the parked conversation, as for Inkling-2-Mini (ADR-077).
-int cmd_serve_qwen4(const std::vector<std::string>& args) {
+int cmd_serve_qwen4(const std::vector<std::string>& args, const ServeUiOptions& ui_in) {
     const std::filesystem::path dir = args[0];
     const auto positional = positional_args(args, kServeQwen4WithValue, kServeAlone);
     if (!positional) {
@@ -3093,23 +3461,14 @@ int cmd_serve_qwen4(const std::vector<std::string>& args) {
     };
 
     const server::shared::ModelRequest first{.path = dir};
-    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
-        std::println(stderr,
-                     "Serving Qwen 4 on http://127.0.0.1:{}: POST /v1/messages, POST "
-                     "/v1/chat/completions, POST /v1/responses, and the control API under "
-                     "/macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
-                     bound, options.http.api_key.empty() ? "no API key" : "an API key");
-    });
-    if (!served) {
-        return report(served.error());
-    }
-    std::println(stderr, "Stopped.");
-    return 0;
+    ServeUiOptions ui = ui_in;
+    ui.context_window = static_cast<int>(runner_flags.max_context);
+    return run_serve_with_recovery(loader, first, std::move(options), "Qwen 4", ui);
 }
 
 // `macinfer serve` for GLM-5.3-Flash on 127.0.0.1, using the shared server
 // (server/shared/serve.hpp) and the GLM-5.3-Flash format (server/glm5_next/format.hpp).
-int cmd_serve_glm5_next(const std::vector<std::string>& args) {
+int cmd_serve_glm5_next(const std::vector<std::string>& args, const ServeUiOptions& ui_in) {
     const std::filesystem::path dir = args[0];
     const auto positional = positional_args(args, kServeGlm5NextWithValue, kServeAlone);
     if (!positional) {
@@ -3239,23 +3598,14 @@ int cmd_serve_glm5_next(const std::vector<std::string>& args) {
     };
 
     const server::shared::ModelRequest first{.path = dir};
-    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
-        std::println(stderr,
-                     "Serving GLM-5.3-Flash on http://127.0.0.1:{}: POST /v1/messages, POST "
-                     "/v1/chat/completions, POST /v1/responses, and the control API under "
-                     "/macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
-                     bound, options.http.api_key.empty() ? "no API key" : "an API key");
-    });
-    if (!served) {
-        return report(served.error());
-    }
-    std::println(stderr, "Stopped.");
-    return 0;
+    ServeUiOptions ui = ui_in;
+    ui.context_window = static_cast<int>(runner_flags.max_context);
+    return run_serve_with_recovery(loader, first, std::move(options), "GLM-5.3-Flash", ui);
 }
 
 // `serve` for Gemma 4: one server for every family (ADR-095), using the shared server
 // (server/shared/serve.hpp) and the Gemma 4 format (server/gemma4/format.hpp).
-int cmd_serve_gemma4(const std::vector<std::string>& args) {
+int cmd_serve_gemma4(const std::vector<std::string>& args, const ServeUiOptions& ui_in) {
     const std::filesystem::path dir = args[0];
     const auto positional = positional_args(args, kServeGemma4WithValue, kServeAlone);
     if (!positional) {
@@ -3385,18 +3735,9 @@ int cmd_serve_gemma4(const std::vector<std::string>& args) {
     };
 
     const server::shared::ModelRequest first{.path = dir};
-    const auto served = server::shared::serve(std::move(loader), first, options, [&](int bound) {
-        std::println(stderr,
-                     "Serving Gemma 4 on http://127.0.0.1:{}: POST /v1/messages, POST "
-                     "/v1/chat/completions, POST /v1/responses, and the control API under "
-                     "/macinfer/v1/; {}. The model loads now. Ctrl-C stops.",
-                     bound, options.http.api_key.empty() ? "no API key" : "an API key");
-    });
-    if (!served) {
-        return report(served.error());
-    }
-    std::println(stderr, "Stopped.");
-    return 0;
+    ServeUiOptions ui = ui_in;
+    ui.context_window = static_cast<int>(runner_flags.max_context);
+    return run_serve_with_recovery(loader, first, std::move(options), "Gemma 4", ui);
 }
 
 int cmd_generate_inkling2(const std::vector<std::string>& args);
@@ -3890,7 +4231,7 @@ int main(int argc, char** argv) {
     if (command == "generate" && !args.empty()) {
         return cmd_generate(args);
     }
-    if (command == "chat" && !args.empty()) {
+    if (command == "chat") {
         return cmd_chat(args);
     }
     if (command == "serve") {

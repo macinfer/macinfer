@@ -108,7 +108,7 @@ window.MACINFER_I18N["es"] = {
   html: {
     "hero.proof3DescHtml": "Backend local <code>127.0.0.1:8740</code> para agentes de programación y SDKs",
     "qs.footnoteHtml":
-      '¿Prefieres compilar desde el código fuente? Sigue las instrucciones de CMake en el <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.es.md" data-repo-path="blob/main/README.es.md" data-readme-link="true" target="_blank" rel="noopener">README</a>.',
+      'O ejecuta <code>macinfer pull</code>, <code>macinfer chat</code> o <code>macinfer serve</code> sin argumentos para elegir un modelo de forma interactiva. ¿Prefieres compilar desde el código fuente? Sigue las instrucciones de CMake en el <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.es.md" data-repo-path="blob/main/README.es.md" data-readme-link="true" target="_blank" rel="noopener">README</a>.',
     "server.leadHtml":
       "<code>macinfer serve</code> inicia un servidor en <code>127.0.0.1:8740</code> al que solo puede acceder este Mac. Admite tres APIs:",
     "bench.leadHtml":

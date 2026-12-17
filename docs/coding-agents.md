@@ -7,11 +7,13 @@ Six agents have end-to-end tests: Claude Code, Codex, DeepSeek Harness, Pi, Open
 ## Start the server
 
 1. Pull a model, such as `macinfer pull inkling-2-mini` or `macinfer pull qwen4-35b-a3b-fp8`.
-2. Start the server with that folder:
+2. Start the server with that model name or folder:
 
 ```bash
-macinfer serve ~/.macinfer/models/inkling-2-mini
+macinfer serve inkling-2-mini
 ```
+
+You can also run `macinfer serve` with no arguments to pick an installed model and print the setup snippet for your coding agent.
 
 Keep these rules in mind for every agent below:
 

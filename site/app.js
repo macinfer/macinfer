@@ -49,7 +49,7 @@ const MODELS = {
     repackGb: 156.0,
     marginGb: 2.0,
     commands: "chat / serve",
-    defaultCmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731"
+    defaultCmd: "macinfer chat deepseek-v4-flash-0731"
   },
   "inkling-2-mini": {
     name: "Inkling-2-Mini",
@@ -59,7 +59,7 @@ const MODELS = {
     repackGb: 18.9,
     marginGb: 2.0,
     commands: "chat / serve",
-    defaultCmd: "macinfer chat ~/.macinfer/models/inkling-2-mini"
+    defaultCmd: "macinfer chat inkling-2-mini"
   },
   "qwen4-35b-a3b": {
     name: "Qwen4-35B-A3B",
@@ -69,7 +69,7 @@ const MODELS = {
     repackGb: 58.5,
     marginGb: 2.0,
     commands: "chat / serve",
-    defaultCmd: "macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8"
+    defaultCmd: "macinfer chat qwen4-35b-a3b-fp8"
   },
   "gemma-4-26b-a4b": {
     name: "Gemma 4 26B-A4B",
@@ -79,7 +79,7 @@ const MODELS = {
     repackGb: 50.5,
     marginGb: 2.0,
     commands: "chat / serve",
-    defaultCmd: "macinfer chat ~/.macinfer/models/gemma-4-26b-a4b-it"
+    defaultCmd: "macinfer chat gemma-4-26b-a4b-it"
   },
   "gpt-oss-20b": {
     name: "gpt-oss-20b",
@@ -95,7 +95,7 @@ const MODELS = {
 
 const HERO_DEMOS = {
   chat: {
-    cmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731",
+    cmd: "macinfer chat deepseek-v4-flash-0731",
     output: [
       "device: Apple M5 Pro (24 GB unified, Metal 4, 307 GB/s)",
       "repack: 8.85 GB fixed + 147.17 GB experts (F_NOCACHE)",
@@ -104,7 +104,7 @@ const HERO_DEMOS = {
     ].join("\n")
   },
   serve: {
-    cmd: "macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key",
+    cmd: "macinfer serve inkling-2-mini --api-key-file ~/.macinfer-key",
     output: [
       '<span class="o-strong">Serving Inkling-2-Mini on http://127.0.0.1:8740</span>',
       "routes: POST /v1/messages · POST /v1/chat/completions · POST /v1/responses",
@@ -210,7 +210,7 @@ const QUICKSTART = {
     {
       title: "3. Start a chat",
       desc: "Keep conversation state across turns in the terminal",
-      cmd: "macinfer chat ~/.macinfer/models/inkling-2-mini"
+      cmd: "macinfer chat inkling-2-mini"
     }
   ],
   gemma4: [
@@ -227,7 +227,7 @@ const QUICKSTART = {
     {
       title: "3. Start a chat",
       desc: "Uses split-KV attention, automatic cache sizing, and dynamic memory watch. Pass --effort high for thinking mode.",
-      cmd: "macinfer chat ~/.macinfer/models/gemma-4-26b-a4b-it"
+      cmd: "macinfer chat gemma-4-26b-a4b-it"
     }
   ],
   gptoss: [
@@ -261,7 +261,7 @@ const QUICKSTART = {
     {
       title: "3. Start a chat",
       desc: "Uses automatic cache sizing and the memory watch. Pass --cache-bonus 0.32 to cut SSD reads on smaller caches, or --effort off for answers without reasoning.",
-      cmd: "macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8"
+      cmd: "macinfer chat qwen4-35b-a3b-fp8"
     }
   ],
   deepseek: [
@@ -278,7 +278,7 @@ const QUICKSTART = {
     {
       title: "3. Start a chat",
       desc: "Uses automatic cache sizing, memory watch, and --cache-bonus 0.32 (pass 0 for exact routing)",
-      cmd: "macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731"
+      cmd: "macinfer chat deepseek-v4-flash-0731"
     }
   ]
 };

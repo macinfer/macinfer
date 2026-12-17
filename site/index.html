@@ -112,7 +112,7 @@
 
       <ol class="step-list" id="qs-steps"></ol>
       <p class="footnote" data-i18n-html="qs.footnoteHtml">
-        Want to build from source instead? Follow the CMake instructions in the <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.md" data-repo-path="blob/main/README.md" data-readme-link="true" target="_blank" rel="noopener">README</a>.
+        Or run <code>macinfer pull</code>, <code>macinfer chat</code>, or <code>macinfer serve</code> with no arguments to pick a model interactively. Want to build from source instead? Follow the CMake instructions in the <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.md" data-repo-path="blob/main/README.md" data-readme-link="true" target="_blank" rel="noopener">README</a>.
       </p>
     </section>
 
@@ -156,7 +156,7 @@
           <span data-i18n="server.codeTitle">Serve Qwen4-35B-A3B and send one request</span>
           <button type="button" class="copy-btn" id="copy-server-cmd" data-i18n="ui.copy">Copy</button>
         </div>
-        <pre><code id="server-snippet">macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8 --api-key-file ~/.macinfer-key
+        <pre><code id="server-snippet">macinfer serve qwen4-35b-a3b-fp8 --api-key-file ~/.macinfer-key
 
 curl http://127.0.0.1:8740/v1/messages \
   -H "content-type: application/json" \

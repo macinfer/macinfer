@@ -108,7 +108,7 @@ window.MACINFER_I18N["zh-TW"] = {
   html: {
     "hero.proof3DescHtml": "供程式開發助手與 SDK 使用的本機 <code>127.0.0.1:8740</code> 後端",
     "qs.footnoteHtml":
-      '想從原始碼建置？請依照 <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.zh-TW.md" data-repo-path="blob/main/README.zh-TW.md" data-readme-link="true" target="_blank" rel="noopener">README</a> 中的 CMake 步驟操作。',
+      '也可以不帶參數執行 <code>macinfer pull</code>、<code>macinfer chat</code> 或 <code>macinfer serve</code> 來互動挑選模型。想從原始碼建置？請依照 <a class="text-link" href="https://github.com/macinfer/macinfer/blob/main/README.zh-TW.md" data-repo-path="blob/main/README.zh-TW.md" data-readme-link="true" target="_blank" rel="noopener">README</a> 中的 CMake 步驟操作。',
     "server.leadHtml":
       "<code>macinfer serve</code> 會在 <code>127.0.0.1:8740</code> 啟動僅本機可連線的伺服器，支援三種 API：",
     "bench.leadHtml":

@@ -193,7 +193,8 @@ private:
     std::vector<Reader::RequestId> slot_reads_; // the read that fills each slot
     StoreStats stats_;
     int prefetch_reserve_ = 0;
-    bool open_ = false; // between begin_acquire() and the wait_any() that ends it
+    std::size_t loading_count_ = 0; // slots with an active read in flight
+    bool open_ = false;             // between begin_acquire() and the wait_any() that ends it
 };
 
 } // namespace macinfer::experts

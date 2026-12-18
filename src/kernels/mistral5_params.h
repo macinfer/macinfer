@@ -1,0 +1,142 @@
+// Shared parameter structs for the Mistral 5 Metal 4 kernels (design doc: Kernels).
+// Both C++ host code and Metal Shading Language include this file.
+#pragma once
+
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+#define MACINFER_M5_U32 uint
+#define MACINFER_M5_U64 ulong
+#else
+#include <cstdint>
+#define MACINFER_M5_U32 std::uint32_t
+#define MACINFER_M5_U64 std::uint64_t
+namespace macinfer::kernels {
+#endif
+
+#define MACINFER_MISTRAL5_THREADS 256u
+#define MACINFER_MISTRAL5_ROWS_PER_GROUP 8u
+#define MACINFER_MISTRAL5_GDP_THREADS 128u
+#define MACINFER_MISTRAL5_TOPK_THREADS 1024u
+#define MACINFER_MISTRAL5_MAX_STREAMS 8u
+#define MACINFER_MISTRAL5_MAX_GDP_KDIM 256u
+#define MACINFER_MISTRAL5_MAX_GDP_VDIM 128u
+#define MACINFER_MISTRAL5_MAX_HOUSEHOLDER 4u
+#define MACINFER_MISTRAL5_MAX_HEAD_DIM 256u
+#define MACINFER_MISTRAL5_MAX_EXPERTS 1024u
+#define MACINFER_MISTRAL5_MAX_TOPK_EXPERTS 32u
+
+struct Mistral5MatvecParams {
+    MACINFER_M5_U32 rows;
+    MACINFER_M5_U32 cols;
+};
+
+struct Mistral5NormParams {
+    MACINFER_M5_U32 size;
+    float eps;
+};
+
+struct Mistral5WideReadNormParams {
+    MACINFER_M5_U32 hidden;
+    MACINFER_M5_U32 num_streams;
+    float eps;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5WideWriteParams {
+    MACINFER_M5_U32 hidden;
+    MACINFER_M5_U32 num_streams;
+    float max_forget;
+    MACINFER_M5_U32 has_extra;
+};
+
+struct Mistral5ClampedRelu2Params {
+    MACINFER_M5_U32 count;
+    float clamp_scale;
+};
+
+struct Mistral5AddParams {
+    MACINFER_M5_U32 count;
+};
+
+struct Mistral5RouterParams {
+    MACINFER_M5_U32 num_experts;
+    MACINFER_M5_U32 topk;
+    MACINFER_M5_U32 has_bias;
+    MACINFER_M5_U32 bias_on_logits;
+    float routed_scale;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5ExpertProduct {
+    MACINFER_M5_U64 w1_codes;
+    MACINFER_M5_U64 w1_scales;
+    MACINFER_M5_U64 w2_codes;
+    MACINFER_M5_U64 w2_scales;
+};
+
+struct Mistral5ExpertW1Params {
+    MACINFER_M5_U32 rows; // moe_intermediate
+    MACINFER_M5_U32 cols; // moe_latent (multiple of 32)
+    MACINFER_M5_U32 k;    // experts_per_token
+    float clamp_scale;
+};
+
+struct Mistral5ExpertW2Params {
+    MACINFER_M5_U32 rows; // moe_latent
+    MACINFER_M5_U32 cols; // moe_intermediate (multiple of 32)
+    MACINFER_M5_U32 k;    // experts_per_token
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5ConvParams {
+    MACINFER_M5_U32 q_width;
+    MACINFER_M5_U32 k_width;
+    MACINFER_M5_U32 v_width;
+    MACINFER_M5_U32 taps;
+    MACINFER_M5_U32 state_rows;
+    MACINFER_M5_U32 head;
+};
+
+struct Mistral5GdpParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 k_dim;
+    MACINFER_M5_U32 v_dim;
+    MACINFER_M5_U32 num_householder;
+    MACINFER_M5_U32 has_lower_bound;
+    float lower_bound;
+    float eps;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5StoreKvParams {
+    MACINFER_M5_U32 head_dim;
+    MACINFER_M5_U32 index_dim;
+    MACINFER_M5_U32 position;
+    MACINFER_M5_U32 has_indexer;
+};
+
+struct Mistral5IndexScoreParams {
+    MACINFER_M5_U32 positions; // position + 1
+    MACINFER_M5_U32 index_heads;
+    MACINFER_M5_U32 index_dim;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5TopkParams {
+    MACINFER_M5_U32 positions; // position + 1
+    MACINFER_M5_U32 topk;
+};
+
+struct Mistral5AttnParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 head_dim;
+    MACINFER_M5_U32 count; // min(position + 1, topk)
+    float scale;
+};
+
+#ifndef __METAL_VERSION__
+} // namespace macinfer::kernels
+#endif
+
+#undef MACINFER_M5_U32
+#undef MACINFER_M5_U64

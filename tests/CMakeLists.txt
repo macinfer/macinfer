@@ -140,6 +140,7 @@ add_executable(macinfer_tests
   model/mistral5_linear_test.cpp
   model/mistral5_model_test.cpp
   model/mistral5_repack_test.cpp
+  model/mistral5_gpu_test.cpp
   end_to_end/gpt_oss_greedy_test.cpp
   end_to_end/deepseek_v4_chat_test.cpp
   end_to_end/inkling2_chat_test.cpp

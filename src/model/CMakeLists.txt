@@ -99,6 +99,8 @@ target_sources(macinfer_engine PRIVATE
   mistral5/layer.cpp
   mistral5/weights.cpp
   mistral5/model.cpp
+  mistral5/gpu_runner.cpp
+  mistral5/runner.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

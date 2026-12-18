@@ -34,3 +34,6 @@
 #include "glm5_next_dsa.h"
 #include "gemma4_ops.h"
 #include "gemma4_attention.h"
+#include "mistral5_ops.h"
+#include "mistral5_gdp.h"
+#include "mistral5_dsa.h"

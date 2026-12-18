@@ -240,19 +240,20 @@ inline constexpr auto kPlanOptions = std::to_array<OptionHelp>({
     {"--steps", "", "Also list each step inside each segment"},
 });
 
-// The examples use the default models folder, ~/.macinfer/models, and the folder names that
-// pull gives. The token ids are those of tests/data/gpt-oss-20b/tokenizer_cases.jsonl.
+// The examples use short names for pull, chat, serve, and rm, and ~/.macinfer/models for commands
+// that take a folder path. The token ids are those of tests/data/gpt-oss-20b/tokenizer_cases.jsonl.
 inline constexpr auto kTopExamples = std::to_array<ExampleHelp>({
-    {"macinfer pull inkling-2-mini", "Download Inkling-2-Mini and prepare it"},
-    {"macinfer chat ~/.macinfer/models/inkling-2-mini", "Chat with it in the terminal"},
-    {"macinfer serve ~/.macinfer/models/inkling-2-mini",
-     "Serve it to coding agents on http://127.0.0.1:8740"},
+    {"macinfer pull", "Pick a model for this Mac and download it"},
+    {"macinfer chat", "Pick an installed model and chat in the terminal"},
+    {"macinfer serve", "Serve a model and print setup for a coding agent"},
+    {"macinfer chat qwen4-35b-a3b-fp8", "Start a chat directly by model name"},
     {"macinfer models", "List the model folders and their state"},
     {"macinfer bench ~/.macinfer/models/inkling-2-mini", "Measure its speed on this Mac"},
 });
 
 inline constexpr auto kPullExamples = std::to_array<ExampleHelp>({
-    {"macinfer pull", "List the models that pull knows by name"},
+    {"macinfer pull",
+     "Open the interactive model picker on a terminal, or list short names in a pipe"},
     {"macinfer pull inkling-2-mini", "Download Inkling-2-Mini and prepare it"},
     {"macinfer pull thinkingmachines/Inkling-2-Mini@main",
      "Download a Hugging Face repo at one revision"},
@@ -261,19 +262,20 @@ inline constexpr auto kPullExamples = std::to_array<ExampleHelp>({
 });
 
 inline constexpr auto kChatExamples = std::to_array<ExampleHelp>({
-    {"macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8", "Chat with Qwen 4"},
-    {"macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8 --effort off",
+    {"macinfer chat", "Pick an installed model and thinking mode"},
+    {"macinfer chat qwen4-35b-a3b-fp8", "Chat with Qwen 4 by short name"},
+    {"macinfer chat qwen4-35b-a3b-fp8 --effort off",
      "Chat with Qwen 4, and do not let it think before it answers"},
-    {"macinfer chat ~/.macinfer/models/deepseek-v4-flash-0731 --cache-gb 12",
+    {"macinfer chat deepseek-v4-flash-0731 --cache-gb 12",
      "Chat with DeepSeek-V4, and keep 12 GB of experts in RAM"},
 });
 
 inline constexpr auto kServeExamples = std::to_array<ExampleHelp>({
-    {"macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8",
-     "Serve Qwen 4 on http://127.0.0.1:8740"},
-    {"macinfer serve ~/.macinfer/models/inkling-2-mini --context 131072",
+    {"macinfer serve", "Pick an installed model and print coding agent setup"},
+    {"macinfer serve qwen4-35b-a3b-fp8", "Serve Qwen 4 on http://127.0.0.1:8740"},
+    {"macinfer serve inkling-2-mini --context 131072",
      "Serve Inkling-2-Mini with 131072 positions for one conversation"},
-    {"macinfer serve ~/.macinfer/models/qwen4-35b-a3b-fp8 --api-key-file key.txt",
+    {"macinfer serve qwen4-35b-a3b-fp8 --api-key-file key.txt",
      "Accept only requests with the key in key.txt"},
 });
 
@@ -690,7 +692,7 @@ inline std::string examples_text(std::span<const ExampleHelp> examples) {
 inline constexpr std::string_view kTagline = "Run large mixture-of-experts models on your Mac.";
 inline constexpr std::string_view kIntro =
     "MacInfer keeps the most used experts in RAM and reads the others from the SSD, so a model "
-    "can be larger than the RAM. Run \"macinfer pull\" to download a model.";
+    "can be larger than the RAM. Run \"macinfer pull\" to pick and download a model.";
 
 // The flags that macinfer reads before a command.
 inline constexpr std::array<std::string_view, 4> kTopFlags = {"--help", "--version", "-h", "-v"};

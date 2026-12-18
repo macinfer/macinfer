@@ -30,7 +30,7 @@ macinfer pull glm-5.3-flash
 macinfer pull gemma-4-26b-a4b-it
 ```
 
-Run `macinfer pull` without a model to list the short names. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run. It also refuses a Qwen 4 or GLM-5.3-Flash release in BF16. MacInfer runs these two models only from their FP8 releases, and it never quantizes weights.
+Run `macinfer pull` without a model on a terminal to open an interactive picker that shows which models fit your Mac RAM and free SSD space. In a pipe or with `MACINFER_NON_INTERACTIVE=1`, it lists the short names instead. A Hugging Face repo id such as `thinkingmachines/Inkling-2-Mini` also works. Add `@<branch>`, `@<tag>` or `@<commit>` to pick a revision. A short name gets the commit that MacInfer was tested with. Pull refuses a repo whose `config.json` names a model family that MacInfer does not run. It also refuses a Qwen 4 or GLM-5.3-Flash release in BF16. MacInfer runs these two models only from their FP8 releases, and it never quantizes weights.
 
 The pull works in this order:
 
@@ -63,10 +63,11 @@ macinfer info ~/.macinfer/models/qwen4-35b-a3b-fp8
 
 ## Chat in the terminal
 
-`macinfer chat` starts a conversation with a model folder. Each answer shows its speed and the positions that the conversation uses:
+`macinfer chat` starts a conversation with a model by short name or folder path. Run `macinfer chat` with no model on a terminal to pick an installed model and a thinking mode. Each answer shows its speed and the positions that the conversation uses:
 
 ```bash
-macinfer chat ~/.macinfer/models/qwen4-35b-a3b-fp8
+macinfer chat
+macinfer chat qwen4-35b-a3b-fp8
 ```
 
 The context is the number of positions for the whole conversation, 16,384 by default. A thinking model writes its reasoning before its answer, and the reasoning counts as new tokens. For Qwen 4, Inkling-2-Mini, GLM-5.3-Flash, and Gemma 4, an answer can use every position that is left in the context. For DeepSeek-V4, an answer stops at 4,096 new tokens by default. If you set `--max-tokens`, each answer stops at that limit. If an answer stops at a limit, chat tells you what to do next: type "continue", start a new conversation with `/reset`, or start chat with a larger `--context`. A larger context uses more RAM.
@@ -100,10 +101,11 @@ Clients send the key in the `x-api-key` header or as a Bearer token. If you star
 
 ### Start the server
 
-Start the server with a repacked model folder and your key file:
+Run `macinfer serve` with no arguments on a terminal to pick an installed model, recover from a busy port, and print or copy setup instructions for a coding agent. You can also pass a short model name or folder path directly:
 
 ```bash
-macinfer serve ~/.macinfer/models/inkling-2-mini --api-key-file ~/.macinfer-key
+macinfer serve
+macinfer serve inkling-2-mini --api-key-file ~/.macinfer-key
 ```
 
 Point `curl` or any Anthropic SDK to `http://127.0.0.1:8740`:

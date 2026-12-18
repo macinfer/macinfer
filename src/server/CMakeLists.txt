@@ -21,4 +21,5 @@ target_sources(macinfer_engine PRIVATE
   qwen4/format.cpp
   glm5_next/format.cpp
   gemma4/format.cpp
+  mistral5/format.cpp
 )

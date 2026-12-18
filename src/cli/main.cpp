@@ -61,6 +61,7 @@
 #include "generate/generation_config.hpp"
 #include "generate/glm5_next_conversation.hpp"
 #include "generate/inkling2_conversation.hpp"
+#include "generate/mistral5_conversation.hpp"
 #include "generate/qwen4_conversation.hpp"
 #include "generate/session.hpp"
 #include "generate/state_slots.hpp"
@@ -79,6 +80,7 @@
 #include "model/gpt_oss/weights.hpp"
 #include "model/inkling2/runner.hpp"
 #include "model/kv_cache.hpp"
+#include "model/mistral5/runner.hpp"
 #include "model/qwen4/runner.hpp"
 #include "profile/bench.hpp"
 #include "profile/profile.hpp"
@@ -87,6 +89,7 @@
 #include "server/gemma4/format.hpp"
 #include "server/glm5_next/format.hpp"
 #include "server/inkling2/format.hpp"
+#include "server/mistral5/format.hpp"
 #include "server/qwen4/format.hpp"
 #include "server/shared/serve.hpp"
 #include "tokenizer/bpe.hpp"
@@ -95,6 +98,7 @@
 #include "tokenizer/gemma4_chat.hpp"
 #include "tokenizer/glm5_next_chat.hpp"
 #include "tokenizer/inkling2_chat.hpp"
+#include "tokenizer/mistral5_chat.hpp"
 #include "tokenizer/qwen4_chat.hpp"
 
 // The environment of this process, for the macinfer-repack child of `macinfer pull`.
@@ -335,6 +339,25 @@ std::optional<bool> gemma4_thinking(const std::vector<std::string>& args) {
     return std::nullopt;
 }
 
+// Mistral 5's --effort: high (the default), low, max, or off/none (mistral5_chat.hpp).
+struct Mistral5Mode {
+    bool thinking = true;
+    std::string effort = "high";
+};
+
+std::optional<Mistral5Mode> mistral5_mode(const std::vector<std::string>& args) {
+    const auto value = flag_value(args, "--effort").value_or("high");
+    if (value == "off" || value == "none") {
+        return Mistral5Mode{.thinking = false, .effort = "high"};
+    }
+    if (tokenizer::is_mistral5_effort(value)) {
+        return Mistral5Mode{.thinking = true, .effort = value};
+    }
+    std::println(stderr, "error: --effort for Mistral 5 is low, high, max, off or none, got \"{}\"",
+                 value);
+    return std::nullopt;
+}
+
 int cmd_device() {
     const metal::ScopedPool pool;
     auto device = metal::Device::create_default();
@@ -406,8 +429,10 @@ int cmd_info(const std::vector<std::string>& args) {
         return 2;
     }
     const std::filesystem::path dir = args[0];
-    if (std::error_code error; !std::filesystem::is_regular_file(dir / "config.json", error)) {
-        std::println(stderr, "error: {} is not a model folder: it has no config.json",
+    if (std::error_code error; !std::filesystem::is_regular_file(dir / "config.json", error) &&
+                               !std::filesystem::is_regular_file(dir / "params.json", error)) {
+        std::println(stderr,
+                     "error: {} is not a model folder: it has no config.json or params.json",
                      dir.string());
         return 1;
     }
@@ -500,8 +525,12 @@ int cmd_info(const std::vector<std::string>& args) {
 // The tokenizer.json of a model folder. A Qwen 4 release keeps it in tokenizer-compat/
 // (qwen4::tokenizer_path()), and the other families keep it in the folder itself.
 std::filesystem::path tokenizer_file(const std::filesystem::path& dir) {
-    if (model_family(dir) == Family::Qwen4) {
+    const Family family = model_family(dir);
+    if (family == Family::Qwen4) {
         return qwen4::tokenizer_path(dir);
+    }
+    if (family == Family::Mistral5) {
+        return dir / "tekken.json";
     }
     return dir / "tokenizer.json";
 }
@@ -615,6 +644,29 @@ int cmd_chat_prompt(const std::vector<std::string>& args) {
         if (auto tokenizer =
                 tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tokenizer.json")) {
             if (auto ids = tokenizer::encode_gemma4_prompt(*tokenizer, *pieces)) {
+                std::println(stderr, "{} tokens", ids->size());
+            }
+        }
+        return 0;
+    }
+    if (model_family(args[0]) == Family::Mistral5) {
+        const auto mode = mistral5_mode(args);
+        if (!mode) {
+            return 2;
+        }
+        auto pieces = tokenizer::render_mistral5_pieces(
+            messages, {.reasoning_effort = mode->effort, .thinking = mode->thinking});
+        if (!pieces) {
+            return report(pieces.error());
+        }
+        std::string text;
+        for (const tokenizer::Mistral5Piece& piece : *pieces) {
+            text += piece.text;
+        }
+        std::println("{}", text);
+        if (auto tokenizer =
+                tokenizer::BpeTokenizer::load(std::filesystem::path(args[0]) / "tekken.json")) {
+            if (auto ids = tokenizer::encode_mistral5_prompt(*tokenizer, *pieces)) {
                 std::println(stderr, "{} tokens", ids->size());
             }
         }
@@ -958,7 +1010,7 @@ int cmd_generate_deepseek(const std::vector<std::string>& args) {
     if (!setup) {
         return 2;
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -1096,6 +1148,7 @@ int cmd_chat_inkling2(const std::vector<std::string>& args);
 int cmd_chat_qwen4(const std::vector<std::string>& args);
 int cmd_chat_glm5_next(const std::vector<std::string>& args);
 int cmd_chat_gemma4(const std::vector<std::string>& args);
+int cmd_chat_mistral5(const std::vector<std::string>& args);
 
 // Lists installed model folders under `dir`, returning an empty list if `dir` does not exist.
 std::vector<server::ModelFolder> installed_model_folders(const std::filesystem::path& dir) {
@@ -1224,10 +1277,13 @@ int cmd_chat(const std::vector<std::string>& given) {
     if (model_family(dir) == Family::Gemma4) {
         return cmd_chat_gemma4(args);
     }
+    if (model_family(dir) == Family::Mistral5) {
+        return cmd_chat_mistral5(args);
+    }
     if (model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
-                     "error: chat runs DeepSeek-V4, Inkling-2-Mini, Qwen 4, GLM-5.3-Flash and "
-                     "Gemma 4 only; {} is none of them. Use generate for gpt-oss.",
+                     "error: chat runs DeepSeek-V4, Inkling-2-Mini, Qwen 4, GLM-5.3-Flash, "
+                     "Gemma 4 and Mistral 5 only; {} is none of them. Use generate for gpt-oss.",
                      dir.string());
         return 2;
     }
@@ -1244,7 +1300,7 @@ int cmd_chat(const std::vector<std::string>& given) {
     if (!setup) {
         return 2;
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -1406,7 +1462,7 @@ int cmd_generate_inkling2(const std::vector<std::string>& args) {
     if (!setup) {
         return 2;
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -1483,7 +1539,7 @@ int cmd_chat_inkling2(const std::vector<std::string>& args) {
     if (!flag_value(args, "--max-tokens")) {
         setup->generate.max_new_tokens = static_cast<int>(setup->runner.max_context);
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -1871,7 +1927,7 @@ int cmd_generate_glm5_next(const std::vector<std::string>& args) {
     if (!setup) {
         return 2;
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -1931,7 +1987,7 @@ int cmd_chat_glm5_next(const std::vector<std::string>& args) {
     if (!flag_value(args, "--max-tokens")) {
         setup->generate.max_new_tokens = static_cast<int>(setup->runner.max_context);
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -2085,7 +2141,7 @@ int cmd_generate_gemma4(const std::vector<std::string>& args) {
     if (!setup) {
         return 2;
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -2143,7 +2199,7 @@ int cmd_chat_gemma4(const std::vector<std::string>& args) {
     if (!flag_value(args, "--max-tokens")) {
         setup->generate.max_new_tokens = static_cast<int>(setup->runner.max_context);
     }
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -2166,6 +2222,224 @@ int cmd_chat_gemma4(const std::vector<std::string>& args) {
     const bool color = isatty(STDERR_FILENO) != 0;
     std::println(stderr, "Gemma 4, {}. /help lists the commands.",
                  setup->thinking ? "thinking on" : "thinking off");
+    while (auto message = read_message(terminal)) {
+        if (message->empty()) {
+            continue;
+        }
+        if (terminal) {
+            add_history(message->c_str());
+        }
+        if (*message == "/exit" || *message == "/quit") {
+            break;
+        }
+        if (*message == "/help") {
+            std::println(stderr, "{}", kChatHelp);
+            continue;
+        }
+        if (*message == "/stats") {
+            std::println(stderr, "{}; {} of {} positions used", model->stats(),
+                         conversation->context_tokens(), model->max_context);
+            continue;
+        }
+        if (*message == "/reset") {
+            conversation->reset();
+            std::println(stderr, "new conversation");
+            continue;
+        }
+        ReasoningPrinter printer{.show = !has_flag(args, "--hide-reasoning"), .color = color};
+        auto turn = [&] {
+            const InterruptScope interrupt;
+            return conversation->say(*message, printer.output(),
+                                     [] { return g_interrupted.load(); });
+        }();
+        printer.end();
+        std::println("");
+        std::fflush(stdout);
+        if (!turn) {
+            report(turn.error());
+            std::println(stderr,
+                         "/reset starts a new conversation. A conversation longer than {} "
+                         "positions needs a larger --context.",
+                         model->max_context);
+            continue;
+        }
+        const auto& stats = turn->generation.stats;
+        std::println(stderr,
+                     "{}[{} tokens read in {:.1f} s, {} written at {:.1f} tokens/s, "
+                     "stopped at {}; {} of {} positions]{}",
+                     color ? "\x1b[2m" : "", turn->fed.size(), stats.prefill_seconds,
+                     stats.new_tokens, stats.decode_tokens_per_second(),
+                     stop_text(turn->generation.stop), conversation->context_tokens(),
+                     model->max_context, color ? "\x1b[0m" : "");
+        if (turn->generation.stop == generate::StopReason::MaxTokens) {
+            std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "",
+                         chat_limit_note(turn->max_new_tokens, setup->generate.max_new_tokens),
+                         color ? "\x1b[0m" : "");
+        }
+        for (const std::string& note : model->cache_notes()) {
+            std::println(stderr, "{}[{}]{}", color ? "\x1b[2m" : "", note, color ? "\x1b[0m" : "");
+        }
+    }
+    return 0;
+}
+
+// ----- Mistral 5 NemoChonk -----
+
+struct Mistral5Setup {
+    mistral5::RunnerOptions runner;
+    generate::GenerateOptions generate;
+    Mistral5Mode mode;
+    std::uint64_t seed = 0;
+};
+
+std::optional<Mistral5Setup> mistral5_setup(const std::vector<std::string>& args,
+                                            const tokenizer::BpeTokenizer& tokenizer,
+                                            double default_context, double default_max_tokens) {
+    const auto mode = mistral5_mode(args);
+    const auto max_tokens = number_flag(args, "--max-tokens", default_max_tokens, 1, true);
+    // NemoChonk model card defaults: temperature 1.0, top_p 1.0.
+    const auto temperature = number_flag(args, "--temperature", 1.0, 0, true);
+    const auto top_p = number_flag(args, "--top-p", 1.0);
+    const auto context = number_flag(args, "--context", default_context, 1, true);
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto guesses = number_flag(args, "--prefetch-guesses", 0, 0, true);
+    const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 1, true);
+    const auto seed = seed_flag(args);
+    if (!mode || !max_tokens || !temperature || !top_p || !context || !cache_gb || !guesses ||
+        !prefill_chunk || !seed) {
+        return std::nullopt;
+    }
+    const auto eos = tokenizer.token_id(tokenizer::kMistral5Eos);
+    if (!eos) {
+        std::println(stderr, "error: tekken.json is missing {}", tokenizer::kMistral5Eos);
+        return std::nullopt;
+    }
+    Mistral5Setup setup;
+    setup.mode = *mode;
+    setup.seed = *seed;
+    setup.runner.max_context = static_cast<std::int64_t>(*context);
+    setup.runner.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    setup.runner.shrink_cache = !has_flag(args, "--fixed-cache");
+    setup.runner.prefetch = !has_flag(args, "--no-prefetch");
+    setup.runner.prefetch_guesses = static_cast<int>(*guesses);
+    setup.runner.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
+    setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
+    setup.generate.stop_tokens = {*eos};
+    setup.generate.sampling = {.temperature = static_cast<float>(*temperature),
+                               .top_p = static_cast<float>(*top_p),
+                               .seed = *seed};
+    return setup;
+}
+
+int cmd_generate_mistral5(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    const auto positional =
+        positional_args(args, kGenerateMistral5WithValue, kGenerateMistral5Alone);
+    if (!positional) {
+        return 2;
+    }
+    std::string prompt;
+    if (auto file = flag_value(args, "--prompt-file")) {
+        auto text = read_text_file(*file);
+        if (!text) {
+            return report(text.error());
+        }
+        prompt = std::move(*text);
+    } else if (positional->size() == 1) {
+        prompt = positional->front();
+    } else {
+        std::println(stderr, "error: give one prompt, as text or with --prompt-file <file>");
+        return 2;
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tekken.json");
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    const auto setup = mistral5_setup(args, *tokenizer, 8192, 2048);
+    if (!setup) {
+        return 2;
+    }
+    auto model = mistral5::open_runner(dir, setup->runner);
+    if (!model) {
+        return report(model.error());
+    }
+    std::println(stderr, "{}", model->description);
+    auto conversation =
+        generate::Mistral5Conversation::create(*tokenizer, model->step, model->reset,
+                                               {.system = flag_value(args, "--system").value_or(""),
+                                                .reasoning_effort = setup->mode.effort,
+                                                .thinking = setup->mode.thinking,
+                                                .generate = setup->generate});
+    if (!conversation) {
+        return report(conversation.error());
+    }
+    ReasoningPrinter printer{.show = has_flag(args, "--show-reasoning")};
+    auto turn = conversation->say(prompt, printer.output());
+    printer.end();
+    std::println("");
+    std::fflush(stdout);
+    if (!turn) {
+        return report(turn.error());
+    }
+    const auto& stats = turn->generation.stats;
+    std::println(stderr,
+                 "prompt:  {} tokens in {:.3f} s ({:.1f} tokens/s), Mistral 5 chat format, {}",
+                 turn->fed.size(), stats.prefill_seconds, stats.prefill_tokens_per_second(),
+                 setup->mode.thinking ? std::format("effort {}", setup->mode.effort)
+                                      : std::string("thinking off"));
+    std::println(stderr, "decode:  {} new tokens, {:.1f} tokens/s, stopped at {}, seed {}",
+                 stats.new_tokens, stats.decode_tokens_per_second(),
+                 stop_text(turn->generation.stop), setup->seed);
+    for (const std::string& note : model->cache_notes()) {
+        std::println(stderr, "{}", note);
+    }
+    std::println(stderr, "{}", model->stats());
+    return 0;
+}
+
+int cmd_chat_mistral5(const std::vector<std::string>& args) {
+    const std::filesystem::path dir = args[0];
+    const auto positional = positional_args(args, kMistral5WithValue, kChatMistral5Alone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: chat reads its messages from the input, not from \"{}\"",
+                     positional->front());
+        return 2;
+    }
+    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tekken.json");
+    if (!tokenizer) {
+        return report(tokenizer.error());
+    }
+    auto setup = mistral5_setup(args, *tokenizer, 16384, 4096);
+    if (!setup) {
+        return 2;
+    }
+    if (!flag_value(args, "--max-tokens")) {
+        setup->generate.max_new_tokens = static_cast<int>(setup->runner.max_context);
+    }
+    std::println(stderr, "Loading the model into memory...");
+    auto model = mistral5::open_runner(dir, setup->runner);
+    if (!model) {
+        return report(model.error());
+    }
+    std::println(stderr, "{}", model->description);
+    auto conversation =
+        generate::Mistral5Conversation::create(*tokenizer, model->step, model->reset,
+                                               {.system = flag_value(args, "--system").value_or(""),
+                                                .reasoning_effort = setup->mode.effort,
+                                                .thinking = setup->mode.thinking,
+                                                .generate = setup->generate,
+                                                .max_context = model->max_context});
+    if (!conversation) {
+        return report(conversation.error());
+    }
+    const bool terminal = isatty(STDIN_FILENO) != 0;
+    const bool color = isatty(STDERR_FILENO) != 0;
+    std::println(stderr, "Mistral 5, {}. /help lists the commands.",
+                 setup->mode.thinking ? std::format("effort {}", setup->mode.effort)
+                                      : std::string("thinking off"));
     while (auto message = read_message(terminal)) {
         if (message->empty()) {
             continue;
@@ -2251,7 +2525,11 @@ std::string slot_key(const std::filesystem::path& dir) {
     };
     const auto mix_word = [&](std::uint64_t value) { mix(std::as_bytes(std::span(&value, 1))); };
     mix_word(generate::StateSlots::kFormatVersion);
-    std::ifstream config(dir / "config.json", std::ios::binary);
+    std::error_code cfg_err;
+    const std::filesystem::path cfg_path =
+        std::filesystem::is_regular_file(dir / "params.json", cfg_err) ? dir / "params.json"
+                                                                       : dir / "config.json";
+    std::ifstream config(cfg_path, std::ios::binary);
     const std::string text{std::istreambuf_iterator<char>(config), {}};
     mix(std::as_bytes(std::span(text)));
     for (const char* name : {"experts.bin", "experts.json", "fixed.safetensors"}) {
@@ -2891,6 +3169,7 @@ int cmd_serve_inkling2(const std::vector<std::string>& args, const ServeUiOption
 int cmd_serve_qwen4(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
 int cmd_serve_glm5_next(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
 int cmd_serve_gemma4(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
+int cmd_serve_mistral5(const std::vector<std::string>& args, const ServeUiOptions& ui = {});
 
 int cmd_serve(const std::vector<std::string>& given, bool prompt_agent) {
     std::vector<std::string> args = given;
@@ -2987,10 +3266,13 @@ int cmd_serve(const std::vector<std::string>& given, bool prompt_agent) {
     if (!dir.empty() && model_family(dir) == Family::Gemma4) {
         return cmd_serve_gemma4(args, ui);
     }
+    if (!dir.empty() && model_family(dir) == Family::Mistral5) {
+        return cmd_serve_mistral5(args, ui);
+    }
     if (!dir.empty() && model_family(dir) != Family::DeepseekV4) {
         std::println(stderr,
-                     "error: serve runs DeepSeek-V4, Inkling-2-Mini, Qwen 4, GLM-5.3-Flash and "
-                     "Gemma 4; {} is a folder of none of them",
+                     "error: serve runs DeepSeek-V4, Inkling-2-Mini, Qwen 4, GLM-5.3-Flash, "
+                     "Gemma 4 and Mistral 5; {} is a folder of none of them",
                      dir.string());
         return 2;
     }
@@ -3126,7 +3408,11 @@ std::string inkling2_slot_key(const std::filesystem::path& dir) {
     };
     const auto mix_word = [&](std::uint64_t value) { mix(std::as_bytes(std::span(&value, 1))); };
     mix_word(generate::StateSlots::kFormatVersion);
-    std::ifstream config(dir / "config.json", std::ios::binary);
+    std::error_code cfg_err;
+    const std::filesystem::path cfg_path =
+        std::filesystem::is_regular_file(dir / "params.json", cfg_err) ? dir / "params.json"
+                                                                       : dir / "config.json";
+    std::ifstream config(cfg_path, std::ios::binary);
     const std::string text{std::istreambuf_iterator<char>(config), {}};
     mix(std::as_bytes(std::span(text)));
     for (const char* name : {"experts.bin", "experts.json", "fixed.safetensors"}) {
@@ -3302,7 +3588,11 @@ std::string repack_slot_key(const std::filesystem::path& dir, std::string_view f
     };
     const auto mix_word = [&](std::uint64_t value) { mix(std::as_bytes(std::span(&value, 1))); };
     mix_word(generate::StateSlots::kFormatVersion);
-    std::ifstream config(dir / "config.json", std::ios::binary);
+    std::error_code cfg_err;
+    const std::filesystem::path cfg_path =
+        std::filesystem::is_regular_file(dir / "params.json", cfg_err) ? dir / "params.json"
+                                                                       : dir / "config.json";
+    std::ifstream config(cfg_path, std::ios::binary);
     const std::string text{std::istreambuf_iterator<char>(config), {}};
     mix(std::as_bytes(std::span(text)));
     for (const char* name : repack_files) {
@@ -3740,10 +4030,148 @@ int cmd_serve_gemma4(const std::vector<std::string>& args, const ServeUiOptions&
     return run_serve_with_recovery(loader, first, std::move(options), "Gemma 4", ui);
 }
 
+// `serve` for Mistral 5 NemoChonk: using the shared server (server/shared/serve.hpp) and the
+// Mistral 5 format (server/mistral5/format.hpp).
+int cmd_serve_mistral5(const std::vector<std::string>& args, const ServeUiOptions& ui_in) {
+    const std::filesystem::path dir = args[0];
+    const auto positional = positional_args(args, kServeMistral5WithValue, kServeAlone);
+    if (!positional) {
+        return 2;
+    }
+    if (!positional->empty()) {
+        std::println(stderr, "error: serve takes one model folder first, and no text; got \"{}\"",
+                     positional->front());
+        return 2;
+    }
+    const auto temperature = number_flag(args, "--temperature", 1.0, 0, true);
+    const auto top_p = number_flag(args, "--top-p", 1.0);
+    const auto seed = seed_flag(args);
+    const auto context = number_flag(args, "--context", serve_context(Family::Mistral5), 1, true);
+    const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
+    const auto guesses = number_flag(args, "--prefetch-guesses", 0, 0, true);
+    const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 1, true);
+    const auto port = number_flag(args, "--port", 8740, 1, true);
+    const auto checkpoints = number_flag(args, "--checkpoints", 4, 0, true);
+    const auto park_mb = number_flag(args, "--park-mb", 1024, 0, true);
+    const auto slot_gb = number_flag(args, "--slot-gb", 8, 0, true);
+    if (!temperature || !top_p || !seed || !context || !cache_gb || !guesses || !prefill_chunk ||
+        !port || *port > 65535 || !checkpoints || !park_mb || !slot_gb) {
+        if (port && *port > 65535) {
+            std::println(stderr, "error: --port is at most 65535");
+        }
+        return 2;
+    }
+    mistral5::RunnerOptions runner_flags;
+    runner_flags.max_context = static_cast<std::int64_t>(*context);
+    runner_flags.cache_bytes = static_cast<std::uint64_t>(*cache_gb * kGB);
+    runner_flags.shrink_cache = !has_flag(args, "--fixed-cache");
+    runner_flags.prefetch = !has_flag(args, "--no-prefetch");
+    runner_flags.prefetch_guesses = static_cast<int>(*guesses);
+    runner_flags.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
+    runner_flags.rolling_copies = static_cast<std::size_t>(*checkpoints) + 1;
+    runner_flags.host_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
+
+    server::shared::ServeOptions options;
+    options.http.port = static_cast<int>(*port);
+    options.http.family = "mistral5";
+    options.http.model_name = "mistral-5";
+    options.http.sampling = {.temperature = static_cast<float>(*temperature),
+                             .top_p = static_cast<float>(*top_p),
+                             .seed = *seed};
+    options.exit_with_stdin = has_flag(args, "--exit-with-stdin");
+    if (auto key_file = flag_value(args, "--api-key-file")) {
+        auto key = first_line(*key_file);
+        if (!key || key->empty()) {
+            std::println(stderr, "error: --api-key-file: no key in {}", *key_file);
+            return 2;
+        }
+        options.http.api_key = *key;
+    }
+
+    server::shared::EngineOptions engine;
+    engine.max_checkpoints = static_cast<std::size_t>(*checkpoints);
+    engine.max_park_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
+    engine.max_slot_bytes = static_cast<std::uint64_t>(*slot_gb * 1e9);
+    engine.note = [](std::string_view line) { std::println(stderr, "{}", line); };
+    std::filesystem::path slot_root;
+    if (auto chosen = flag_value(args, "--slot-dir")) {
+        slot_root = *chosen;
+    } else if (const char* home = std::getenv("HOME"); home != nullptr) {
+        slot_root = std::filesystem::path(home) / "Library" / "Caches" / "macinfer" / "slots";
+    }
+    const auto format = server::mistral5::mistral5_format();
+
+    const auto open_model =
+        [runner_flags, engine, slot_root, format](
+            const server::shared::ModelRequest& request) -> Result<server::shared::LoadedModel> {
+        const std::filesystem::path model_dir = request.path;
+        if (model_family(model_dir) != Family::Mistral5) {
+            return fail(ErrorCode::Unsupported,
+                        "this server runs Mistral 5; {} is not a Mistral 5 folder. Start another "
+                        "server for another model family",
+                        model_dir.string());
+        }
+        mistral5::RunnerOptions runner = runner_flags;
+        if (request.cache_gb) {
+            runner.cache_bytes = static_cast<std::uint64_t>(*request.cache_gb * kGB);
+        }
+        if (request.context) {
+            runner.max_context = *request.context;
+        }
+        auto tokenizer = tokenizer::BpeTokenizer::load(model_dir / "tekken.json");
+        if (!tokenizer) {
+            return forward_error(tokenizer);
+        }
+        std::println(stderr, "Loading {} into memory...", model_dir.string());
+        auto model = mistral5::open_runner(model_dir, runner);
+        if (!model) {
+            return forward_error(model);
+        }
+        std::println(stderr, "{}", model->description);
+        server::shared::LoadedModel loaded;
+        loaded.model = {.decode = model->step,
+                        .state = model->state,
+                        .reset = model->reset,
+                        .max_context = model->max_context,
+                        .cache = [use = model->cache_use] {
+                            const mistral5::CacheUse now = use();
+                            return server::CacheCounters{
+                                .bytes = now.bytes, .hits = now.hits, .misses = now.misses};
+                        }};
+        loaded.engine = engine;
+        if (engine.max_slot_bytes > 0 && !slot_root.empty()) {
+            static constexpr std::array<const char*, 3> kRepackFiles = {
+                "experts.bin", "experts.json", "fixed.safetensors"};
+            loaded.engine.slot_folder =
+                slot_root / repack_slot_key(model_dir, "mistral5", kRepackFiles);
+        }
+        loaded.tokenizer = std::make_shared<const tokenizer::BpeTokenizer>(std::move(*tokenizer));
+        loaded.format = format;
+        std::error_code error;
+        loaded.path = std::filesystem::absolute(model_dir, error).lexically_normal();
+        loaded.name = loaded.path.filename().empty() ? loaded.path.parent_path().filename()
+                                                     : loaded.path.filename();
+        return loaded;
+    };
+    server::shared::Loader loader = [open_model](const server::shared::ModelRequest& request) {
+        auto loaded = open_model(request);
+        if (!loaded) {
+            std::println(stderr, "error: the model did not load: {}", loaded.error().describe());
+        }
+        return loaded;
+    };
+
+    const server::shared::ModelRequest first{.path = dir};
+    ServeUiOptions ui = ui_in;
+    ui.context_window = static_cast<int>(runner_flags.max_context);
+    return run_serve_with_recovery(loader, first, std::move(options), "Mistral 5", ui);
+}
+
 int cmd_generate_inkling2(const std::vector<std::string>& args);
 int cmd_generate_qwen4(const std::vector<std::string>& args);
 int cmd_generate_glm5_next(const std::vector<std::string>& args);
 int cmd_generate_gemma4(const std::vector<std::string>& args);
+int cmd_generate_mistral5(const std::vector<std::string>& args);
 
 int cmd_generate(const std::vector<std::string>& args) {
     const std::filesystem::path dir = args[0];
@@ -3761,6 +4189,9 @@ int cmd_generate(const std::vector<std::string>& args) {
     }
     if (model_family(dir) == Family::Gemma4) {
         return cmd_generate_gemma4(args);
+    }
+    if (model_family(dir) == Family::Mistral5) {
+        return cmd_generate_mistral5(args);
     }
     // Options that take a value, and options that stand alone. Anything else that starts
     // with "--" is a typo, and a typo must not pass silently.
@@ -3829,7 +4260,7 @@ int cmd_generate(const std::vector<std::string>& args) {
         return 2;
     }
 
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -4085,7 +4516,7 @@ int cmd_bench(const std::vector<std::string>& args) {
     result.model = profile::bench_model_name(args[0]);
     result.family = std::string(*id);
 
-    auto tokenizer = tokenizer::BpeTokenizer::load(dir / "tokenizer.json");
+    auto tokenizer = tokenizer::BpeTokenizer::load(tokenizer_file(dir));
     if (!tokenizer) {
         return report(tokenizer.error());
     }
@@ -4148,6 +4579,22 @@ int cmd_bench(const std::vector<std::string>& args) {
         options.prefetch = false;
         options.shrink_cache = true;
         auto model = gemma4::open_runner(dir, options);
+        if (!model) {
+            return report(model.error());
+        }
+        return run_bench({.step = &model->step,
+                          .description = model->description,
+                          .stats = model->stats,
+                          .cache_bytes = [&] { return model->cache_use().bytes; }},
+                         *tokenizer, result, json);
+    }
+    if (family == Family::Mistral5) {
+        mistral5::RunnerOptions options;
+        options.max_context = profile::kBenchContext;
+        options.cache_bytes = cache_bytes;
+        options.prefetch = true;
+        options.shrink_cache = true;
+        auto model = mistral5::open_runner(dir, options);
         if (!model) {
             return report(model.error());
         }

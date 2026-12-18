@@ -83,7 +83,7 @@ public:
     };
 
 private:
-    enum class Mode { ByteLevel, SentencePiece };
+    enum class Mode { ByteLevel, SentencePiece, Tekken };
     enum class PrependScheme { Never, First, Always };
 
     BpeTokenizer(PreSplitter splitter, Mode mode) : splitter_(std::move(splitter)), mode_(mode) {}
@@ -104,6 +104,10 @@ private:
     std::size_t next_added_candidate(std::string_view text, std::size_t from) const;
     void merge_by_scan(std::vector<std::int32_t>& out, Scratch& scratch) const;
     void merge_by_heap(std::vector<std::int32_t>& out, Scratch& scratch) const;
+    void merge_tekken_scan(std::string_view piece, std::vector<std::int32_t>& out,
+                           Scratch& scratch) const;
+    void merge_tekken_heap(std::string_view piece, std::vector<std::int32_t>& out,
+                           Scratch& scratch) const;
     Status encode_ordinary(std::string_view text, bool at_start, std::vector<std::int32_t>& out,
                            Scratch& scratch) const;
 

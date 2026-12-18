@@ -46,6 +46,13 @@ MacInfer is licensed under the Apache License 2.0. The text is in [LICENSE](LICE
 - License: MIT License. Its text is at the end of this file.
 - Use: `src/model/deepseek_v4/` is a C++ port of that code. `tools/fixtures/make_deepseek_v4_fixtures.py` runs it to write reference values. The script also holds PyTorch versions of the tilelang kernels in `kernel.py`.
 
+### Mistral 5 NemoChonk reference code and Tekken v15 chat template
+
+- Source: `mistral/Mistral5-NemoChonk-Preview` (model, GDP, Sparse MQA, indexer, wide residual, MXFP4 routed experts, and tool/reasoning parsers) and `mistralai/mistral-common` (`tekken.py` and `v15_chat.jinja`). Copyright 2026 Mistral AI and vLLM contributors.
+- License: Apache License 2.0, the same text as [LICENSE](LICENSE).
+- Use: `src/model/mistral5/` and `src/kernels/mistral5_*.h` port the text model into C++ and Metal 4, `src/tokenizer/bpe.cpp` implements Tekken v15 loading and merging, `src/tokenizer/mistral5_chat.cpp` and `src/tokenizer/mistral5_parser.cpp` port the v15 chat format and output parser, and `tools/fixtures/make_mistral5_fixtures.py` writes random-weight reference values into `tests/fixtures/mistral5/`.
+- Changes: MacInfer writes the port in C++ and Metal. No file of either repository is in this repository.
+
 ### mini-infer
 
 - Source: `tests/unit/models/deepseek_v4/_v4_reference_helpers.py` of mini-infer, a project of the same author. Copyright (c) 2026 Jonathan Berhe.

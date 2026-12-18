@@ -21,6 +21,7 @@
 #include "hub/model_store.hpp"
 #include "model/gemma4/config.hpp"
 #include "model/glm5_next/config.hpp"
+#include "model/mistral5/config.hpp"
 #include "model/qwen4/config.hpp"
 
 namespace macinfer::hub {
@@ -547,13 +548,15 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     const auto listed = [&](std::string_view path) {
         return std::ranges::any_of(*files, [&](const RepoFile& file) { return file.path == path; });
     };
-    if (!listed("config.json")) {
+    const std::string_view config_file =
+        listed("config.json") ? "config.json" : (listed("params.json") ? "params.json" : "");
+    if (config_file.empty()) {
         return fail(ErrorCode::Unsupported,
-                    "{} has no config.json, so it is not a model that "
+                    "{} has no config.json or params.json, so it is not a model that "
                     "MacInfer runs",
                     ref.repo);
     }
-    auto config = fetch_text_file(hub, ref.repo, info->commit, "config.json");
+    auto config = fetch_text_file(hub, ref.repo, info->commit, config_file);
     if (!config) {
         return forward_error(config);
     }
@@ -566,7 +569,7 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
                 : std::string("none");
         return fail(ErrorCode::Unsupported,
                     "{} has model_type \"{}\". MacInfer runs gpt_oss, deepseek_v4, "
-                    "inkling2_loop, qwen4_moe, glm5_next and gemma4.",
+                    "inkling2_loop, qwen4_moe, glm5_next, gemma4 and mistral5.",
                     ref.repo, type);
     }
     // MacInfer runs Qwen 4 from its FP8 release: the repack copies the FP8 experts and n-gram
@@ -613,10 +616,24 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
         }
     }
 
+    if (family == ModelFamily::Mistral5) {
+        auto mistral = mistral5::Mistral5Config::parse(*config);
+        if (!mistral) {
+            return fail(ErrorCode::Unsupported,
+                        "{} is a Mistral 5 model that MacInfer cannot run: {}", ref.repo,
+                        mistral.error().message);
+        }
+    }
+
     // 2. The files that the engine reads.
     std::optional<std::string> index;
-    if (listed("model.safetensors.index.json")) {
-        auto text = fetch_text_file(hub, ref.repo, info->commit, "model.safetensors.index.json");
+    const std::string_view index_file =
+        listed("model.safetensors.index.json")
+            ? "model.safetensors.index.json"
+            : (listed("consolidated.safetensors.index.json") ? "consolidated.safetensors.index.json"
+                                                             : "");
+    if (!index_file.empty()) {
+        auto text = fetch_text_file(hub, ref.repo, info->commit, index_file);
         if (!text) {
             return forward_error(text);
         }

@@ -131,7 +131,8 @@ Result<std::vector<ModelFolder>> find_model_folders(const std::filesystem::path&
         // is_directory() follows a link, so a link to a model folder counts as one.
         std::error_code ignored;
         if (name.starts_with('.') || !fs::is_directory(path, ignored) ||
-            !fs::is_regular_file(path / "config.json", ignored)) {
+            (!fs::is_regular_file(path / "config.json", ignored) &&
+             !fs::is_regular_file(path / "params.json", ignored))) {
             continue;
         }
         folders.push_back({.id = name,

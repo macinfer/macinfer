@@ -20,6 +20,7 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kRepackFolder = "macinfer";
 constexpr std::string_view kIndexName = "model.safetensors.index.json";
+constexpr std::string_view kConsolidatedIndexName = "consolidated.safetensors.index.json";
 
 struct FileScan {
     std::uint64_t bytes = 0;
@@ -58,11 +59,23 @@ FileScan scan_files(const fs::path& folder) {
 // with the weight files that it lists. Without an index, the .safetensors files at the top of
 // the folder (choose_files() in hub/pull.hpp makes the same choice).
 std::vector<std::string> repack_inputs(const fs::path& folder) {
-    std::vector<std::string> inputs = {"config.json"};
+    std::vector<std::string> inputs;
     std::error_code error;
+    if (fs::is_regular_file(folder / "config.json", error)) {
+        inputs.emplace_back("config.json");
+    }
+    if (fs::is_regular_file(folder / "params.json", error)) {
+        inputs.emplace_back("params.json");
+    }
+    std::string_view index_name;
     if (fs::is_regular_file(folder / kIndexName, error)) {
-        inputs.emplace_back(kIndexName);
-        const auto text = read_text_file(folder / kIndexName);
+        index_name = kIndexName;
+    } else if (fs::is_regular_file(folder / kConsolidatedIndexName, error)) {
+        index_name = kConsolidatedIndexName;
+    }
+    if (!index_name.empty()) {
+        inputs.emplace_back(index_name);
+        const auto text = read_text_file(folder / index_name);
         if (!text) {
             return inputs;
         }
@@ -133,6 +146,7 @@ void read_source(const fs::path& folder, FolderDisk& disk) {
 bool looks_like_model_folder(const fs::path& folder) {
     std::error_code error;
     if (fs::is_regular_file(folder / "config.json", error) ||
+        fs::is_regular_file(folder / "params.json", error) ||
         fs::is_regular_file(folder / kRecordName, error) ||
         fs::is_regular_file(folder / kRepackFolder / "experts.json", error)) {
         return true;
@@ -149,7 +163,8 @@ bool looks_like_model_folder(const fs::path& folder) {
 } // namespace
 
 bool is_repack_input(std::string_view path) {
-    return path.ends_with(".safetensors") || path == kIndexName || path == "config.json";
+    return path.ends_with(".safetensors") || path == kIndexName || path == kConsolidatedIndexName ||
+           path == "config.json" || path == "params.json";
 }
 
 std::optional<fs::file_time_type> repack_time(const fs::path& folder) {

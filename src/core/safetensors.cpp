@@ -208,8 +208,14 @@ Result<std::vector<std::byte>> SafetensorsFile::read_all(const TensorInfo& tenso
 
 Result<Checkpoint> Checkpoint::open(const std::filesystem::path& dir) {
     std::vector<std::filesystem::path> paths;
-    const auto index_path = dir / "model.safetensors.index.json";
+    std::filesystem::path index_path = dir / "model.safetensors.index.json";
     std::error_code fs_error;
+    if (!std::filesystem::exists(index_path, fs_error)) {
+        const auto consolidated = dir / "consolidated.safetensors.index.json";
+        if (std::filesystem::exists(consolidated, fs_error)) {
+            index_path = consolidated;
+        }
+    }
     if (std::filesystem::exists(index_path, fs_error)) {
         auto text = read_text_file(index_path);
         if (!text) {

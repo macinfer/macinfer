@@ -88,6 +88,17 @@ target_sources(macinfer_engine PRIVATE
   gemma4/model.cpp
   gemma4/gpu_runner.cpp
   gemma4/runner.cpp
+
+  # Mistral 5 NemoChonk (Nano 95B-A7B and Flash 422B-A24B).
+  mistral5/config.cpp
+  mistral5/linear.cpp
+  mistral5/ops.cpp
+  mistral5/gdp.cpp
+  mistral5/dsa.cpp
+  mistral5/moe.cpp
+  mistral5/layer.cpp
+  mistral5/weights.cpp
+  mistral5/model.cpp
 )
 
 # The DeepSeek-V4 CPU reference multiplies float32 matrices with Accelerate's sgemm.

@@ -19,6 +19,7 @@ enum FamilyBit : unsigned {
     kQwen4 = 1U << 3U,
     kGlm5Next = 1U << 4U,
     kGemma4 = 1U << 5U,
+    kMistral5 = 1U << 6U,
 };
 
 // The options of `chat` that take a value, for each family. `generate` takes the same ones,
@@ -39,6 +40,9 @@ inline constexpr std::array<std::string_view, 10> kGlm5NextWithValue = {
 inline constexpr std::array<std::string_view, 10> kGemma4WithValue = {
     "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
     "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
+inline constexpr std::array<std::string_view, 10> kMistral5WithValue = {
+    "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
+    "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
 
 // The options of `chat` that stand alone, for each family.
 inline constexpr std::array<std::string_view, 3> kChatDeepseekAlone = {
@@ -50,6 +54,8 @@ inline constexpr std::array<std::string_view, 2> kChatQwen4Alone = {"--hide-reas
 inline constexpr std::array<std::string_view, 3> kChatGlm5NextAlone = {
     "--hide-reasoning", "--fixed-cache", "--no-prefetch"};
 inline constexpr std::array<std::string_view, 3> kChatGemma4Alone = {
+    "--hide-reasoning", "--fixed-cache", "--no-prefetch"};
+inline constexpr std::array<std::string_view, 3> kChatMistral5Alone = {
     "--hide-reasoning", "--fixed-cache", "--no-prefetch"};
 
 // The options of `generate`, for each family.
@@ -86,6 +92,11 @@ inline constexpr std::array<std::string_view, 11> kGenerateGemma4WithValue = {
     "--context", "--cache-gb", "--prefetch-guesses", "--prefill-chunk", "--prompt-file"};
 inline constexpr std::array<std::string_view, 3> kGenerateGemma4Alone = {
     "--show-reasoning", "--fixed-cache", "--no-prefetch"};
+inline constexpr std::array<std::string_view, 11> kGenerateMistral5WithValue = {
+    "--system",  "--effort",   "--max-tokens",       "--temperature",   "--top-p",      "--seed",
+    "--context", "--cache-gb", "--prefetch-guesses", "--prefill-chunk", "--prompt-file"};
+inline constexpr std::array<std::string_view, 3> kGenerateMistral5Alone = {
+    "--show-reasoning", "--fixed-cache", "--no-prefetch"};
 
 // The options of `serve`, for each family. All four families take the same options that
 // stand alone.
@@ -106,6 +117,10 @@ inline constexpr std::array<std::string_view, 13> kServeGlm5NextWithValue = {
     "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
     "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
 inline constexpr std::array<std::string_view, 13> kServeGemma4WithValue = {
+    "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
+    "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
+    "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
+inline constexpr std::array<std::string_view, 13> kServeMistral5WithValue = {
     "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
     "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
     "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
@@ -133,23 +148,26 @@ struct Parser {
 };
 
 // Every parser that refuses an unknown option. The help test walks this list.
-inline constexpr std::array<Parser, 21> kParsers = {{
+inline constexpr std::array<Parser, 24> kParsers = {{
     {"chat", kDeepseekV4, kDeepseekWithValue, kChatDeepseekAlone},
     {"chat", kInkling2, kInkling2WithValue, kChatInkling2Alone},
     {"chat", kQwen4, kQwen4WithValue, kChatQwen4Alone},
     {"chat", kGlm5Next, kGlm5NextWithValue, kChatGlm5NextAlone},
     {"chat", kGemma4, kGemma4WithValue, kChatGemma4Alone},
+    {"chat", kMistral5, kMistral5WithValue, kChatMistral5Alone},
     {"generate", kGptOss, kGenerateGptOssWithValue, kGenerateGptOssAlone},
     {"generate", kDeepseekV4, kGenerateDeepseekWithValue, kGenerateDeepseekAlone},
     {"generate", kInkling2, kGenerateInkling2WithValue, kGenerateInkling2Alone},
     {"generate", kQwen4, kGenerateQwen4WithValue, kGenerateQwen4Alone},
     {"generate", kGlm5Next, kGenerateGlm5NextWithValue, kGenerateGlm5NextAlone},
     {"generate", kGemma4, kGenerateGemma4WithValue, kGenerateGemma4Alone},
+    {"generate", kMistral5, kGenerateMistral5WithValue, kGenerateMistral5Alone},
     {"serve", kDeepseekV4, kServeDeepseekWithValue, kServeAlone},
     {"serve", kInkling2, kServeInkling2WithValue, kServeAlone},
     {"serve", kQwen4, kServeQwen4WithValue, kServeAlone},
     {"serve", kGlm5Next, kServeGlm5NextWithValue, kServeAlone},
     {"serve", kGemma4, kServeGemma4WithValue, kServeAlone},
+    {"serve", kMistral5, kServeMistral5WithValue, kServeAlone},
     {"models", 0, kModelsWithValue, kModelsAlone},
     {"rm", 0, kRmWithValue, kRmAlone},
     {"pull", 0, kPullWithValue, kPullAlone},

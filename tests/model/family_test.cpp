@@ -23,6 +23,9 @@ TEST(ModelFamily, ReadsTheModelTypeOfConfigJson) {
         {R"({"model_type": "qwen4_moe"})", ModelFamily::Qwen4},
         {R"({"model_type": "glm5_next"})", ModelFamily::Glm5Next},
         {R"({"model_type": "gemma4"})", ModelFamily::Gemma4},
+        {R"({"model_type": "mistral_large5"})", ModelFamily::Mistral5},
+        {R"({"hybrid_layer_pattern": "M-", "gdp": {}, "residual": {"wide_residual": {}}})",
+         ModelFamily::Mistral5},
         {R"({"model_type": "llama"})", ModelFamily::Unknown},
         {R"({"model_type": 7})", ModelFamily::Unknown},
         {R"({"hidden_size": 4096})", ModelFamily::Unknown},
@@ -46,6 +49,7 @@ TEST(ModelFamily, HasAnIdForEachKnownFamily) {
     EXPECT_EQ(family_id(ModelFamily::Qwen4), "qwen4");
     EXPECT_EQ(family_id(ModelFamily::Glm5Next), "glm5-next");
     EXPECT_EQ(family_id(ModelFamily::Gemma4), "gemma4");
+    EXPECT_EQ(family_id(ModelFamily::Mistral5), "mistral5");
     EXPECT_FALSE(family_id(ModelFamily::Unknown).has_value());
 }
 
@@ -63,6 +67,11 @@ TEST(ModelFamily, TheLongestContextComesFromTheFamilysParser) {
     test::TempDir gemma4; // text_config.max_position_embeddings 4096
     std::filesystem::copy_file(test::fixture("gemma4/small_config.json"), gemma4 / "config.json");
     EXPECT_EQ(model_max_context(gemma4.path()), 4096);
+    test::TempDir mistral5; // params.json max_position_embeddings 1024
+    std::filesystem::copy_file(test::fixture("mistral5/small_params.json"),
+                               mistral5 / "params.json");
+    EXPECT_EQ(model_family(mistral5.path()), ModelFamily::Mistral5);
+    EXPECT_EQ(model_max_context(mistral5.path()), 1024);
     // A config that its parser refuses gives nothing, as does an unknown family.
     test::TempDir partial;
     test::write_file(partial / "config.json", R"({"model_type": "deepseek_v4"})");

@@ -74,7 +74,7 @@ window.MACINFER_I18N["zh-CN"] = {
     "bench.tabModels": "模型",
     "bench.tabStreaming": "流式加载与内存监视",
     "models.title": "支持的模型",
-    "models.lead": "六个开源权重 MoE 模型家族，直接运行官方权重进行文本生成",
+    "models.lead": "七个开源权重 MoE 模型家族，直接运行官方权重进行文本生成",
     "models.colModel": "模型",
     "models.colParams": "参数量",
     "models.colFormats": "格式",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["zh-CN"] = {
     "models.gemmaDecodeSub": "2.3K 上下文 / 编程",
     "models.gemmaPrefill": "28 至 31 tok/s",
     "models.gemmaPrefillSub": "3.3 至 5.9 秒 / 轮",
+    "models.m5DecodeSub": "7.3 GB 缓存 · 85.3% 命中率",
+    "models.m5PrefillSub": "94.5 秒 / 1K token",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["zh-CN"] = {
         {
           title: "3. 开始对话",
           desc: "在终端中跨多轮保持对话上下文"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. 下载 Mistral 5 Nano（63.3 GB）",
+          desc: "pull 会从 Hugging Face 下载官方 MXFP4 与 BF16 权重，跳过视觉和 MTP 权重，并重打包 57.9 GB 文本权重。"
+        },
+        {
+          title: "3. 开始对话",
+          desc: "使用 Tekken v15 分词器、自动缓存估算和动态内存监视。传入 --effort off 可直接回答而不输出推理过程。"
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["zh-CN"] = {
             "Qwen4-35B-A3B（6 GB 缓存，缓存加成 0.32，2.4K 提示词）",
             "Qwen4-35B-A3B（6 GB 缓存，精确路由，2.4K 提示词）",
             "Gemma 4 26B-A4B（自动缓存，预热后编程轮次）",
+            "Mistral 5 Nano（7.3 GB 缓存，精确路由）",
             "DeepSeek-V4-Flash（8 GB 缓存，缓存加成 0.32）",
             "Gemma 4 26B-A4B（自动缓存，2.3K 上下文，分段 KV）",
             "DeepSeek-V4-Flash（8 GB 缓存，精确路由）"

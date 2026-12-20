@@ -24,6 +24,7 @@
 #include "experts/repack.hpp"
 #include "model/deepseek_v4/config.hpp"
 #include "model/deepseek_v4/weights.hpp"
+#include "model/family.hpp"
 #include "model/gemma4/config.hpp"
 #include "model/gemma4/weights.hpp"
 #include "model/glm5_next/config.hpp"
@@ -31,6 +32,8 @@
 #include "model/gpt_oss/config.hpp"
 #include "model/inkling2/config.hpp"
 #include "model/inkling2/weights.hpp"
+#include "model/mistral5/config.hpp"
+#include "model/mistral5/weights.hpp"
 #include "model/qwen4/config.hpp"
 #include "model/qwen4/weights.hpp"
 
@@ -71,15 +74,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    // The model family decides which tensors hold the experts.
-    auto text = read_text_file(model_dir / "config.json");
+    // The model family decides which tensors hold the experts. Mistral 5 ships params.json rather
+    // than config.json.
+    const auto family = model_family(model_dir);
+    auto text = read_text_file(family == ModelFamily::Mistral5
+                                   ? mistral5::Mistral5Config::config_path(model_dir)
+                                   : model_dir / "config.json");
     if (!text) {
         std::println(stderr, "error: {}", text.error().describe());
         return 1;
     }
     const auto json = nlohmann::json::parse(*text, nullptr, false);
     const std::string model_type =
-        json.is_object() ? json.value("model_type", std::string{}) : std::string{};
+        family == ModelFamily::Mistral5
+            ? std::string("mistral5")
+            : (json.is_object() ? json.value("model_type", std::string{}) : std::string{});
     experts::RepackSpec spec;
     if (model_type == "deepseek_v4") {
         auto config = deepseek_v4::DeepseekV4Config::parse(*text);
@@ -109,6 +118,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         spec = gemma4::repack_spec(*config);
+    } else if (model_type == "mistral5") {
+        auto config = mistral5::Mistral5Config::parse(*text);
+        if (!config) {
+            std::println(stderr, "error: {}", config.error().describe());
+            return 1;
+        }
+        spec = mistral5::repack_spec(*config);
     } else if (model_type == "inkling2_loop") {
         auto config = inkling2::Inkling2Config::parse(*text);
         if (!config) {

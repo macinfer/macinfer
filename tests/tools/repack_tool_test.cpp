@@ -140,5 +140,19 @@ TEST(RepackTool, RepacksAndVerifiesSmallGlm5Next) {
     EXPECT_TRUE(experts::is_repacked(out.path()));
 }
 
+TEST(RepackTool, RepacksAndVerifiesSmallMistral5) {
+    TempDir model;
+    std::filesystem::copy_file(fixture("mistral5/small_params.json"), model / "params.json");
+    std::filesystem::copy_file(fixture("mistral5/small_model.safetensors"),
+                               model / "consolidated-00001-of-00001.safetensors");
+    TempDir out;
+
+    PipedChild child;
+    ASSERT_NO_FATAL_FAILURE(
+        child.start({MACINFER_REPACK_PATH, model.path().string(), "--out", out.path().string()}));
+    EXPECT_EQ(child.wait_exit(), 0);
+    EXPECT_TRUE(experts::is_repacked(out.path()));
+}
+
 } // namespace
 } // namespace macinfer::test

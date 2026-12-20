@@ -9,6 +9,7 @@ target_sources(macinfer_engine PRIVATE
   qwen4_conversation.cpp
   glm5_next_conversation.cpp
   gemma4_conversation.cpp
+  mistral5_conversation.cpp
   prefix_state.cpp
   state_slots.cpp
 )

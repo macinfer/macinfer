@@ -10,16 +10,22 @@
 #include "model/glm5_next/config.hpp"
 #include "model/gpt_oss/config.hpp"
 #include "model/inkling2/config.hpp"
+#include "model/mistral5/config.hpp"
 #include "model/qwen4/config.hpp"
 
 namespace macinfer {
 
 ModelFamily model_family(const std::filesystem::path& dir) {
-    auto text = read_text_file(dir / "config.json");
-    if (!text) {
-        return ModelFamily::Unknown;
+    if (auto text = read_text_file(dir / "config.json")) {
+        const ModelFamily family = model_family_from_config(*text);
+        if (family != ModelFamily::Unknown) {
+            return family;
+        }
     }
-    return model_family_from_config(*text);
+    if (auto params = read_text_file(dir / "params.json")) {
+        return model_family_from_config(*params);
+    }
+    return ModelFamily::Unknown;
 }
 
 ModelFamily model_family_from_config(std::string_view config_json) {
@@ -27,29 +33,33 @@ ModelFamily model_family_from_config(std::string_view config_json) {
     if (root.is_discarded() || !root.is_object()) {
         return ModelFamily::Unknown;
     }
-    // A model_type that is not a string counts as none.
     const auto found = root.find("model_type");
-    if (found == root.end() || !found->is_string()) {
-        return ModelFamily::Unknown;
+    if (found != root.end() && found->is_string()) {
+        const auto type = found->get<std::string>();
+        if (type == "deepseek_v4") {
+            return ModelFamily::DeepseekV4;
+        }
+        if (type == "inkling2_loop") {
+            return ModelFamily::Inkling2;
+        }
+        if (type == "gpt_oss") {
+            return ModelFamily::GptOss;
+        }
+        if (type == "qwen4_moe") {
+            return ModelFamily::Qwen4;
+        }
+        if (type == "glm5_next") {
+            return ModelFamily::Glm5Next;
+        }
+        if (type == "gemma4") {
+            return ModelFamily::Gemma4;
+        }
+        if (type == "mistral_large5" || type == "mistral5") {
+            return ModelFamily::Mistral5;
+        }
     }
-    const auto type = found->get<std::string>();
-    if (type == "deepseek_v4") {
-        return ModelFamily::DeepseekV4;
-    }
-    if (type == "inkling2_loop") {
-        return ModelFamily::Inkling2;
-    }
-    if (type == "gpt_oss") {
-        return ModelFamily::GptOss;
-    }
-    if (type == "qwen4_moe") {
-        return ModelFamily::Qwen4;
-    }
-    if (type == "glm5_next") {
-        return ModelFamily::Glm5Next;
-    }
-    if (type == "gemma4") {
-        return ModelFamily::Gemma4;
+    if (mistral5::Mistral5Config::is_mistral5_json(config_json)) {
+        return ModelFamily::Mistral5;
     }
     return ModelFamily::Unknown;
 }
@@ -68,6 +78,8 @@ std::optional<std::string_view> family_id(ModelFamily family) {
         return "glm5-next";
     case ModelFamily::Gemma4:
         return "gemma4";
+    case ModelFamily::Mistral5:
+        return "mistral5";
     case ModelFamily::Unknown:
         break;
     }
@@ -96,6 +108,8 @@ std::optional<std::int64_t> model_max_context(const std::filesystem::path& dir) 
         return positions(glm5_next::Glm5NextConfig::load(path));
     case ModelFamily::Gemma4:
         return positions(gemma4::Gemma4Config::load(path));
+    case ModelFamily::Mistral5:
+        return positions(mistral5::Mistral5Config::load_dir(dir));
     case ModelFamily::Unknown:
         break;
     }

@@ -74,7 +74,7 @@ window.MACINFER_I18N["ja"] = {
     "bench.tabModels": "モデル",
     "bench.tabStreaming": "ストリーミングとメモリ監視",
     "models.title": "対応モデル",
-    "models.lead": "公式チェックポイントでテキスト生成を実行できる 6 つのオープンウェイト MoE ファミリー",
+    "models.lead": "公式チェックポイントでテキスト生成を実行できる 7 つのオープンウェイト MoE ファミリー",
     "models.colModel": "モデル",
     "models.colParams": "パラメータ数",
     "models.colFormats": "形式",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["ja"] = {
     "models.gemmaDecodeSub": "2.3K コンテキスト / コーディング",
     "models.gemmaPrefill": "28 ～ 31 tok/s",
     "models.gemmaPrefillSub": "3.3 ～ 5.9 秒 / ターン",
+    "models.m5DecodeSub": "7.3 GB キャッシュ · 85.3% ヒット率",
+    "models.m5PrefillSub": "94.5 秒 / 1K トークン",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["ja"] = {
         {
           title: "3. チャットを開始",
           desc: "ターミナル上でターンをまたいで会話状態を維持します"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. Mistral 5 Nano（63.3 GB）をダウンロード",
+          desc: "pull が Hugging Face から公式の MXFP4・BF16 チェックポイントを取得し、ビジョンと MTP の重みを除いた 57.9 GB のテキスト重みをリパックします。"
+        },
+        {
+          title: "3. チャットを開始",
+          desc: "Tekken v15 トークナイザー、自動キャッシュサイズ調整、動的メモリ監視を使います。推論なしの回答には --effort off を指定します。"
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["ja"] = {
             "Qwen4-35B-A3B（6 GB キャッシュ、キャッシュボーナス 0.32、2.4K プロンプト）",
             "Qwen4-35B-A3B（6 GB キャッシュ、厳密ルーター、2.4K プロンプト）",
             "Gemma 4 26B-A4B（自動キャッシュ、ウォーム済みコーディングターン）",
+            "Mistral 5 Nano（7.3 GB キャッシュ、厳密ルーター）",
             "DeepSeek-V4-Flash（8 GB キャッシュ、キャッシュボーナス 0.32）",
             "Gemma 4 26B-A4B（自動キャッシュ、2.3K コンテキスト、split-KV）",
             "DeepSeek-V4-Flash（8 GB キャッシュ、厳密ルーター）"

@@ -56,13 +56,15 @@ Anda tidak membayar per token, dan prompt Anda tidak pernah meninggalkan kompute
 
 ## Model
 
-Saat ini MacInfer menjalankan enam keluarga model terbuka. Setiap model membutuhkan ruang SSD kosong sekitar dua kali ukurannya selama penyiapan. Lima model pertama berjalan di Mac 24 GB:
+Saat ini MacInfer menjalankan tujuh keluarga model terbuka. Setiap model membutuhkan ruang SSD kosong sekitar dua kali ukurannya selama penyiapan. Enam model pertama berjalan di Mac 24 GB:
 
 - Inkling-2-Mini dari Thinking Machines (20 GB) kecil dan cepat untuk agen coding.
 - Qwen4-35B-A3B dari Qwen (59 GB) adalah model coding yang streaming dengan baik dari SSD.
+- Mistral 5 Nano dari Mistral AI (58 GB) adalah model hibrida 95B yang streaming dari SSD.
 - Gemma 4 26B-A4B dari Google (51 GB) adalah model umum yang streaming dari SSD.
 - DeepSeek-V4-Flash dari DeepSeek (156 GB) adalah model 284B yang streaming dari SSD.
 - gpt-oss-20b dari OpenAI (14 GB) muat sepenuhnya di RAM dan menjawab prompt tunggal dengan cepat.
+- Mistral 5 Flash dari Mistral AI (248 GB) berjalan paling baik di Mac dengan RAM 64 GB atau lebih.
 - GLM-5.3-Flash dari Zhipu AI (320 GB) berjalan paling baik di Mac dengan RAM 128 GB atau lebih.
 
 Keluarga model lainnya tersedia di [issue pelacakan](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel). Baca [panduan pengguna](docs/usage.md) untuk ukuran pasti, format bobot, dan kecepatan.

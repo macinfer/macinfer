@@ -56,13 +56,15 @@ No pagas nada por token y tus prompts nunca salen de tu ordenador.
 
 ## Modelos
 
-MacInfer ejecuta hoy seis familias de modelos abiertos. Cada modelo necesita alrededor del doble de su tamaño en espacio libre en el SSD durante la preparación. Los cinco primeros funcionan en un Mac de 24 GB:
+MacInfer ejecuta hoy siete familias de modelos abiertos. Cada modelo necesita alrededor del doble de su tamaño en espacio libre en el SSD durante la preparación. Los seis primeros funcionan en un Mac de 24 GB:
 
 - Inkling-2-Mini de Thinking Machines (20 GB) es pequeño y rápido para agentes de programación.
 - Qwen4-35B-A3B de Qwen (59 GB) es un modelo de programación que funciona muy bien en streaming desde el SSD.
+- Mistral 5 Nano de Mistral AI (58 GB) es un modelo híbrido de 95B que funciona en streaming desde el SSD.
 - Gemma 4 26B-A4B de Google (51 GB) es un modelo general que funciona en streaming desde el SSD.
 - DeepSeek-V4-Flash de DeepSeek (156 GB) es un modelo de 284B que funciona en streaming desde el SSD.
 - gpt-oss-20b de OpenAI (14 GB) cabe en la RAM y responde rápido a prompts individuales.
+- Mistral 5 Flash de Mistral AI (248 GB) rinde mejor en Macs con 64 GB o más de RAM.
 - GLM-5.3-Flash de Zhipu AI (320 GB) rinde mejor en Macs con 128 GB o más de RAM.
 
 Otras familias tienen [issues de seguimiento](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel). Lee la [guía de usuario](docs/usage.md) para consultar tamaños exactos, formatos de pesos y velocidades.

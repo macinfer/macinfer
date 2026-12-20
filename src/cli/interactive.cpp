@@ -46,6 +46,7 @@ double recommended_ram_gb(ModelFamily family) {
     case ModelFamily::Qwen4:
     case ModelFamily::Gemma4:
     case ModelFamily::DeepseekV4:
+    case ModelFamily::Mistral5:
         return 24.0;
     case ModelFamily::Glm5Next:
         return 128.0;
@@ -69,6 +70,8 @@ std::string_view family_role(ModelFamily family) {
         return "fast single prompt";
     case ModelFamily::Glm5Next:
         return "large MoE";
+    case ModelFamily::Mistral5:
+        return "hybrid MoE";
     case ModelFamily::Unknown:
         return "";
     }
@@ -293,6 +296,14 @@ std::optional<std::string> prompt_chat_effort(Prompter& prompter, ModelFamily fa
         options = {
             {{"Fast answers", "no thinking (default)"}, ""},
             {{"Thinking mode (high)", "reasons before answering"}, "high"},
+        };
+        break;
+    case ModelFamily::Mistral5:
+        options = {
+            {{"Thinking mode (high)", "default for Mistral 5"}, ""},
+            {{"Thinking mode (max)", "deeper reasoning"}, "max"},
+            {{"Thinking mode (low)", "short reasoning"}, "low"},
+            {{"Fast answers", "no thinking (--effort off)"}, "off"},
         };
         break;
     case ModelFamily::GptOss:

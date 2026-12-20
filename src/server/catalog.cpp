@@ -26,8 +26,10 @@ constexpr std::array<std::string_view, 3> kQwen4Efforts = {"low", "high", "max"}
 constexpr std::array<std::string_view, 3> kGlm5NextEfforts = {"low", "high", "max"};
 // Gemma 4 toggles thinking on or off with no effort levels in chat_template.jinja.
 constexpr std::array<std::string_view, 1> kGemma4Efforts = {"high"};
+// Mistral 5 NemoChonk supports low, high, and max reasoning efforts (mistral5_chat.hpp).
+constexpr std::array<std::string_view, 3> kMistral5Efforts = {"low", "high", "max"};
 
-constexpr std::array<ServedFamily, 5> kServedFamilies = {{
+constexpr std::array<ServedFamily, 6> kServedFamilies = {{
     {.family = ModelFamily::DeepseekV4,
      .id = "deepseek-v4",
      .default_thinking = false,
@@ -64,6 +66,14 @@ constexpr std::array<ServedFamily, 5> kServedFamilies = {{
      .default_effort = "high",
      // 25 sliding layers (window 1,024) plus 5 global k_eq_v layers in bfloat16: 65,536 positions
      // take 0.89 GB.
+     .default_context = 65536},
+    {.family = ModelFamily::Mistral5,
+     .id = "mistral5",
+     .default_thinking = true,
+     .efforts = kMistral5Efforts,
+     .default_effort = "high",
+     // Sparse MQA (n_kv_heads = 1, head_dim = 256) plus 128-dim DSA indexer keys on 8 (Nano) or
+     // 12 (Flash) blocks: 65,536 positions take 1.34 GB (Nano) or 2.01 GB (Flash).
      .default_context = 65536},
 }};
 
@@ -131,7 +141,8 @@ Result<std::vector<ModelFolder>> find_model_folders(const std::filesystem::path&
         // is_directory() follows a link, so a link to a model folder counts as one.
         std::error_code ignored;
         if (name.starts_with('.') || !fs::is_directory(path, ignored) ||
-            !fs::is_regular_file(path / "config.json", ignored)) {
+            (!fs::is_regular_file(path / "config.json", ignored) &&
+             !fs::is_regular_file(path / "params.json", ignored))) {
             continue;
         }
         folders.push_back({.id = name,

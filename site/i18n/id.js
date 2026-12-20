@@ -74,7 +74,7 @@ window.MACINFER_I18N["id"] = {
     "bench.tabModels": "Model",
     "bench.tabStreaming": "Streaming dan pemantau memori",
     "models.title": "Model yang didukung",
-    "models.lead": "Enam keluarga MoE berbobot terbuka yang menjalankan checkpoint resmi untuk pembuatan teks",
+    "models.lead": "Tujuh keluarga MoE berbobot terbuka yang menjalankan checkpoint resmi untuk pembuatan teks",
     "models.colModel": "Model",
     "models.colParams": "Parameter",
     "models.colFormats": "Format",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["id"] = {
     "models.gemmaDecodeSub": "konteks 2,3K / coding",
     "models.gemmaPrefill": "28 sampai 31 tok/s",
     "models.gemmaPrefillSub": "3,3 sampai 5,9 dtk / giliran",
+    "models.m5DecodeSub": "cache 7,3 GB · 85,3% hit rate",
+    "models.m5PrefillSub": "94,5 dtk / 1K token",
     "footer.license": "MacInfer · Lisensi Apache 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["id"] = {
         {
           title: "3. Mulai obrolan",
           desc: "Pertahankan konteks percakapan antar giliran di terminal"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. Unduh Mistral 5 Nano (63,3 GB)",
+          desc: "pull mengunduh checkpoint resmi MXFP4 dan BF16 dari Hugging Face, membuang bobot visi dan MTP, lalu mengemas ulang 57,9 GB bobot teks."
+        },
+        {
+          title: "3. Mulai obrolan",
+          desc: "Menggunakan tokenisasi Tekken v15, ukuran cache otomatis, dan pemantau memori dinamis. Tambahkan --effort off untuk jawaban tanpa penalaran."
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["id"] = {
             "Qwen4-35B-A3B (cache 6 GB, bonus cache 0,32, prompt 2,4K)",
             "Qwen4-35B-A3B (cache 6 GB, router eksak, prompt 2,4K)",
             "Gemma 4 26B-A4B (cache otomatis, giliran coding hangat)",
+            "Mistral 5 Nano (cache 7,3 GB, router eksak)",
             "DeepSeek-V4-Flash (cache 8 GB, bonus cache 0,32)",
             "Gemma 4 26B-A4B (cache otomatis, konteks 2,3K, split-KV)",
             "DeepSeek-V4-Flash (cache 8 GB, router eksak)"

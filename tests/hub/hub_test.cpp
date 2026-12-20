@@ -290,6 +290,18 @@ TEST(HubCatalog, ParsesModelNames) {
     EXPECT_EQ(glm->revision, glm->known->commit);
     EXPECT_EQ(glm->folder, "glm-5.3-flash");
 
+    auto m5_nano = hub::parse_model_ref("mistral-5-nano");
+    ASSERT_TRUE(m5_nano) << m5_nano.error().describe();
+    EXPECT_EQ(m5_nano->repo, "mistralai/NemoChonk-Nano-95B-A7B-Preview");
+    EXPECT_EQ(m5_nano->revision, m5_nano->known->commit);
+    EXPECT_EQ(m5_nano->folder, "mistral-5-nano");
+
+    auto m5_flash = hub::parse_model_ref("mistral-5-flash");
+    ASSERT_TRUE(m5_flash) << m5_flash.error().describe();
+    EXPECT_EQ(m5_flash->repo, "mistralai/NemoChonk-Flash-422B-A24B-Preview");
+    EXPECT_EQ(m5_flash->revision, m5_flash->known->commit);
+    EXPECT_EQ(m5_flash->folder, "mistral-5-flash");
+
     auto other = hub::parse_model_ref("hf.co/acme/My-Model@v1.0");
     ASSERT_TRUE(other) << other.error().describe();
     EXPECT_EQ(other->repo, "acme/My-Model");

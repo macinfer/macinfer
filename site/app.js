@@ -71,6 +71,26 @@ const MODELS = {
     commands: "chat / serve",
     defaultCmd: "macinfer chat qwen4-35b-a3b-fp8"
   },
+  "mistral-5-nano": {
+    name: "Mistral 5 Nano",
+    fixedGb: 8.51,
+    stateGb: 0.5,
+    expertsGb: 47.92,
+    repackGb: 57.9,
+    marginGb: 2.0,
+    commands: "chat / serve",
+    defaultCmd: "macinfer chat mistral-5-nano"
+  },
+  "mistral-5-flash": {
+    name: "Mistral 5 Flash",
+    fixedGb: 32.71,
+    stateGb: 1.0,
+    expertsGb: 215.62,
+    repackGb: 248.3,
+    marginGb: 2.0,
+    commands: "chat / serve",
+    defaultCmd: "macinfer chat mistral-5-flash"
+  },
   "gemma-4-26b-a4b": {
     name: "Gemma 4 26B-A4B",
     fixedGb: 4.79,
@@ -140,6 +160,7 @@ const BENCHMARKS = {
           { name: "Qwen4-35B-A3B (6 GB cache, cache bonus 0.32, 2.4K prompt)", val: "25.2 tok/s", pct: 37.7, cls: "" },
           { name: "Qwen4-35B-A3B (6 GB cache, exact router, 2.4K prompt)", val: "21.5 tok/s", pct: 32.2, cls: "" },
           { name: "Gemma 4 26B-A4B (auto cache, warmed coding turn)", val: "13.4 tok/s", pct: 20.1, cls: "" },
+          { name: "Mistral 5 Nano (7.3 GB cache, exact router)", val: "10.7 tok/s", pct: 16.0, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, cache bonus 0.32)", val: "10.0 tok/s", pct: 15.0, cls: "" },
           { name: "Gemma 4 26B-A4B (auto cache, 2.3K context, split-KV)", val: "9.2 tok/s", pct: 13.8, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, exact router)", val: "7.7 tok/s", pct: 11.5, cls: "" }
@@ -211,6 +232,23 @@ const QUICKSTART = {
       title: "3. Start a chat",
       desc: "Keep conversation state across turns in the terminal",
       cmd: "macinfer chat inkling-2-mini"
+    }
+  ],
+  mistral5: [
+    {
+      title: "1. Install MacInfer",
+      desc: "Install macinfer and macinfer-repack with Homebrew",
+      cmd: "brew install macinfer/tap/macinfer"
+    },
+    {
+      title: "2. Download Mistral 5 Nano (63.3 GB)",
+      desc: "Pull downloads the official MXFP4 and BF16 checkpoint from Hugging Face, drops vision and MTP weights, and repacks 57.9 GB of text weights.",
+      cmd: "macinfer pull mistral-5-nano"
+    },
+    {
+      title: "3. Start a chat",
+      desc: "Uses Tekken v15 tokenization, automatic cache sizing, and dynamic memory watch. Pass --effort off for answers without reasoning.",
+      cmd: "macinfer chat mistral-5-nano"
     }
   ],
   gemma4: [

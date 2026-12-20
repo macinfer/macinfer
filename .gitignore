@@ -22,6 +22,7 @@ models/*
 !tests/fixtures/qwen4/*.safetensors
 !tests/fixtures/glm5_next/*.safetensors
 !tests/fixtures/gemma4/*.safetensors
+!tests/fixtures/mistral5/*.safetensors
 
 # Benchmark and profile output. Raw runs and logs stay on the Mac that measured them,
 # and the ADRs in docs/adr/ hold the published numbers.
@@ -36,8 +37,9 @@ bench/results/*
 .vscode/
 .idea/
 
-# Personal local agent instructions (not shared in git)
+# Personal local agent instructions and ignore rules (not shared in git)
 CLAUDE.local.md
+.antigravityignore
 
 # Partial downloads from tools/fetch_test_data.py
 *.part

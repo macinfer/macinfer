@@ -74,7 +74,7 @@ window.MACINFER_I18N["fr"] = {
     "bench.tabModels": "Modèles",
     "bench.tabStreaming": "Streaming et surveillance mémoire",
     "models.title": "Modèles pris en charge",
-    "models.lead": "Six familles MoE à poids ouverts exécutant les checkpoints officiels pour la génération de texte",
+    "models.lead": "Sept familles MoE à poids ouverts exécutant les checkpoints officiels pour la génération de texte",
     "models.colModel": "Modèle",
     "models.colParams": "Paramètres",
     "models.colFormats": "Formats",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["fr"] = {
     "models.gemmaDecodeSub": "ctx 2,3K / code",
     "models.gemmaPrefill": "28 à 31 tok/s",
     "models.gemmaPrefillSub": "3,3 à 5,9 s / tour",
+    "models.m5DecodeSub": "cache 7,3 Go · 85,3% de succès",
+    "models.m5PrefillSub": "94,5 s / 1K tokens",
     "footer.license": "MacInfer · Licence Apache 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["fr"] = {
         {
           title: "3. Lancer une discussion",
           desc: "Conservez l'état de la conversation entre les tours dans le terminal"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. Télécharger Mistral 5 Nano (63,3 Go)",
+          desc: "pull télécharge le checkpoint officiel MXFP4 et BF16 depuis Hugging Face, ignore les poids vision et MTP et reconditionne 57,9 Go de poids texte."
+        },
+        {
+          title: "3. Lancer une discussion",
+          desc: "Utilise la tokenisation Tekken v15, le dimensionnement automatique du cache et la surveillance mémoire dynamique. Passez --effort off pour répondre sans réflexion."
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["fr"] = {
             "Qwen4-35B-A3B (cache 6 Go, bonus de cache 0,32, prompt 2,4K)",
             "Qwen4-35B-A3B (cache 6 Go, routeur exact, prompt 2,4K)",
             "Gemma 4 26B-A4B (cache auto, tour de code chaud)",
+            "Mistral 5 Nano (cache 7,3 Go, routeur exact)",
             "DeepSeek-V4-Flash (cache 8 Go, bonus de cache 0,32)",
             "Gemma 4 26B-A4B (cache auto, contexte 2,3K, split-KV)",
             "DeepSeek-V4-Flash (cache 8 Go, routeur exact)"

@@ -17,7 +17,7 @@ You can also run `macinfer serve` with no arguments to pick an installed model a
 
 Keep these rules in mind for every agent below:
 
-- The model id is the folder name (for example `inkling-2-mini`, `qwen4-35b-a3b-fp8`, `gemma-4-26b-a4b-it`, or `deepseek-v4-flash-0731`). Replace `inkling-2-mini` below with the folder you pulled.
+- The model id is the folder name (for example `inkling-2-mini`, `qwen4-35b-a3b-fp8`, `mistral-5-nano`, `gemma-4-26b-a4b-it`, or `deepseek-v4-flash-0731`). Replace `inkling-2-mini` below with the folder you pulled.
 - Without `--api-key-file`, the server accepts any API key, so the examples use `macinfer`.
 - The default context is 65,536 tokens (`--context` changes it).
 - Models read text only, and reasoning counts toward the output limit. If answers stop early, raise the output limit in the agent configuration.

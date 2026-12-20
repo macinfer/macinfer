@@ -56,13 +56,15 @@ M2 이상 Apple silicon이 탑재된 Mac과 macOS 27.2 이상이 필요합니다
 
 ## 모델
 
-MacInfer는 현재 여섯 가지 오픈 모델 패밀리를 실행합니다. 설치 과정에서는 각 모델 크기의 약 두 배에 해당하는 SSD 여유 공간이 필요합니다. 앞의 다섯 모델은 24 GB Mac에서 실행됩니다.
+MacInfer는 현재 일곱 가지 오픈 모델 패밀리를 실행합니다. 설치 과정에서는 각 모델 크기의 약 두 배에 해당하는 SSD 여유 공간이 필요합니다. 앞의 여섯 모델은 24 GB Mac에서 실행됩니다.
 
 - Thinking Machines의 Inkling-2-Mini(20 GB)는 작고 빨라 코딩 에이전트에 적합합니다.
 - Qwen의 Qwen4-35B-A3B(59 GB)는 SSD 스트리밍이 잘 동작하는 코딩 모델입니다.
+- Mistral AI의 Mistral 5 Nano(58 GB)는 SSD에서 스트리밍되는 95B 하이브리드 모델입니다.
 - Google의 Gemma 4 26B-A4B(51 GB)는 SSD에서 스트리밍되는 범용 모델입니다.
 - DeepSeek의 DeepSeek-V4-Flash(156 GB)는 SSD에서 스트리밍되는 284B 모델입니다.
 - OpenAI의 gpt-oss-20b(14 GB)는 RAM에 완전히 들어가며 단일 프롬프트에 빠르게 응답합니다.
+- Mistral AI의 Mistral 5 Flash(248 GB)는 64 GB 이상 RAM이 있는 Mac에서 가장 잘 동작합니다.
 - Zhipu AI의 GLM-5.3-Flash(320 GB)는 128 GB 이상 RAM이 있는 Mac에서 가장 잘 동작합니다.
 
 추가 예정인 모델 패밀리는 [추적 이슈](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel)에서 확인할 수 있습니다. 정확한 크기, 가중치 형식, 속도는 [사용자 가이드](docs/usage.md)를 참고하세요.

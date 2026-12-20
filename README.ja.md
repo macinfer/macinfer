@@ -56,13 +56,15 @@ M2 以降の Apple silicon を搭載した Mac と、macOS 27.2 以降が必要�
 
 ## モデル
 
-MacInfer は現在 6 つのオープンモデルファミリーに対応しています。セットアップ時には、各モデルの約 2 倍の SSD 空き容量が必要です。最初の 5 つは 24 GB RAM の Mac で動作します。
+MacInfer は現在 7 つのオープンモデルファミリーに対応しています。セットアップ時には、各モデルの約 2 倍の SSD 空き容量が必要です。最初の 6 つは 24 GB RAM の Mac で動作します。
 
 - Thinking Machines の Inkling-2-Mini（20 GB）は小型かつ高速で、コーディングエージェント向けです。
 - Qwen の Qwen4-35B-A3B（59 GB）は SSD からのストリーミングに適したコーディングモデルです。
+- Mistral AI の Mistral 5 Nano（58 GB）は SSD からストリーミングできる 95B ハイブリッドモデルです。
 - Google の Gemma 4 26B-A4B（51 GB）は SSD からのストリーミングに対応する汎用モデルです。
 - DeepSeek の DeepSeek-V4-Flash（156 GB）は SSD からストリーミングできる 284B モデルです。
 - OpenAI の gpt-oss-20b（14 GB）は RAM に収まり、単発プロンプトに高速応答します。
+- Mistral AI の Mistral 5 Flash（248 GB）は 64 GB 以上の RAM を搭載した Mac で最もよく動作します。
 - Zhipu AI の GLM-5.3-Flash（320 GB）は 128 GB 以上の RAM を搭載した Mac で最もよく動作します。
 
 追加予定のモデルファミリーは[トラッキング issue](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel) にあります。正確なサイズ、重み形式、速度については[ユーザーガイド](docs/usage.md)を参照してください。

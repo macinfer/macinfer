@@ -56,13 +56,15 @@ Qwen4-35B-A3B 解釋混合專家模型，接著將它的 NumPy 程式碼改寫�
 
 ## 模型
 
-MacInfer 目前支援六個開源模型家族。每個模型在準備階段大約需要自身大小兩倍的可用 SSD 空間。前五個模型都可在 24 GB 記憶體的 Mac 上執行：
+MacInfer 目前支援七個開源模型家族。每個模型在準備階段大約需要自身大小兩倍的可用 SSD 空間。前六個模型都可在 24 GB 記憶體的 Mac 上執行：
 
 - Thinking Machines 的 Inkling-2-Mini（20 GB）：體積小且速度快，適合程式開發助手。
 - Qwen 的 Qwen4-35B-A3B（59 GB）：擅長寫程式，適合從 SSD 串流載入。
+- Mistral AI 的 Mistral 5 Nano（58 GB）：95B 參數混合架構模型，支援從 SSD 串流載入。
 - Google 的 Gemma 4 26B-A4B（51 GB）：通用型模型，適合從 SSD 串流載入。
 - DeepSeek 的 DeepSeek-V4-Flash（156 GB）：284B 參數模型，支援從 SSD 串流載入。
 - OpenAI 的 gpt-oss-20b（14 GB）：可完整放進記憶體，單輪提示回應很快。
+- Mistral AI 的 Mistral 5 Flash（248 GB）：在配備 64 GB 或以上記憶體的 Mac 上執行效果最佳。
 - Zhipu AI 的 GLM-5.3-Flash（320 GB）：在配備 128 GB 或以上記憶體的 Mac 上執行效果最佳。
 
 更多模型家族請參考[追蹤 issue](https://github.com/macinfer/macinfer/issues?q=is%3Aissue%20state%3Aopen%20label%3Amodel)。如需確切大小、權重格式與速度，請閱讀[使用者指南](docs/usage.md)。

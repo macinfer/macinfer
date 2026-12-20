@@ -74,7 +74,7 @@ window.MACINFER_I18N["ru"] = {
     "bench.tabModels": "Модели",
     "bench.tabStreaming": "Стриминг и контроль памяти",
     "models.title": "Поддерживаемые модели",
-    "models.lead": "Шесть семейств открытых MoE-моделей на официальных чекпоинтах для генерации текста",
+    "models.lead": "Семь семейств открытых MoE-моделей на официальных чекпоинтах для генерации текста",
     "models.colModel": "Модель",
     "models.colParams": "Параметры",
     "models.colFormats": "Форматы",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["ru"] = {
     "models.gemmaDecodeSub": "контекст 2,3K / код",
     "models.gemmaPrefill": "28 – 31 ток/с",
     "models.gemmaPrefillSub": "3,3 – 5,9 с / ход",
+    "models.m5DecodeSub": "кэш 7,3 ГБ · 85,3% попаданий",
+    "models.m5PrefillSub": "94,5 с / 1K токенов",
     "footer.license": "MacInfer · Лицензия Apache 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["ru"] = {
         {
           title: "3. Начните чат",
           desc: "Сохраняет состояние диалога между репликами в терминале"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. Скачайте Mistral 5 Nano (63,3 ГБ)",
+          desc: "pull скачивает официальный чекпоинт MXFP4 и BF16 с Hugging Face, отбрасывает визуальные веса и MTP и переупаковывает 57,9 ГБ текстовых весов."
+        },
+        {
+          title: "3. Начните чат",
+          desc: "Использует токенизацию Tekken v15, автоподбор кэша и динамический контроль памяти. Добавьте --effort off для ответов без рассуждений."
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["ru"] = {
             "Qwen4-35B-A3B (кэш 6 ГБ, бонус кэша 0,32, промпт 2,4K)",
             "Qwen4-35B-A3B (кэш 6 ГБ, точный роутер, промпт 2,4K)",
             "Gemma 4 26B-A4B (автокэш, прогретый ход программирования)",
+            "Mistral 5 Nano (кэш 7,3 ГБ, точный роутер)",
             "DeepSeek-V4-Flash (кэш 8 ГБ, бонус кэша 0,32)",
             "Gemma 4 26B-A4B (автокэш, контекст 2,3K, split-KV)",
             "DeepSeek-V4-Flash (кэш 8 ГБ, точный роутер)"

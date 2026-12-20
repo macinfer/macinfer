@@ -74,7 +74,7 @@ window.MACINFER_I18N["de"] = {
     "bench.tabModels": "Modelle",
     "bench.tabStreaming": "Streaming und Speicherüberwachung",
     "models.title": "Unterstützte Modelle",
-    "models.lead": "Sechs offene MoE-Modellfamilien mit offiziellen Checkpoints für Textgenerierung",
+    "models.lead": "Sieben offene MoE-Modellfamilien mit offiziellen Checkpoints für Textgenerierung",
     "models.colModel": "Modell",
     "models.colParams": "Parameter",
     "models.colFormats": "Formate",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["de"] = {
     "models.gemmaDecodeSub": "2,3K Kontext / Coding",
     "models.gemmaPrefill": "28 bis 31 tok/s",
     "models.gemmaPrefillSub": "3,3 bis 5,9 s / Zug",
+    "models.m5DecodeSub": "7,3 GB Cache · 85,3% Trefferquote",
+    "models.m5PrefillSub": "94,5 s / 1K Tokens",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["de"] = {
         {
           title: "3. Chat starten",
           desc: "Behält den Gesprächsverlauf über mehrere Züge im Terminal bei"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. Mistral 5 Nano herunterladen (63,3 GB)",
+          desc: "pull lädt den offiziellen MXFP4- und BF16-Checkpoint von Hugging Face, lässt Vision- und MTP-Gewichte weg und packt 57,9 GB Textgewichte um."
+        },
+        {
+          title: "3. Chat starten",
+          desc: "Nutzt Tekken-v15-Tokenisierung, automatische Cache-Größe und dynamische Speicherüberwachung. Übergib --effort off für Antworten ohne Denkmodus."
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["de"] = {
             "Qwen4-35B-A3B (6-GB-Cache, Cache-Bonus 0,32, 2,4K Prompt)",
             "Qwen4-35B-A3B (6-GB-Cache, exakter Router, 2,4K Prompt)",
             "Gemma 4 26B-A4B (Auto-Cache, warmer Coding-Zug)",
+            "Mistral 5 Nano (7,3-GB-Cache, exakter Router)",
             "DeepSeek-V4-Flash (8-GB-Cache, Cache-Bonus 0,32)",
             "Gemma 4 26B-A4B (Auto-Cache, 2,3K Kontext, Split-KV)",
             "DeepSeek-V4-Flash (8-GB-Cache, exakter Router)"

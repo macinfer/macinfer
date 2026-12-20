@@ -74,7 +74,7 @@ window.MACINFER_I18N["ko"] = {
     "bench.tabModels": "모델",
     "bench.tabStreaming": "스트리밍과 메모리 감시",
     "models.title": "지원 모델",
-    "models.lead": "공식 체크포인트로 텍스트 생성을 실행하는 여섯 가지 오픈 웨이트 MoE 패밀리",
+    "models.lead": "공식 체크포인트로 텍스트 생성을 실행하는 일곱 가지 오픈 웨이트 MoE 패밀리",
     "models.colModel": "모델",
     "models.colParams": "파라미터",
     "models.colFormats": "형식",
@@ -97,6 +97,8 @@ window.MACINFER_I18N["ko"] = {
     "models.gemmaDecodeSub": "2.3K 컨텍스트 / 코딩",
     "models.gemmaPrefill": "28 ~ 31 tok/s",
     "models.gemmaPrefillSub": "3.3 ~ 5.9초 / 턴",
+    "models.m5DecodeSub": "7.3 GB 캐시 · 적중률 85.3%",
+    "models.m5PrefillSub": "94.5초 / 1K 토큰",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -128,6 +130,16 @@ window.MACINFER_I18N["ko"] = {
         {
           title: "3. 채팅 시작",
           desc: "터미널에서 여러 턴에 걸쳐 대화 상태를 유지합니다"
+        }
+      ],
+      mistral5: [
+        {
+          title: "2. Mistral 5 Nano(63.3 GB) 다운로드",
+          desc: "pull은 Hugging Face에서 공식 MXFP4 및 BF16 체크포인트를 받아 비전과 MTP 가중치를 제외한 57.9 GB 텍스트 가중치를 리팩합니다."
+        },
+        {
+          title: "3. 채팅 시작",
+          desc: "Tekken v15 토크나이저, 자동 캐시 크기 조정, 동적 메모리 감시를 사용합니다. 추론 없이 답하려면 --effort off를 전달하세요."
         }
       ],
       gemma4: [
@@ -186,6 +198,7 @@ window.MACINFER_I18N["ko"] = {
             "Qwen4-35B-A3B (6 GB 캐시, 캐시 보너스 0.32, 2.4K 프롬프트)",
             "Qwen4-35B-A3B (6 GB 캐시, 정확 라우터, 2.4K 프롬프트)",
             "Gemma 4 26B-A4B (자동 캐시, 워밍업된 코딩 턴)",
+            "Mistral 5 Nano (7.3 GB 캐시, 정확 라우터)",
             "DeepSeek-V4-Flash (8 GB 캐시, 캐시 보너스 0.32)",
             "Gemma 4 26B-A4B (자동 캐시, 2.3K 컨텍스트, split-KV)",
             "DeepSeek-V4-Flash (8 GB 캐시, 정확 라우터)"

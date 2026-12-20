@@ -105,6 +105,7 @@
       <div class="seg-tabs" role="tablist" aria-label="Quick start model">
         <button class="seg-btn active" role="tab" aria-selected="true" data-qs="qwen">Qwen4-35B-A3B</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="inkling">Inkling-2-Mini</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-qs="mistral5">Mistral 5 Nano</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gemma4">Gemma 4 26B-A4B</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="gptoss">gpt-oss-20b</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-qs="deepseek">DeepSeek-V4-Flash</button>
@@ -256,8 +257,10 @@ curl http://127.0.0.1:8740/v1/messages \
               <button type="button" class="pill active" data-model="deepseek-v4" aria-checked="true">DeepSeek-V4-Flash (156 GB)</button>
               <button type="button" class="pill" data-model="inkling-2-mini" aria-checked="false">Inkling-2-Mini (18.9 GB)</button>
               <button type="button" class="pill" data-model="qwen4-35b-a3b" aria-checked="false">Qwen4-35B-A3B (58.5 GB)</button>
+              <button type="button" class="pill" data-model="mistral-5-nano" aria-checked="false">Mistral 5 Nano (57.9 GB)</button>
               <button type="button" class="pill" data-model="gemma-4-26b-a4b" aria-checked="false">Gemma 4 26B-A4B (50.5 GB)</button>
               <button type="button" class="pill" data-model="gpt-oss-20b" aria-checked="false">gpt-oss-20b (13.8 GB)</button>
+              <button type="button" class="pill" data-model="mistral-5-flash" aria-checked="false">Mistral 5 Flash (248.3 GB)</button>
             </div>
           </div>
         </div>
@@ -309,7 +312,7 @@ curl http://127.0.0.1:8740/v1/messages \
     <section class="section" id="models">
       <div class="section-head">
         <h2 data-i18n="models.title">Supported models</h2>
-        <p data-i18n="models.lead">Six open-weight MoE families running official checkpoints with text generation</p>
+        <p data-i18n="models.lead">Seven open-weight MoE families running official checkpoints with text generation</p>
       </div>
 
       <div class="table-wrap">
@@ -364,6 +367,14 @@ curl http://127.0.0.1:8740/v1/messages \
               <td class="mono">50.5 GB</td>
               <td class="mono"><span data-i18n="models.gemmaDecode">9.2 to 13.4 tok/s</span><span class="cell-sub" data-i18n="models.gemmaDecodeSub">2.3K ctx / coding</span></td>
               <td class="mono"><span data-i18n="models.gemmaPrefill">28 to 31 tok/s</span><span class="cell-sub" data-i18n="models.gemmaPrefillSub">3.3 to 5.9 s / turn</span></td>
+            </tr>
+            <tr>
+              <td class="col-model"><code>mistralai/NemoChonk-Nano-95B-A7B-Preview</code></td>
+              <td class="mono">95.2B / 6.7B</td>
+              <td>MXFP4, BF16</td>
+              <td class="mono">57.9 GB</td>
+              <td class="mono">10.7 tok/s<span class="cell-sub" data-i18n="models.m5DecodeSub">7.3 GB cache · 85.3% hit rate</span></td>
+              <td class="mono">11 tok/s<span class="cell-sub" data-i18n="models.m5PrefillSub">94.5 s / 1K tokens</span></td>
             </tr>
           </tbody>
         </table>

@@ -264,45 +264,48 @@ def build_weights(cfg: dict) -> dict[str, torch.Tensor]:
             weights[p + "attention.indexer.k_norm.bias"] = make_bf16(gen, (idx_d,), 0.05)
             weights[p + "attention.indexer.weights_proj.weight"] = make_bf16(gen, (idx_h, dim))
         elif sym in ("-", "E"):
-            weights[p + "ffn_connection.reader.read_logit"] = make_bf16(gen, (streams,), 0.3)
-            weights[p + "ffn_connection.writer.write_logit"] = make_bf16(gen, (streams,), 0.3)
-            weights[p + "ffn_connection.writer.discount.retention_logit"] = (
+            # Shortcut MoE (shortcut_moe_pos1) fuses the MoE sublayer into the preceding
+            # mixer's checkpoint namespace (layers.<i - 1>.*), matching real Nano/Flash shards.
+            fp = f"layers.{i - 1}." if sym == "E" else p
+            weights[fp + "ffn_connection.reader.read_logit"] = make_bf16(gen, (streams,), 0.3)
+            weights[fp + "ffn_connection.writer.write_logit"] = make_bf16(gen, (streams,), 0.3)
+            weights[fp + "ffn_connection.writer.discount.retention_logit"] = (
                 2.0 + 0.3 * torch.randn((streams,), generator=gen)
             ).to(torch.bfloat16)
-            weights[p + "ffn_norm.weight"] = (
+            weights[fp + "ffn_norm.weight"] = (
                 1.0 + 0.05 * torch.randn((dim,), generator=gen)
             ).to(torch.bfloat16)
 
             if sym == "-":
-                weights[p + "ffn.ffn.w1.weight"] = make_bf16(gen, (inter, dim))
-                weights[p + "ffn.ffn.w2.weight"] = make_bf16(gen, (dim, inter))
+                weights[fp + "ffn.ffn.w1.weight"] = make_bf16(gen, (inter, dim))
+                weights[fp + "ffn.ffn.w2.weight"] = make_bf16(gen, (dim, inter))
             else:
                 latent = moe["expert_latent_dim"]
                 exp_inter = moe["expert_hidden_dim"]
                 shared_inter = exp_inter * moe["num_shared_experts"]
                 num_exp = moe["num_experts"]
-                weights[p + "shortcut_moe_reader.read_logit"] = make_bf16(gen, (streams,), 0.3)
-                weights[p + "shortcut_moe_pre_norm.weight"] = (
+                weights[fp + "shortcut_moe_reader.read_logit"] = make_bf16(gen, (streams,), 0.3)
+                weights[fp + "shortcut_moe_pre_norm.weight"] = (
                     1.0 + 0.05 * torch.randn((dim,), generator=gen)
                 ).to(torch.bfloat16)
-                weights[p + "gate.weight"] = make_bf16(gen, (num_exp, dim), 0.2)
-                weights[p + "router_biases"] = torch.randn(
+                weights[fp + "gate.weight"] = make_bf16(gen, (num_exp, dim), 0.2)
+                weights[fp + "router_biases"] = torch.randn(
                     (num_exp,), generator=gen, dtype=torch.float32
                 ) * 0.1
-                weights[p + "routed_expert_down_proj.weight"] = make_bf16(gen, (latent, dim))
-                weights[p + "routed_expert_norm.weight"] = (
+                weights[fp + "routed_expert_down_proj.weight"] = make_bf16(gen, (latent, dim))
+                weights[fp + "routed_expert_norm.weight"] = (
                     1.0 + 0.05 * torch.randn((latent,), generator=gen)
                 ).to(torch.bfloat16)
-                weights[p + "routed_expert_up_proj.weight"] = make_bf16(gen, (dim, latent))
-                weights[p + "shared_experts.w1.weight"] = make_bf16(gen, (shared_inter, dim))
-                weights[p + "shared_experts.w2.weight"] = make_bf16(gen, (dim, shared_inter))
+                weights[fp + "routed_expert_up_proj.weight"] = make_bf16(gen, (dim, latent))
+                weights[fp + "shared_experts.w1.weight"] = make_bf16(gen, (shared_inter, dim))
+                weights[fp + "shared_experts.w2.weight"] = make_bf16(gen, (dim, shared_inter))
                 for e in range(num_exp):
                     w1_c, w1_s = make_mxfp4(gen, exp_inter, latent)
                     w2_c, w2_s = make_mxfp4(gen, latent, exp_inter)
-                    weights[p + f"experts.{e}.w1.weight"] = w1_c
-                    weights[p + f"experts.{e}.w1.weight_scale"] = w1_s
-                    weights[p + f"experts.{e}.w2.weight"] = w2_c
-                    weights[p + f"experts.{e}.w2.weight_scale"] = w2_s
+                    weights[fp + f"experts.{e}.w1.weight"] = w1_c
+                    weights[fp + f"experts.{e}.w1.weight_scale"] = w1_s
+                    weights[fp + f"experts.{e}.w2.weight"] = w2_c
+                    weights[fp + f"experts.{e}.w2.weight_scale"] = w2_s
 
     # Dummy tensors that repack must leave out (vision, MTP, and NVIDIA MXFP8 hint scales).
     weights["vision_encoder.ln_pre.weight"] = torch.ones((8,), dtype=torch.bfloat16)
@@ -328,7 +331,7 @@ def run_reference(cfg: dict, weights: dict[str, torch.Tensor], token_ids: list[i
         if sym in ("M", "*"):
             blocks.append({"mixer_sub": i, "mixer": sym, "ffn_sub": -1, "ffn": None})
         else:
-            blocks[-1]["ffn_sub"] = i
+            blocks[-1]["ffn_sub"] = blocks[-1]["mixer_sub"] if sym == "E" else i
             blocks[-1]["ffn"] = sym
 
     ids = torch.tensor(token_ids, dtype=torch.long)

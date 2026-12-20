@@ -452,11 +452,14 @@ Result<Mistral5Config> Mistral5Config::parse(std::string_view json) {
                 return fail(ErrorCode::Format,
                             "params.json: unexpected FFN symbol '{}' at sublayer {}", sym, i);
             }
-            c.blocks.back().ffn_sublayer = i;
             if (sym == '-') {
                 c.blocks.back().ffn = FfnKind::Dense;
+                c.blocks.back().ffn_sublayer = i;
             } else {
+                // Shortcut MoE (shortcut_moe_pos1) fuses the MoE sublayer into the preceding
+                // mixer's checkpoint namespace (layers.<mixer_sublayer>.*).
                 c.blocks.back().ffn = FfnKind::Moe;
+                c.blocks.back().ffn_sublayer = c.blocks.back().mixer_sublayer;
                 c.blocks.back().moe_index = moe_count++;
             }
         } else {

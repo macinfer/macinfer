@@ -25,7 +25,7 @@ TEST(Mistral5RepackTest, RepacksVerifiesLeavesOutAndMatchesCpu) {
     ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().describe();
 
     const experts::RepackSpec spec = repack_spec(f.config);
-    EXPECT_EQ(spec.expert_layers, (std::vector<int>{4, 6}));
+    EXPECT_EQ(spec.expert_layers, (std::vector<int>{3, 5}));
 
     macinfer::test::TempDir out;
     auto stats = experts::repack(*checkpoint, spec, out.path());
@@ -45,15 +45,15 @@ TEST(Mistral5RepackTest, RepacksVerifiesLeavesOutAndMatchesCpu) {
     EXPECT_EQ(fixed->find("vision_encoder.ln_pre.weight"), nullptr);
     EXPECT_EQ(fixed->find("mtp_norm.weight"), nullptr);
     EXPECT_EQ(fixed->find("layers.0.attention.wq.qscale_weight"), nullptr);
-    EXPECT_EQ(fixed->find("layers.4.experts.0.w1.weight"), nullptr);
+    EXPECT_EQ(fixed->find("layers.3.experts.0.w1.weight"), nullptr);
     EXPECT_NE(fixed->find("layers.1.ffn.ffn.w1.weight"), nullptr);
 
     // Run the full model from the repacked files and verify exact parity with reference logits.
     auto repacked_experts = RepackedExperts::open(out.path(), f.config);
     ASSERT_TRUE(repacked_experts.has_value()) << repacked_experts.error().describe();
     EXPECT_EQ(repacked_experts->expert_layer_index(1), -1);
-    EXPECT_EQ(repacked_experts->expert_layer_index(4), 0);
-    EXPECT_EQ(repacked_experts->expert_layer_index(6), 1);
+    EXPECT_EQ(repacked_experts->expert_layer_index(3), 0);
+    EXPECT_EQ(repacked_experts->expert_layer_index(5), 1);
 
     const auto lookup = lookup_in(*fixed);
     auto mw = ModelWeightStore::load(lookup, f.config);

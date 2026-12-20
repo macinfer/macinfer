@@ -22,7 +22,7 @@ TEST(Mistral5ConfigTest, ParsesSmallFixture) {
     EXPECT_EQ(cfg->num_gdp_blocks(), 4);
     EXPECT_EQ(cfg->num_attn_blocks(), 1);
     EXPECT_EQ(cfg->num_moe_blocks(), 2);
-    EXPECT_EQ(cfg->moe_sublayers(), (std::vector<int>{4, 6}));
+    EXPECT_EQ(cfg->moe_sublayers(), (std::vector<int>{3, 5}));
     EXPECT_EQ(cfg->router_bias_space, RouterBiasSpace::Score);
     EXPECT_FALSE(cfg->gdp_decay_lower_bound.has_value());
 
@@ -37,12 +37,12 @@ TEST(Mistral5ConfigTest, ParsesSmallFixture) {
     EXPECT_EQ(cfg->blocks[1].ffn, FfnKind::None);
     EXPECT_EQ(cfg->blocks[1].ffn_sublayer, -1);
 
-    // Block 2: *(3) + E(4)
+    // Block 2: *(3) + E(4) fused into checkpoint namespace layers.3.*
     EXPECT_EQ(cfg->blocks[2].mixer, MixerKind::SparseMqa);
     EXPECT_EQ(cfg->blocks[2].ffn, FfnKind::Moe);
     EXPECT_TRUE(cfg->blocks[2].has_indexer);
     EXPECT_EQ(cfg->blocks[2].mixer_sublayer, 3);
-    EXPECT_EQ(cfg->blocks[2].ffn_sublayer, 4);
+    EXPECT_EQ(cfg->blocks[2].ffn_sublayer, 3);
     EXPECT_EQ(cfg->blocks[2].moe_index, 0);
 }
 

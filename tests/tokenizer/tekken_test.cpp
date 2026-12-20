@@ -3,6 +3,7 @@
 // encoding, UTF-8 multi-byte round-trips, and StreamDecoder skip_special handling.
 #include <gtest/gtest.h>
 
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,47 @@ TEST(TekkenTokenizerTest, StreamDecoderSkipsControlTokensAndJoinsUtf8) {
     }
     out += dec.finish();
     EXPECT_EQ(out, "café");
+}
+
+TEST(TekkenTokenizerTest, RejectsInvalidAndOverflowingConfigFields) {
+    const test::TempDir dir;
+    auto write_and_load = [&](const std::string& name, std::string_view content) {
+        const auto path = dir / name;
+        std::ofstream out(path, std::ios::binary);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.close();
+        return BpeTokenizer::load(path);
+    };
+
+    const auto bad_special_type = write_and_load(
+        "bad_special.json",
+        R"({"config":{"pattern":".","default_num_special_tokens":"bad","default_vocab_size":300},"vocab":[]})");
+    ASSERT_FALSE(bad_special_type);
+    EXPECT_EQ(bad_special_type.error().code, ErrorCode::Format);
+
+    const auto bad_vocab_type = write_and_load(
+        "bad_vocab.json",
+        R"({"config":{"pattern":".","default_num_special_tokens":10,"default_vocab_size":null},"vocab":[]})");
+    ASSERT_FALSE(bad_vocab_type);
+    EXPECT_EQ(bad_vocab_type.error().code, ErrorCode::Format);
+
+    const auto overflow_add = write_and_load(
+        "overflow_add.json",
+        R"({"config":{"pattern":".","default_num_special_tokens":2147483640,"default_vocab_size":2147483647},"vocab":[]})");
+    ASSERT_FALSE(overflow_add);
+    EXPECT_EQ(overflow_add.error().code, ErrorCode::Format);
+
+    const auto overflow_sub = write_and_load(
+        "overflow_sub.json",
+        R"({"config":{"pattern":".","default_num_special_tokens":2147483647,"default_vocab_size":-2147483393},"vocab":[]})");
+    ASSERT_FALSE(overflow_sub);
+    EXPECT_EQ(overflow_sub.error().code, ErrorCode::Format);
+
+    const auto uint64_overflow = write_and_load(
+        "uint64_overflow.json",
+        R"({"config":{"pattern":".","default_num_special_tokens":18446744073709551615},"vocab":[]})");
+    ASSERT_FALSE(uint64_overflow);
+    EXPECT_EQ(uint64_overflow.error().code, ErrorCode::Format);
 }
 
 } // namespace

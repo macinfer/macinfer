@@ -496,15 +496,55 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_j
             return forward_error(splitter, tokenizer_json.string());
         }
         const auto& vocab = root["vocab"];
-        const auto num_special = cfg.value("default_num_special_tokens", 0);
-        const auto total_vocab =
-            cfg.value("default_vocab_size", static_cast<int>(vocab.size()) + num_special);
-        if (num_special < 0 || total_vocab < num_special + 256) {
+        constexpr std::int64_t kMaxVocab = std::numeric_limits<std::int32_t>::max();
+        auto read_cfg_int = [&](const char* key, std::int64_t fallback) -> Result<std::int64_t> {
+            if (!cfg.contains(key)) {
+                return fallback;
+            }
+            const auto& field = cfg[key];
+            if (!field.is_number_integer()) {
+                return fail(ErrorCode::Format, "{}: tekken {} must be an integer",
+                            tokenizer_json.string(), key);
+            }
+            if (field.is_number_unsigned()) {
+                const auto uval = field.get<std::uint64_t>();
+                if (uval > static_cast<std::uint64_t>(kMaxVocab)) {
+                    return fail(ErrorCode::Format, "{}: tekken {} exceeds 32-bit range",
+                                tokenizer_json.string(), key);
+                }
+                return static_cast<std::int64_t>(uval);
+            }
+            return field.get<std::int64_t>();
+        };
+
+        auto num_special_r = read_cfg_int("default_num_special_tokens", 0);
+        if (!num_special_r) {
+            return std::unexpected(num_special_r.error());
+        }
+        const std::int64_t num_special_i64 = *num_special_r;
+        if (num_special_i64 < 0 || num_special_i64 > kMaxVocab - 256) {
+            return fail(ErrorCode::Format, "{}: invalid tekken num_special_tokens {}",
+                        tokenizer_json.string(), num_special_i64);
+        }
+        if (vocab.size() > static_cast<std::size_t>(kMaxVocab)) {
+            return fail(ErrorCode::Format, "{}: tekken vocab size {} exceeds 32-bit range",
+                        tokenizer_json.string(), vocab.size());
+        }
+        const std::int64_t default_total =
+            static_cast<std::int64_t>(vocab.size()) + num_special_i64;
+        auto total_vocab_r = read_cfg_int("default_vocab_size", default_total);
+        if (!total_vocab_r) {
+            return std::unexpected(total_vocab_r.error());
+        }
+        const std::int64_t total_vocab_i64 = *total_vocab_r;
+        if (total_vocab_i64 < num_special_i64 + 256 || total_vocab_i64 > kMaxVocab) {
             return fail(ErrorCode::Format,
                         "{}: invalid tekken vocab_size {} / num_special_tokens {}",
-                        tokenizer_json.string(), total_vocab, num_special);
+                        tokenizer_json.string(), total_vocab_i64, num_special_i64);
         }
-        const std::size_t inner_size = static_cast<std::size_t>(total_vocab - num_special);
+        const auto num_special = static_cast<int>(num_special_i64);
+        const auto total_vocab = static_cast<int>(total_vocab_i64);
+        const std::size_t inner_size = static_cast<std::size_t>(total_vocab_i64 - num_special_i64);
         if (inner_size > vocab.size()) {
             return fail(ErrorCode::Format, "{}: tekken vocab has {} entries, need at least {}",
                         tokenizer_json.string(), vocab.size(), inner_size);

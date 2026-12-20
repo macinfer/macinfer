@@ -416,7 +416,7 @@ struct GpuRunner::Impl {
             matvec(e, g.idx_wk, x, addr(scratch[4]), false);
             matvec(e, g.idx_weights_proj, x, addr(scratch[5]), true);
 
-            matvec(e, g.idx_wq_b, addr(scratch[3]), addr(scratch[6]), false);
+            matvec(e, g.idx_wq_b, addr(scratch[3]), addr(scratch[6]), true);
             layer_norm(e, addr(scratch[4]), g.idx_k_norm_w, g.idx_k_norm_b, addr(scratch[3]),
                        idx_dim, config.indexer_norm_eps, true);
         }

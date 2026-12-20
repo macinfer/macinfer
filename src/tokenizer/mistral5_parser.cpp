@@ -229,6 +229,9 @@ Result<Mistral5Parser::Step> Mistral5Parser::push(std::int32_t token) {
                 call_args_.append(tail);
             } else {
                 emit_answer(step, tail);
+                if (step.done) {
+                    return step;
+                }
             }
         }
         if (place_ == Place::CallName || place_ == Place::CallArgs) {
@@ -238,7 +241,9 @@ Result<Mistral5Parser::Step> Mistral5Parser::push(std::int32_t token) {
         }
         place_ = Place::CallName;
         step.call_started = true;
-        step.part = Part::Other;
+        if (step.text.empty()) {
+            step.part = Part::Other;
+        }
         return step;
     }
     if (token == ids_.args && place_ == Place::CallName) {

@@ -176,5 +176,78 @@ TEST(Mistral5ParserTest, StopsOnClientStopSequenceAndClosesEarlyReasoning) {
     EXPECT_EQ(closing[0], *tok.token_id(kMistral5ThinkClose));
 }
 
+TEST(Mistral5ParserTest, FlushesStopPrefixBeforeToolCallsAndStopsOnTailMatch) {
+    const test::TempDir dir;
+    const BpeTokenizer tok = test::make_test_tekken_tokenizer(dir / "tekken.json");
+
+    // Partial stop-sequence prefix held right before [TOOL_CALLS] stays Part::Answer.
+    auto parser = Mistral5Parser::create(tok, {.stop_sequences = {"END"}});
+    ASSERT_TRUE(parser);
+    std::vector<std::int32_t> seq;
+    auto append = [&](std::string_view text) {
+        auto ids = tok.encode(text, /*allow_special=*/false);
+        ASSERT_TRUE(ids);
+        seq.insert(seq.end(), ids->begin(), ids->end());
+    };
+    append("hello EN");
+    const std::int32_t tc_id = *tok.token_id(kMistral5ToolCalls);
+    seq.push_back(tc_id);
+    append("ping");
+    seq.push_back(*tok.token_id(kMistral5Args));
+    append("{}");
+    seq.push_back(*tok.token_id(kMistral5Eos));
+
+    std::string streamed_answer;
+    bool saw_flushed_answer_on_tool_call = false;
+    std::vector<ToolCall> calls;
+    for (const std::int32_t id : seq) {
+        auto step = parser->push(id);
+        ASSERT_TRUE(step) << step.error().describe();
+        if (id == tc_id) {
+            EXPECT_TRUE(step->call_started);
+            EXPECT_FALSE(step->done);
+            EXPECT_EQ(step->part, Mistral5Parser::Part::Answer);
+            EXPECT_EQ(step->text, "EN");
+            saw_flushed_answer_on_tool_call = true;
+        }
+        if (step->part == Mistral5Parser::Part::Answer) {
+            streamed_answer += step->text;
+        }
+        for (const auto& c : step->tool_calls) {
+            calls.push_back(c);
+        }
+    }
+    EXPECT_TRUE(saw_flushed_answer_on_tool_call);
+    EXPECT_EQ(streamed_answer, "hello EN");
+    ASSERT_EQ(calls.size(), 1U);
+    EXPECT_EQ(calls[0].name, "ping");
+
+    // Stop sequence matched on flushed UTF-8 tail at [TOOL_CALLS] stops without starting a call.
+    const std::string replacement = "\xEF\xBF\xBD";
+    auto stop_tail = Mistral5Parser::create(tok, {.stop_sequences = {replacement}});
+    ASSERT_TRUE(stop_tail);
+    auto ok_prefix = tok.encode("ok ", /*allow_special=*/false);
+    ASSERT_TRUE(ok_prefix);
+    std::string prefix_out;
+    for (const std::int32_t id : *ok_prefix) {
+        auto step = stop_tail->push(id);
+        ASSERT_TRUE(step);
+        if (step->part == Mistral5Parser::Part::Answer) {
+            prefix_out += step->text;
+        }
+    }
+    // Single incomplete UTF-8 lead byte 0xC3 (195) sits at token 40 + 195 = 235.
+    auto lead = stop_tail->push(40 + 0xC3);
+    ASSERT_TRUE(lead);
+    EXPECT_FALSE(lead->done);
+    auto at_tc = stop_tail->push(tc_id);
+    ASSERT_TRUE(at_tc);
+    EXPECT_TRUE(at_tc->done);
+    EXPECT_FALSE(at_tc->call_started);
+    EXPECT_EQ(at_tc->part, Mistral5Parser::Part::Answer);
+    EXPECT_EQ(at_tc->stop_sequence, replacement);
+    EXPECT_EQ(prefix_out + at_tc->text, "ok ");
+}
+
 } // namespace
 } // namespace macinfer::tokenizer

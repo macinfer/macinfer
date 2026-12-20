@@ -32,7 +32,7 @@ inline float m5_e8m0(uchar code) {
     if (code == 0) {
         return as_type<float>(0x00400000u); // 2^-127
     }
-    return as_type<float>(uint(code) << 23);
+    return code == 255 ? NAN : as_type<float>(uint(code) << 23);
 }
 
 inline float m5_silu(float x) {

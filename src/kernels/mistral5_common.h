@@ -18,6 +18,17 @@ inline float m5_bf16(ushort v) {
     return as_type<float>(uint(v) << 16);
 }
 
+// Rounds float32 to bfloat16 (round to nearest, ties to even), preserving quiet NaNs.
+inline ushort m5_to_bf16(float x) {
+    uint bits = as_type<uint>(x);
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        bits = (bits & 0x007fffffu) != 0 ? (bits | 0x00400000u) : bits;
+    } else {
+        bits += 0x7fffu + ((bits >> 16) & 1u);
+    }
+    return ushort(bits >> 16);
+}
+
 // Four OCP FP4 E2M1 codes decoded to float32, scaled by 2^-14 (matching half subnormal layout).
 // Multiplying the accumulated block sum by kM5E2M1Unscale restores the exact float32 value.
 inline float4 m5_e2m1x4_scaled(ushort4 code) {
@@ -33,6 +44,22 @@ inline float m5_e8m0(uchar code) {
         return as_type<float>(0x00400000u); // 2^-127
     }
     return code == 255 ? NAN : as_type<float>(uint(code) << 23);
+}
+
+// Dot product of one 32-element MXFP4 block (16 packed code bytes loaded as one uint4) with x4[0..7].
+inline float m5_mxfp4_block32_dot(uint4 packed, device const float4* x4, uchar scale_code) {
+    float block_sum = 0.0f;
+    const uint words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        const ushort4 bytes = ushort4(as_type<uchar4>(words[j]));
+        const float4 a = x4[2 * j];
+        const float4 c = x4[2 * j + 1];
+        block_sum +=
+            metal::dot(m5_e2m1x4_scaled(bytes & ushort4(15)), float4(a.x, a.z, c.x, c.z));
+        block_sum += metal::dot(m5_e2m1x4_scaled(bytes >> 4), float4(a.y, a.w, c.y, c.w));
+    }
+    return block_sum * kM5E2M1Unscale * m5_e8m0(scale_code);
 }
 
 inline float m5_silu(float x) {

@@ -98,7 +98,9 @@ protected:
 
 TEST_F(Mistral5Gpu, MatchesTheCpuReferenceTokenByToken) {
     const mtest::LoadedFixture small = mtest::load_fixture();
-    Model cpu(small.config, small.model_weights->weights(), small.block_ptrs());
+    Mistral5Config cpu_cfg = small.config;
+    cpu_cfg.bf16_kv_cache = true;
+    Model cpu(cpu_cfg, small.model_weights->weights(), small.block_ptrs());
     std::vector<std::int32_t> all_tokens = small.run_i32("prompt_ids");
     const auto decode_tokens = small.run_i32("decode_ids");
     all_tokens.insert(all_tokens.end(), decode_tokens.begin(), decode_tokens.end());
@@ -216,11 +218,12 @@ TEST_F(Mistral5Gpu, FlashLogitBiasAndDecayLowerBoundMatchCpu) {
     auto flash_runner = GpuRunner::open(flash_dir.path(), {.metallib = MACINFER_METALLIB_PATH});
     ASSERT_TRUE(flash_runner) << flash_runner.error().describe();
 
-    // Load CPU model with the exact same Flash-style config.
+    // Load CPU model with the exact same Flash-style config and bfloat16 KV/indexer caches.
     const mtest::LoadedFixture small = mtest::load_fixture();
     Mistral5Config flash_cfg = small.config;
     flash_cfg.router_bias_space = RouterBiasSpace::Logit;
     flash_cfg.gdp_decay_lower_bound = -1.5f;
+    flash_cfg.bf16_kv_cache = true;
     Model cpu(flash_cfg, small.model_weights->weights(), small.block_ptrs());
 
     const auto tokens = small.run_i32("prompt_ids");
@@ -231,6 +234,129 @@ TEST_F(Mistral5Gpu, FlashLogitBiasAndDecayLowerBoundMatchCpu) {
         ASSERT_TRUE(logits) << logits.error().describe();
         EXPECT_LT(mtest::max_abs_diff(*logits, *expected), 2e-4f) << "flash token " << t;
     }
+}
+
+TEST_F(Mistral5Gpu, BatchedPromptPassMatchesTokenByTokenAndContinuesDecoding) {
+    const mtest::LoadedFixture small = mtest::load_fixture();
+    std::vector<std::int32_t> all = small.run_i32("prompt_ids");
+    const auto extra = small.run_i32("decode_ids");
+    all.insert(all.end(), extra.begin(), extra.end());
+    ASSERT_GE(all.size(), 10U);
+
+    // Reference token-by-token run across 8 prompt tokens (crossing index_topk=4) + 2 decode steps.
+    constexpr std::size_t kPromptLen = 8;
+    std::vector<float> ref_prompt_logits;
+    for (std::size_t t = 0; t < kPromptLen; ++t) {
+        auto out = runner_->decode(all[t]);
+        ASSERT_TRUE(out) << out.error().describe();
+        if (t + 1 == kPromptLen) {
+            ref_prompt_logits.assign(out->begin(), out->end());
+        }
+    }
+    auto ref_next0 = runner_->decode(all[kPromptLen]);
+    ASSERT_TRUE(ref_next0) << ref_next0.error().describe();
+    const std::vector<float> ref_decode0(ref_next0->begin(), ref_next0->end());
+    auto ref_next1 = runner_->decode(all[kPromptLen + 1]);
+    ASSERT_TRUE(ref_next1) << ref_next1.error().describe();
+    const std::vector<float> ref_decode1(ref_next1->begin(), ref_next1->end());
+
+    // Compare both single-chunk (512) and multi-chunk (3) batched prompt passes, plus tiny 6-slot
+    // expert cache sub-batching.
+    auto index = experts::read_expert_index(dir_.path() / "macinfer" / "experts.json");
+    ASSERT_TRUE(index);
+    const std::array<GpuRunnerOptions, 3> cases{{
+        {.metallib = MACINFER_METALLIB_PATH, .prompt_pass_tokens = 512},
+        {.metallib = MACINFER_METALLIB_PATH, .prompt_pass_tokens = 3},
+        {.cache_bytes = 6 * index->slot_size(),
+         .metallib = MACINFER_METALLIB_PATH,
+         .prompt_pass_tokens = 5},
+    }};
+
+    for (std::size_t c = 0; c < cases.size(); ++c) {
+        auto batched = GpuRunner::open(dir_.path(), cases[c]);
+        ASSERT_TRUE(batched) << batched.error().describe();
+        auto p_out = (*batched)->prompt(std::span(all).first(kPromptLen));
+        ASSERT_TRUE(p_out) << p_out.error().describe();
+        EXPECT_LT(mtest::max_abs_diff(*p_out, ref_prompt_logits), 5e-3f) << "case " << c;
+
+        auto d0 = (*batched)->decode(all[kPromptLen]);
+        ASSERT_TRUE(d0) << d0.error().describe();
+        EXPECT_LT(mtest::max_abs_diff(*d0, ref_decode0), 5e-3f) << "case " << c << " decode 0";
+
+        auto d1 = (*batched)->decode(all[kPromptLen + 1]);
+        ASSERT_TRUE(d1) << d1.error().describe();
+        EXPECT_LT(mtest::max_abs_diff(*d1, ref_decode1), 5e-3f) << "case " << c << " decode 1";
+    }
+}
+
+TEST_F(Mistral5Gpu, PromptValidatesAllTokensBeforeMutatingState) {
+    const mtest::LoadedFixture small = mtest::load_fixture();
+    const auto tokens = small.run_i32("prompt_ids");
+    ASSERT_GE(tokens.size(), 3U);
+
+    // Seed one valid token and snapshot state.
+    auto first = runner_->decode(tokens[0]);
+    ASSERT_TRUE(first) << first.error().describe();
+    const std::vector<std::byte> rolling_before = runner_->save_rolling();
+    std::vector<std::byte> entries_before(static_cast<std::size_t>(runner_->entry_bytes(0, 1)));
+    ASSERT_TRUE(runner_->save_entries(0, 1, entries_before));
+
+    // Second token in batch is invalid: position and rolling/entry state must stay untouched.
+    const std::array<std::int32_t, 3> bad_batch{tokens[1], runner_->config().vocab_size, tokens[2]};
+    auto bad = runner_->prompt(bad_batch);
+    ASSERT_FALSE(bad);
+    EXPECT_EQ(bad.error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(runner_->position(), 1);
+    EXPECT_EQ(runner_->save_rolling(), rolling_before);
+
+    // Batch exceeding max_context is also rejected up front without advancing position.
+    std::vector<std::int32_t> too_long(static_cast<std::size_t>(runner_->max_context()), tokens[1]);
+    auto overflow = runner_->prompt(too_long);
+    ASSERT_FALSE(overflow);
+    EXPECT_EQ(overflow.error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(runner_->position(), 1);
+
+    // Subsequent valid decode matches a clean run from position 0.
+    auto after_bad = runner_->decode(tokens[1]);
+    ASSERT_TRUE(after_bad) << after_bad.error().describe();
+    const std::vector<float> got(after_bad->begin(), after_bad->end());
+
+    runner_->reset();
+    ASSERT_TRUE(runner_->decode(tokens[0]));
+    auto clean = runner_->decode(tokens[1]);
+    ASSERT_TRUE(clean) << clean.error().describe();
+    EXPECT_EQ(got, std::vector<float>(clean->begin(), clean->end()));
+}
+
+TEST_F(Mistral5Gpu, CacheBonusPrefersResidentExpertsInPool) {
+    auto index = experts::read_expert_index(dir_.path() / "macinfer" / "experts.json");
+    ASSERT_TRUE(index);
+    // 8 slots across 2 MoE blocks (16 total experts) holds half the model's experts.
+    const std::uint64_t half_budget = 8 * index->slot_size();
+    auto exact = GpuRunner::open(dir_.path(), {
+                                                  .cache_bytes = half_budget,
+                                                  .metallib = MACINFER_METALLIB_PATH,
+                                                  .prefetch = false,
+                                                  .cache_bonus = 0.0f,
+                                              });
+    ASSERT_TRUE(exact) << exact.error().describe();
+    auto biased = GpuRunner::open(dir_.path(), {
+                                                   .cache_bytes = half_budget,
+                                                   .metallib = MACINFER_METALLIB_PATH,
+                                                   .prefetch = false,
+                                                   .cache_bonus = 2.0f,
+                                               });
+    ASSERT_TRUE(biased) << biased.error().describe();
+
+    const mtest::LoadedFixture small = mtest::load_fixture();
+    std::vector<std::int32_t> all = small.run_i32("prompt_ids");
+    const auto extra = small.run_i32("decode_ids");
+    all.insert(all.end(), extra.begin(), extra.end());
+    for (const std::int32_t tok : all) {
+        ASSERT_TRUE((*exact)->decode(tok));
+        ASSERT_TRUE((*biased)->decode(tok));
+    }
+    EXPECT_GT((*biased)->store_stats().hits, (*exact)->store_stats().hits);
 }
 
 } // namespace

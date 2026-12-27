@@ -50,7 +50,9 @@ elseif(MACINFER_HAVE_METAL_COMPILER)
       "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_common.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_ops.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_gdp.h"
-      "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_dsa.h")
+      "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_dsa.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_matmul.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_prompt.h")
   install(FILES "${CMAKE_BINARY_DIR}/engine.metallib"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/macinfer")
 else()

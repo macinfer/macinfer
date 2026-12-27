@@ -7,17 +7,30 @@
 // where w_scale = (index_head_dim^-0.5) * (index_heads^-0.5), and selects the top index_topk
 // positions for sparse softmax attention.
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 #include <vector>
 
+#include "core/quant.hpp"
 #include "model/mistral5/layer.hpp"
 
 namespace macinfer::mistral5 {
 namespace {
+
+float round_to_bf16_float(float x) {
+    std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        bits = (bits & 0x007fffffu) != 0 ? (bits | 0x00400000u) : bits;
+    } else {
+        bits += 0x7fffu + ((bits >> 16u) & 1u);
+    }
+    return bf16_to_float(static_cast<std::uint16_t>(bits >> 16u));
+}
 
 std::vector<std::int32_t> pick_positions(const Mistral5Config& config, const SparseMqaState& state,
                                          std::span<const float> idx_q, std::span<const float> idx_w,
@@ -104,13 +117,26 @@ std::vector<float> sparse_mqa(const SparseMqaWeights& w, const Mistral5Config& c
         const std::int64_t position = state.length;
         const float* kt = k_all.data() + t * head_dim;
         const float* vt = v_all.data() + t * head_dim;
-        state.keys.insert(state.keys.end(), kt, kt + head_dim);
-        state.values.insert(state.values.end(), vt, vt + head_dim);
+        if (config.bf16_kv_cache) {
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                state.keys.push_back(round_to_bf16_float(kt[d]));
+                state.values.push_back(round_to_bf16_float(vt[d]));
+            }
+        } else {
+            state.keys.insert(state.keys.end(), kt, kt + head_dim);
+            state.values.insert(state.values.end(), vt, vt + head_dim);
+        }
 
         std::vector<std::int32_t> chosen;
         if (has_indexer) {
             const float* ik = idx_k_all.data() + t * idx_dim;
-            state.indexer_keys.insert(state.indexer_keys.end(), ik, ik + idx_dim);
+            if (config.bf16_kv_cache) {
+                for (std::size_t d = 0; d < idx_dim; ++d) {
+                    state.indexer_keys.push_back(round_to_bf16_float(ik[d]));
+                }
+            } else {
+                state.indexer_keys.insert(state.indexer_keys.end(), ik, ik + idx_dim);
+            }
             const auto iq = std::span<const float>(idx_q_all).subspan(t * idx_heads * idx_dim,
                                                                       idx_heads * idx_dim);
             const auto iw = std::span<const float>(idx_w_all).subspan(t * idx_heads, idx_heads);

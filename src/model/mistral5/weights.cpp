@@ -172,7 +172,8 @@ std::span<const std::uint8_t> RepackedExperts::part(int ffn_sublayer, int expert
 
 Result<BlockWeightStore> BlockWeightStore::load(const TensorLookup& lookup,
                                                 const Mistral5Config& config, int block_index,
-                                                FileMaps* maps, const RepackedExperts* experts) {
+                                                FileMaps* maps, const RepackedExperts* experts,
+                                                bool load_experts) {
     if (block_index < 0 || block_index >= config.num_blocks) {
         return fail(ErrorCode::InvalidArgument, "block {} is outside 0..{}", block_index,
                     config.num_blocks - 1);
@@ -278,16 +279,18 @@ Result<BlockWeightStore> BlockWeightStore::load(const TensorLookup& lookup,
             m.shared_expert.w1 = ft.bf16("shared_experts.w1.weight", shared_inter, hidden);
             m.shared_expert.w2 = ft.bf16("shared_experts.w2.weight", hidden, shared_inter);
 
-            m.experts.resize(static_cast<std::size_t>(num_experts));
-            for (int e = 0; e < config.num_experts; ++e) {
-                auto& dst = m.experts[static_cast<std::size_t>(e)];
-                if (experts != nullptr) {
-                    dst.w1 = repacked_matrix(*experts, spec.ffn_sublayer, e, 0, inter, latent);
-                    dst.w2 = repacked_matrix(*experts, spec.ffn_sublayer, e, 2, latent, inter);
-                } else {
-                    const std::string ep = std::format("experts.{}.", e);
-                    dst.w1 = ft.mxfp4(ep + "w1", inter, latent);
-                    dst.w2 = ft.mxfp4(ep + "w2", latent, inter);
+            if (load_experts) {
+                m.experts.resize(static_cast<std::size_t>(num_experts));
+                for (int e = 0; e < config.num_experts; ++e) {
+                    auto& dst = m.experts[static_cast<std::size_t>(e)];
+                    if (experts != nullptr) {
+                        dst.w1 = repacked_matrix(*experts, spec.ffn_sublayer, e, 0, inter, latent);
+                        dst.w2 = repacked_matrix(*experts, spec.ffn_sublayer, e, 2, latent, inter);
+                    } else {
+                        const std::string ep = std::format("experts.{}.", e);
+                        dst.w1 = ft.mxfp4(ep + "w1", inter, latent);
+                        dst.w2 = ft.mxfp4(ep + "w2", latent, inter);
+                    }
                 }
             }
         }

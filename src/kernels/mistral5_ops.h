@@ -5,7 +5,8 @@
 #include "mistral5_common.h"
 
 // BF16 matrix-vector multiply: y[rows] = W[rows][cols] * x[cols].
-// One SIMD group per output row (8 rows per 256-thread threadgroup).
+// Uses 2-byte aligned packed_ushort4 loads so zero-copy mmap tensors at any 2-byte offset and
+// matrices with odd column counts run without alignment faults.
 kernel void mistral5_matvec_bf16(device const ushort* w [[buffer(0)]],
                                  device const float* x [[buffer(1)]],
                                  device float* y [[buffer(2)]],
@@ -20,10 +21,11 @@ kernel void mistral5_matvec_bf16(device const ushort* w [[buffer(0)]],
     device const ushort* wr = w + ulong(row) * p.cols;
     float sum = 0.0f;
     const uint vecs = p.cols / 4;
-    device const ushort4* wr4 = reinterpret_cast<device const ushort4*>(wr);
+    device const metal::packed_ushort4* wr4 =
+        reinterpret_cast<device const metal::packed_ushort4*>(wr);
     device const float4* x4 = reinterpret_cast<device const float4*>(x);
     for (uint i = lane; i < vecs; i += 32) {
-        sum += metal::dot(m5_bf16x4(wr4[i]), x4[i]);
+        sum += metal::dot(m5_bf16x4(ushort4(wr4[i])), x4[i]);
     }
     for (uint i = vecs * 4 + lane; i < p.cols; i += 32) {
         sum += m5_bf16(wr[i]) * x[i];
@@ -34,7 +36,7 @@ kernel void mistral5_matvec_bf16(device const ushort* w [[buffer(0)]],
     }
 }
 
-// Wide BF16 matrix-vector multiply: one 256-thread threadgroup per output row.
+// Wide BF16 matrix-vector multiply: one 256-thread threadgroup per output row for narrow rows.
 kernel void mistral5_matvec_bf16_wide(device const ushort* w [[buffer(0)]],
                                       device const float* x [[buffer(1)]],
                                       device float* y [[buffer(2)]],
@@ -51,10 +53,11 @@ kernel void mistral5_matvec_bf16_wide(device const ushort* w [[buffer(0)]],
     device const ushort* wr = w + ulong(row) * p.cols;
     float sum = 0.0f;
     const uint vecs = p.cols / 4;
-    device const ushort4* wr4 = reinterpret_cast<device const ushort4*>(wr);
+    device const metal::packed_ushort4* wr4 =
+        reinterpret_cast<device const metal::packed_ushort4*>(wr);
     device const float4* x4 = reinterpret_cast<device const float4*>(x);
     for (uint i = tid; i < vecs; i += threads) {
-        sum += metal::dot(m5_bf16x4(wr4[i]), x4[i]);
+        sum += metal::dot(m5_bf16x4(ushort4(wr4[i])), x4[i]);
     }
     for (uint i = vecs * 4 + tid; i < p.cols; i += threads) {
         sum += m5_bf16(wr[i]) * x[i];
@@ -115,7 +118,8 @@ kernel void mistral5_layer_norm(device const float* x [[buffer(0)]],
     }
 }
 
-// Fused wide residual read + RMSNorm for one token.
+// Fused wide residual read + RMSNorm for one token. Holds up to 32 mixed values per thread in
+// registers (hidden <= 8192) to avoid writing and re-reading device memory before the norm.
 kernel void mistral5_wide_read_norm(device const float* streams [[buffer(0)]],
                                     device const float* read_logit [[buffer(1)]],
                                     device const float* norm_weight [[buffer(2)]],
@@ -125,10 +129,31 @@ kernel void mistral5_wide_read_norm(device const float* streams [[buffer(0)]],
                                     uint threads [[threads_per_threadgroup]],
                                     uint simdgroup [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kMaxRegs = 32;
     threadgroup float partial[32];
     float factors[MACINFER_MISTRAL5_MAX_STREAMS];
     for (uint s = 0; s < p.num_streams; ++s) {
         factors[s] = m5_sigmoid(read_logit[s]);
+    }
+    if (p.hidden <= kMaxRegs * kM5Threads && threads == kM5Threads) {
+        float regs[kMaxRegs];
+        float sq = 0.0f;
+        uint count = 0;
+        for (uint i = tid; i < p.hidden; i += kM5Threads) {
+            float mix = 0.0f;
+            for (uint s = 0; s < p.num_streams; ++s) {
+                mix += factors[s] * streams[s * p.hidden + i];
+            }
+            regs[count++] = mix;
+            sq += mix * mix;
+        }
+        const float total = m5_group_sum(sq, partial, threads, simdgroup, lane);
+        const float inv = 1.0f / metal::precise::sqrt(total / float(p.hidden) + p.eps);
+        uint idx = 0;
+        for (uint i = tid; i < p.hidden; i += kM5Threads) {
+            out[i] = regs[idx++] * inv * norm_weight[i];
+        }
+        return;
     }
     float sq = 0.0f;
     for (uint i = tid; i < p.hidden; i += threads) {
@@ -146,7 +171,7 @@ kernel void mistral5_wide_read_norm(device const float* streams [[buffer(0)]],
     }
 }
 
-// Wide residual write: streams[s][d] = streams[s][d] * retention[s] + upd[d] * write_scale[s].
+// Wide residual write: one thread per hidden channel updates all streams without integer division.
 kernel void mistral5_wide_write(device const float* cur_streams [[buffer(0)]],
                                 device const float* update [[buffer(1)]],
                                 device const float* extra_update [[buffer(2)]],
@@ -154,20 +179,20 @@ kernel void mistral5_wide_write(device const float* cur_streams [[buffer(0)]],
                                 device const float* retention_logit [[buffer(4)]],
                                 device float* next_streams [[buffer(5)]],
                                 constant Mistral5WideWriteParams& p [[buffer(6)]],
-                                uint idx [[thread_position_in_grid]]) {
-    const uint total = p.num_streams * p.hidden;
-    if (idx >= total) {
+                                uint d [[thread_position_in_grid]]) {
+    if (d >= p.hidden) {
         return;
     }
-    const uint s = idx / p.hidden;
-    const uint d = idx % p.hidden;
-    const float w = 2.0f * m5_sigmoid(write_logit[s]);
-    const float r = 1.0f - p.max_forget * m5_sigmoid(-retention_logit[s]);
     float u = update[d];
     if (p.has_extra != 0) {
         u += extra_update[d];
     }
-    next_streams[idx] = cur_streams[idx] * r + u * w;
+    for (uint s = 0; s < p.num_streams; ++s) {
+        const float w = 2.0f * m5_sigmoid(write_logit[s]);
+        const float r = 1.0f - p.max_forget * m5_sigmoid(-retention_logit[s]);
+        const uint idx = s * p.hidden + d;
+        next_streams[idx] = cur_streams[idx] * r + u * w;
+    }
 }
 
 kernel void mistral5_clamped_relu2(device float* x [[buffer(0)]],
@@ -188,46 +213,67 @@ kernel void mistral5_add(device const float* a [[buffer(0)]],
     }
 }
 
-// Sigmoid router with optional load-balancing bias (score space on Nano, logit space on Flash).
-// One threadgroup picks top-k deterministically (ties broken by lower expert index).
+// Sigmoid router with optional load-balancing bias (score space on Nano, logit space on Flash)
+// and optional resident-expert cache bonus. One 32-thread SIMD group per token selects top-k
+// deterministically across all 32 lanes (ties broken by lower expert index).
 kernel void mistral5_router(device const float* logits [[buffer(0)]],
                             device const float* bias [[buffer(1)]],
                             device int* picked [[buffer(2)]],
                             device float* weights [[buffer(3)]],
-                            constant Mistral5RouterParams& p [[buffer(4)]],
-                            uint tid [[thread_index_in_threadgroup]]) {
+                            device const uint* cached_bits [[buffer(4)]],
+                            constant Mistral5RouterParams& p [[buffer(5)]],
+                            uint tok [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    if (tok >= p.tokens) {
+        return;
+    }
     threadgroup float scores[MACINFER_MISTRAL5_MAX_EXPERTS];
     threadgroup float keys[MACINFER_MISTRAL5_MAX_EXPERTS];
     threadgroup uchar used[MACINFER_MISTRAL5_MAX_EXPERTS];
-    if (tid != 0) {
-        return;
-    }
-    for (uint e = 0; e < p.num_experts; ++e) {
-        const float l = logits[e];
+
+    device const float* logits_t = logits + ulong(tok) * p.num_experts;
+    device int* picked_t = picked + ulong(tok) * p.topk;
+    device float* weights_t = weights + ulong(tok) * p.topk;
+
+    for (uint e = lane; e < p.num_experts; e += 32) {
+        const float l = logits_t[e];
         const float sc = m5_sigmoid(l);
         const float b = p.has_bias != 0 ? bias[e] : 0.0f;
+        const bool is_cached =
+            p.has_cached_bits != 0 && ((cached_bits[e >> 5] >> (e & 31u)) & 1u) != 0;
+        const float bonus = is_cached ? p.cache_bonus : 0.0f;
         scores[e] = sc;
-        keys[e] = (p.bias_on_logits != 0 ? l : sc) + b;
+        keys[e] = (p.bias_on_logits != 0 ? l : sc) + b + bonus;
         used[e] = 0;
     }
+    simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
     float sum = 0.0f;
-    for (uint k = 0; k < p.topk; ++k) {
-        int best_e = -1;
-        float best_key = -FLT_MAX;
-        for (uint e = 0; e < p.num_experts; ++e) {
-            if (used[e] == 0 && (best_e < 0 || keys[e] > best_key)) {
-                best_e = int(e);
-                best_key = keys[e];
+    for (uint r = 0; r < p.topk; ++r) {
+        float local_key = -FLT_MAX;
+        uint local_e = ~0u;
+        for (uint e = lane; e < p.num_experts; e += 32) {
+            if (used[e] == 0 && (local_e == ~0u || keys[e] > local_key)) {
+                local_key = keys[e];
+                local_e = e;
             }
         }
-        used[best_e] = 1;
-        picked[k] = best_e;
-        weights[k] = scores[best_e];
-        sum += scores[best_e];
+        const float best_key = metal::simd_max(local_key);
+        const uint cand_e = (local_e != ~0u && local_key == best_key) ? local_e : ~0u;
+        const uint best_e = metal::simd_min(cand_e);
+        const float chosen_score = scores[best_e];
+        sum += chosen_score;
+        if (lane == 0) {
+            used[best_e] = 1;
+            picked_t[r] = int(best_e);
+            weights_t[r] = chosen_score;
+        }
+        simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
+
     const float inv = sum > 0.0f ? (p.routed_scale / sum) : 0.0f;
-    for (uint k = 0; k < p.topk; ++k) {
-        weights[k] *= inv;
+    for (uint r = lane; r < p.topk; r += 32) {
+        weights_t[r] *= inv;
     }
 }
 
@@ -248,28 +294,17 @@ kernel void mistral5_experts_w1_relu2(device const float* latent_in [[buffer(0)]
     }
     const uint blocks = p.cols / 32;
     const uint packed_cols = p.cols / 2;
-    device const uchar* codes =
+    device const uint4* c16 = reinterpret_cast<device const uint4*>(
         reinterpret_cast<device const uchar*>(products[expert_idx].w1_codes) +
-        ulong(row) * packed_cols;
+        ulong(row) * packed_cols);
     device const uchar* scales =
         reinterpret_cast<device const uchar*>(products[expert_idx].w1_scales) +
         ulong(row) * blocks;
+    device const float4* x4 = reinterpret_cast<device const float4*>(latent_in);
 
     float sum = 0.0f;
     for (uint b = lane; b < blocks; b += 32) {
-        device const uchar4* c4 = reinterpret_cast<device const uchar4*>(codes + b * 16);
-        device const float4* x4 = reinterpret_cast<device const float4*>(latent_in + b * 32);
-        float block_sum = 0.0f;
-        for (uint j = 0; j < 4; ++j) {
-            const ushort4 bytes = ushort4(c4[j]);
-            const float4 a = x4[2 * j];
-            const float4 c = x4[2 * j + 1];
-            block_sum += metal::dot(m5_e2m1x4_scaled(bytes & ushort4(15)),
-                                    float4(a.x, a.z, c.x, c.z));
-            block_sum +=
-                metal::dot(m5_e2m1x4_scaled(bytes >> 4), float4(a.y, a.w, c.y, c.w));
-        }
-        sum += block_sum * kM5E2M1Unscale * m5_e8m0(scales[b]);
+        sum += m5_mxfp4_block32_dot(c16[b], x4 + b * 8, scales[b]);
     }
     sum = metal::simd_sum(sum);
     if (lane == 0) {
@@ -277,50 +312,86 @@ kernel void mistral5_experts_w1_relu2(device const float* latent_in [[buffer(0)]
     }
 }
 
-// MXFP4 expert W2 + weighted sum across k picked experts into routed_latent[rows].
-// Grid: ceil(rows / kM5RowsPerGroup) threadgroups of 256 threads.
-kernel void mistral5_experts_w2_sum(device const float* mid [[buffer(0)]],
-                                    device const Mistral5ExpertProduct* products [[buffer(1)]],
-                                    device const float* weights [[buffer(2)]],
-                                    device float* out [[buffer(3)]],
-                                    constant Mistral5ExpertW2Params& p [[buffer(4)]],
-                                    uint tg [[threadgroup_position_in_grid]],
-                                    uint simdgroup [[simdgroup_index_in_threadgroup]],
-                                    uint lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * kM5RowsPerGroup + simdgroup;
-    if (row >= p.rows) {
+// MXFP4 expert W2 across all k picked experts in parallel, writing weighted per-expert rows to
+// ranked_out[k][rows]. Grid: k * ceil(rows / kM5RowsPerGroup) threadgroups of 256 threads.
+kernel void mistral5_experts_w2_ranked(device const float* mid [[buffer(0)]],
+                                       device const Mistral5ExpertProduct* products [[buffer(1)]],
+                                       device const float* weights [[buffer(2)]],
+                                       device float* ranked_out [[buffer(3)]],
+                                       constant Mistral5ExpertW2Params& p [[buffer(4)]],
+                                       uint tg [[threadgroup_position_in_grid]],
+                                       uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint row_groups = (p.rows + kM5RowsPerGroup - 1) / kM5RowsPerGroup;
+    const uint expert_idx = tg / row_groups;
+    const uint row = (tg % row_groups) * kM5RowsPerGroup + simdgroup;
+    if (expert_idx >= p.k || row >= p.rows) {
         return;
     }
     const uint blocks = p.cols / 32;
     const uint packed_cols = p.cols / 2;
-    float total = 0.0f;
+    device const uint4* c16 = reinterpret_cast<device const uint4*>(
+        reinterpret_cast<device const uchar*>(products[expert_idx].w2_codes) +
+        ulong(row) * packed_cols);
+    device const uchar* scales =
+        reinterpret_cast<device const uchar*>(products[expert_idx].w2_scales) +
+        ulong(row) * blocks;
+    device const float4* x4 =
+        reinterpret_cast<device const float4*>(mid + ulong(expert_idx) * p.cols);
 
-    for (uint e = 0; e < p.k; ++e) {
-        device const uchar* codes =
-            reinterpret_cast<device const uchar*>(products[e].w2_codes) + ulong(row) * packed_cols;
-        device const uchar* scales =
-            reinterpret_cast<device const uchar*>(products[e].w2_scales) + ulong(row) * blocks;
-        device const float* x = mid + ulong(e) * p.cols;
-
-        float sum = 0.0f;
-        for (uint b = lane; b < blocks; b += 32) {
-            device const uchar4* c4 = reinterpret_cast<device const uchar4*>(codes + b * 16);
-            device const float4* x4 = reinterpret_cast<device const float4*>(x + b * 32);
-            float block_sum = 0.0f;
-            for (uint j = 0; j < 4; ++j) {
-                const ushort4 bytes = ushort4(c4[j]);
-                const float4 a = x4[2 * j];
-                const float4 c = x4[2 * j + 1];
-                block_sum += metal::dot(m5_e2m1x4_scaled(bytes & ushort4(15)),
-                                        float4(a.x, a.z, c.x, c.z));
-                block_sum +=
-                    metal::dot(m5_e2m1x4_scaled(bytes >> 4), float4(a.y, a.w, c.y, c.w));
-            }
-            sum += block_sum * kM5E2M1Unscale * m5_e8m0(scales[b]);
-        }
-        total += weights[e] * metal::simd_sum(sum);
+    float sum = 0.0f;
+    for (uint b = lane; b < blocks; b += 32) {
+        sum += m5_mxfp4_block32_dot(c16[b], x4 + b * 8, scales[b]);
     }
+    sum = metal::simd_sum(sum);
     if (lane == 0) {
-        out[row] = total;
+        ranked_out[ulong(expert_idx) * p.rows + row] = weights[expert_idx] * sum;
+    }
+}
+
+// Deterministic rank-order reduction of ranked_out[k][rows] fused with latent RMSNorm.
+kernel void mistral5_experts_reduce_norm(device const float* ranked_out [[buffer(0)]],
+                                         device const float* norm_weight [[buffer(1)]],
+                                         device float* out [[buffer(2)]],
+                                         constant Mistral5ExpertReduceNormParams& p [[buffer(3)]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint threads [[threads_per_threadgroup]],
+                                         uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kMaxRegs = 16;
+    threadgroup float partial[32];
+    if (p.rows <= kMaxRegs * kM5Threads && threads == kM5Threads) {
+        float regs[kMaxRegs];
+        float sq = 0.0f;
+        uint count = 0;
+        for (uint i = tid; i < p.rows; i += kM5Threads) {
+            float total = 0.0f;
+            for (uint e = 0; e < p.k; ++e) {
+                total += ranked_out[ulong(e) * p.rows + i];
+            }
+            regs[count++] = total;
+            sq += total * total;
+        }
+        const float sum_sq = m5_group_sum(sq, partial, threads, simdgroup, lane);
+        const float inv = 1.0f / metal::precise::sqrt(sum_sq / float(p.rows) + p.eps);
+        uint idx = 0;
+        for (uint i = tid; i < p.rows; i += kM5Threads) {
+            out[i] = regs[idx++] * inv * norm_weight[i];
+        }
+        return;
+    }
+    float sq = 0.0f;
+    for (uint i = tid; i < p.rows; i += threads) {
+        float total = 0.0f;
+        for (uint e = 0; e < p.k; ++e) {
+            total += ranked_out[ulong(e) * p.rows + i];
+        }
+        out[i] = total;
+        sq += total * total;
+    }
+    const float sum_sq = m5_group_sum(sq, partial, threads, simdgroup, lane);
+    const float inv = 1.0f / metal::precise::sqrt(sum_sq / float(p.rows) + p.eps);
+    for (uint i = tid; i < p.rows; i += threads) {
+        out[i] = out[i] * inv * norm_weight[i];
     }
 }

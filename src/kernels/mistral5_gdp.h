@@ -39,8 +39,8 @@ kernel void mistral5_conv_step(device const float* q_raw [[buffer(0)]],
 }
 
 // Gated DeltaProduct recurrent step for one token: one 128-thread threadgroup (4 SIMD groups) per
-// head. Each SIMD group holds its assigned rows of S[h][v_dim][k_dim] in registers across all
-// num_householder updates, reading and writing device memory once per token.
+// head. The 4 SIMD groups L2-normalize q and the Householder keys in parallel with simd_sum and a
+// single threadgroup barrier, then update S[h][v_dim][k_dim] in registers.
 kernel void mistral5_gdp_step(device const float* conv_qkv [[buffer(0)]],
                               device const float* gate [[buffer(1)]],
                               device const float* decay_raw [[buffer(2)]],
@@ -76,37 +76,37 @@ kernel void mistral5_gdp_step(device const float* conv_qkv [[buffer(0)]],
     device const float* k_in = conv_qkv + q_width + h * p.num_householder * p.k_dim;
     device const float* v_in = conv_qkv + q_width + k_width + h * p.num_householder * p.v_dim;
 
-    // Load and L2-normalize q[h] (scaled by k_dim^-0.5).
-    float q_sq = 0.0f;
-    for (uint i = tid; i < p.k_dim; i += threads) {
-        const float val = q_in[i];
-        q_sh[i] = val;
-        q_sq += val * val;
+    // SIMD group 0 L2-normalizes q[h] while SIMD groups 1..3 (wrapping to 0 if num_householder==4)
+    // L2-normalizes k[h, p_idx] and copies v[h, p_idx] concurrently with zero inner barriers.
+    const uint num_sg = threads / 32;
+    if (simdgroup == 0) {
+        float q_sq = 0.0f;
+        for (uint i = lane; i < p.k_dim; i += 32) {
+            const float val = q_in[i];
+            q_sh[i] = val;
+            q_sq += val * val;
+        }
+        const float q_inv = (1.0f / metal::precise::sqrt(metal::simd_sum(q_sq) + 1e-6f)) *
+                            (1.0f / metal::precise::sqrt(float(p.k_dim)));
+        for (uint i = lane; i < p.k_dim; i += 32) {
+            q_sh[i] *= q_inv;
+        }
     }
-    const float q_inv = (1.0f / metal::precise::sqrt(m5_group_sum(q_sq, partial, threads, simdgroup,
-                                                                  lane) +
-                                                     1e-6f)) *
-                        (1.0f / metal::precise::sqrt(float(p.k_dim)));
-    for (uint i = tid; i < p.k_dim; i += threads) {
-        q_sh[i] *= q_inv;
-    }
-
-    // Load and L2-normalize each Householder key k[h, p_idx], plus v[h, p_idx] and beta[h, p_idx].
     for (uint p_idx = 0; p_idx < p.num_householder; ++p_idx) {
-        float k_sq = 0.0f;
-        for (uint i = tid; i < p.k_dim; i += threads) {
-            const float val = k_in[p_idx * p.k_dim + i];
-            k_sh[p_idx * kMaxK + i] = val;
-            k_sq += val * val;
-        }
-        const float k_inv =
-            1.0f / metal::precise::sqrt(m5_group_sum(k_sq, partial, threads, simdgroup, lane) +
-                                        1e-6f);
-        for (uint i = tid; i < p.k_dim; i += threads) {
-            k_sh[p_idx * kMaxK + i] *= k_inv;
-        }
-        for (uint i = tid; i < p.v_dim; i += threads) {
-            v_sh[p_idx * kMaxV + i] = v_in[p_idx * p.v_dim + i];
+        if (simdgroup == ((p_idx + 1u) % num_sg)) {
+            float k_sq = 0.0f;
+            for (uint i = lane; i < p.k_dim; i += 32) {
+                const float val = k_in[p_idx * p.k_dim + i];
+                k_sh[p_idx * kMaxK + i] = val;
+                k_sq += val * val;
+            }
+            const float k_inv = 1.0f / metal::precise::sqrt(metal::simd_sum(k_sq) + 1e-6f);
+            for (uint i = lane; i < p.k_dim; i += 32) {
+                k_sh[p_idx * kMaxK + i] *= k_inv;
+            }
+            for (uint i = lane; i < p.v_dim; i += 32) {
+                v_sh[p_idx * kMaxV + i] = v_in[p_idx * p.v_dim + i];
+            }
         }
     }
     if (tid < p.num_householder) {
@@ -121,8 +121,6 @@ kernel void mistral5_gdp_step(device const float* conv_qkv [[buffer(0)]],
     }
     const float decay = metal::precise::exp(log_decay);
 
-    // Each SIMD group processes a strided subset of v_dim rows of S[h][v_dim][k_dim].
-    const uint num_sg = threads / 32;
     const uint chunks = (p.k_dim + 31) / 32;
     device float* s_head = state + ulong(h) * p.v_dim * p.k_dim;
 

@@ -24,6 +24,7 @@ struct RunnerOptions {
     bool prefetch = true;
     int prefetch_guesses = 0;
     int prompt_pass_tokens = 0;
+    float cache_bonus = 0.0f;
     std::size_t rolling_copies = 0;
     std::uint64_t host_bytes = 0;
 };

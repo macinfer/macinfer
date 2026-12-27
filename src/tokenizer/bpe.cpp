@@ -2,6 +2,7 @@
 #include "tokenizer/bpe.hpp"
 
 #include <algorithm>
+#include <format>
 #include <functional>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -405,8 +406,8 @@ Status parse_decoder(const nlohmann::json& decoder, ParsedDecoder& out) {
     return fail(ErrorCode::Unsupported, "decoder type {}", type);
 }
 
-// Decodes a standard RFC 4648 base64 string (used for Tekken token_bytes).
-Result<std::string> base64_decode(std::string_view encoded) {
+// Decodes a standard RFC 4648 base64 string into `out` (used for Tekken token_bytes).
+Status base64_decode_into(std::string_view encoded, std::string& out) {
     auto value = [](unsigned char c) -> int {
         if (c >= 'A' && c <= 'Z') {
             return c - 'A';
@@ -429,7 +430,7 @@ Result<std::string> base64_decode(std::string_view encoded) {
         return fail(ErrorCode::Format, "base64 string length {} is not a multiple of 4",
                     encoded.size());
     }
-    std::string out;
+    out.clear();
     out.reserve((encoded.size() / 4) * 3);
     for (std::size_t i = 0; i < encoded.size(); i += 4) {
         const auto c0 = static_cast<unsigned char>(encoded[i]);
@@ -465,8 +466,416 @@ Result<std::string> base64_decode(std::string_view encoded) {
         }
         out.push_back(static_cast<char>(((v2 & 0x03) << 6) | v3));
     }
-    return out;
+    return {};
 }
+
+// Streaming SAX loader for Mistral Tekken (tekken.json) so 33+ MB vocabularies load without
+// expanding 262k objects into a full nlohmann::json DOM. Aborts immediately when top-level keys
+// show a Hugging Face tokenizer.json instead.
+struct TekkenSaxHandler {
+    using number_integer_t = nlohmann::json::number_integer_t;
+    using number_unsigned_t = nlohmann::json::number_unsigned_t;
+    using number_float_t = nlohmann::json::number_float_t;
+    using string_t = nlohmann::json::string_t;
+    using binary_t = nlohmann::json::binary_t;
+
+    static constexpr std::int64_t kMaxVocab = std::numeric_limits<std::int32_t>::max();
+
+    enum class Top { None, Config, SpecialTokens, Vocab, Ignore };
+
+    struct SpecialEntry {
+        std::int64_t rank = 0;
+        std::string token_str;
+    };
+
+    std::string path_str;
+    int depth = 0;
+    Top top = Top::None;
+    bool awaiting_top_value = false;
+    std::string top_key;
+    std::string field_key;
+
+    bool syntax_error = false;
+    bool not_tekken = false;
+    std::optional<Error> error;
+
+    bool saw_config = false;
+    bool saw_vocab = false;
+    bool has_pattern = false;
+    std::string pattern;
+    std::optional<std::int64_t> cfg_num_special;
+    std::optional<std::int64_t> cfg_vocab_size;
+
+    std::vector<SpecialEntry> special_entries;
+    bool has_special_rank = false;
+    bool has_special_str = false;
+    std::int64_t cur_special_rank = 0;
+    std::string cur_special_str;
+
+    std::string vocab_bytes_flat;
+    std::vector<std::size_t> vocab_offsets{0};
+    std::size_t vocab_count = 0;
+    bool has_vocab_rank = false;
+    bool has_vocab_bytes = false;
+    std::int64_t cur_vocab_rank = -1;
+    std::string decoded_scratch;
+
+    bool set_error(Error err) {
+        error = std::move(err);
+        return false;
+    }
+
+    bool fail_bad_field_type() {
+        if (top == Top::Config && depth == 2) {
+            if (field_key == "pattern") {
+                return set_error(Error{ErrorCode::Format,
+                                       std::format("{}: tekken config missing pattern", path_str)});
+            }
+            if (field_key == "default_num_special_tokens" || field_key == "default_vocab_size") {
+                return set_error(
+                    Error{ErrorCode::Format,
+                          std::format("{}: tekken {} must be an integer", path_str, field_key)});
+            }
+        } else if (top == Top::SpecialTokens && depth == 3) {
+            if (field_key == "rank" || field_key == "token_str") {
+                return set_error(
+                    Error{ErrorCode::Format,
+                          std::format("{}: malformed tekken special_tokens entry", path_str)});
+            }
+        } else if (top == Top::Vocab && depth == 3) {
+            if (field_key == "rank" || field_key == "token_bytes") {
+                return set_error(
+                    Error{ErrorCode::Format, std::format("{}: malformed tekken vocab entry {}",
+                                                         path_str, vocab_count)});
+            }
+        }
+        return true;
+    }
+
+    bool on_primitive_at_container() {
+        if (depth == 0) {
+            not_tekken = true;
+            return false;
+        }
+        if (depth == 1 && awaiting_top_value) {
+            awaiting_top_value = false;
+            if (top_key == "config" || top_key == "vocab") {
+                not_tekken = true;
+                return false;
+            }
+            top = Top::None;
+            return true;
+        }
+        if (top == Top::SpecialTokens && depth == 2) {
+            return set_error(
+                Error{ErrorCode::Format,
+                      std::format("{}: malformed tekken special_tokens entry", path_str)});
+        }
+        if (top == Top::Vocab && depth == 2) {
+            return set_error(
+                Error{ErrorCode::Format,
+                      std::format("{}: malformed tekken vocab entry {}", path_str, vocab_count)});
+        }
+        return true;
+    }
+
+    bool handle_integer(std::int64_t val, bool fits_32bit) {
+        if (!on_primitive_at_container()) {
+            return false;
+        }
+        if (top == Top::Config && depth == 2) {
+            if (field_key == "pattern") {
+                return fail_bad_field_type();
+            }
+            if (field_key == "default_num_special_tokens") {
+                if (!fits_32bit) {
+                    return set_error(Error{
+                        ErrorCode::Format,
+                        std::format("{}: tekken default_num_special_tokens exceeds 32-bit range",
+                                    path_str)});
+                }
+                cfg_num_special = val;
+            } else if (field_key == "default_vocab_size") {
+                if (!fits_32bit) {
+                    return set_error(
+                        Error{ErrorCode::Format,
+                              std::format("{}: tekken default_vocab_size exceeds 32-bit range",
+                                          path_str)});
+                }
+                cfg_vocab_size = val;
+            }
+            field_key.clear();
+            return true;
+        }
+        if (top == Top::SpecialTokens && depth == 3) {
+            if (field_key == "token_str") {
+                return fail_bad_field_type();
+            }
+            if (field_key == "rank") {
+                if (!fits_32bit || val < 0) {
+                    return set_error(
+                        Error{ErrorCode::Format,
+                              std::format("{}: special token rank out of range", path_str)});
+                }
+                cur_special_rank = val;
+                has_special_rank = true;
+            }
+            field_key.clear();
+            return true;
+        }
+        if (top == Top::Vocab && depth == 3) {
+            if (field_key == "token_bytes") {
+                return fail_bad_field_type();
+            }
+            if (field_key == "rank") {
+                if (!fits_32bit || val < 0) {
+                    return set_error(
+                        Error{ErrorCode::Format, std::format("{}: tekken vocab rank mismatch at {}",
+                                                             path_str, vocab_count)});
+                }
+                cur_vocab_rank = val;
+                has_vocab_rank = true;
+            }
+            field_key.clear();
+            return true;
+        }
+        return true;
+    }
+
+    bool null() {
+        if (!on_primitive_at_container()) {
+            return false;
+        }
+        const bool ok = fail_bad_field_type();
+        field_key.clear();
+        return ok;
+    }
+
+    bool boolean(bool) {
+        if (!on_primitive_at_container()) {
+            return false;
+        }
+        const bool ok = fail_bad_field_type();
+        field_key.clear();
+        return ok;
+    }
+
+    bool number_integer(number_integer_t val) {
+        const bool fits = val >= std::numeric_limits<std::int32_t>::min() && val <= kMaxVocab;
+        return handle_integer(static_cast<std::int64_t>(val), fits);
+    }
+
+    bool number_unsigned(number_unsigned_t val) {
+        const bool fits = val <= static_cast<number_unsigned_t>(kMaxVocab);
+        const std::int64_t clamped =
+            fits ? static_cast<std::int64_t>(val) : std::numeric_limits<std::int64_t>::max();
+        return handle_integer(clamped, fits);
+    }
+
+    bool number_float(number_float_t, const string_t&) {
+        if (!on_primitive_at_container()) {
+            return false;
+        }
+        const bool ok = fail_bad_field_type();
+        field_key.clear();
+        return ok;
+    }
+
+    bool string(string_t& val) {
+        if (!on_primitive_at_container()) {
+            return false;
+        }
+        if (top == Top::Config && depth == 2) {
+            if (field_key == "pattern") {
+                pattern = val;
+                has_pattern = true;
+            } else if (field_key == "default_num_special_tokens" ||
+                       field_key == "default_vocab_size") {
+                return fail_bad_field_type();
+            }
+            field_key.clear();
+            return true;
+        }
+        if (top == Top::SpecialTokens && depth == 3) {
+            if (field_key == "rank") {
+                return fail_bad_field_type();
+            }
+            if (field_key == "token_str") {
+                cur_special_str = val;
+                has_special_str = true;
+            }
+            field_key.clear();
+            return true;
+        }
+        if (top == Top::Vocab && depth == 3) {
+            if (field_key == "rank") {
+                return fail_bad_field_type();
+            }
+            if (field_key == "token_bytes") {
+                auto st = base64_decode_into(val, decoded_scratch);
+                if (!st) {
+                    return set_error(Error{st.error().code,
+                                           std::format("{}: {}", path_str, st.error().message)});
+                }
+                vocab_bytes_flat.append(decoded_scratch);
+                has_vocab_bytes = true;
+            }
+            field_key.clear();
+            return true;
+        }
+        return true;
+    }
+
+    bool binary(binary_t&) {
+        if (!on_primitive_at_container()) {
+            return false;
+        }
+        const bool ok = fail_bad_field_type();
+        field_key.clear();
+        return ok;
+    }
+
+    bool key(string_t& val) {
+        if (depth == 1) {
+            if (val == "model") {
+                not_tekken = true;
+                return false;
+            }
+            top_key = val;
+            awaiting_top_value = true;
+        } else if ((top == Top::Config && depth == 2) ||
+                   ((top == Top::SpecialTokens || top == Top::Vocab) && depth == 3)) {
+            field_key = val;
+        }
+        return true;
+    }
+
+    bool start_object(std::size_t) {
+        if (depth == 0) {
+            depth = 1;
+            return true;
+        }
+        if (depth == 1 && awaiting_top_value) {
+            awaiting_top_value = false;
+            if (top_key == "config") {
+                top = Top::Config;
+                saw_config = true;
+            } else if (top_key == "vocab") {
+                not_tekken = true;
+                return false;
+            } else {
+                top = Top::Ignore;
+            }
+            ++depth;
+            return true;
+        }
+        if (!fail_bad_field_type()) {
+            return false;
+        }
+        field_key.clear();
+        if (top == Top::SpecialTokens && depth == 2) {
+            has_special_rank = false;
+            has_special_str = false;
+            cur_special_rank = 0;
+            cur_special_str.clear();
+        } else if (top == Top::Vocab && depth == 2) {
+            has_vocab_rank = false;
+            has_vocab_bytes = false;
+            cur_vocab_rank = -1;
+        }
+        ++depth;
+        return true;
+    }
+
+    bool end_object() {
+        if (top == Top::SpecialTokens && depth == 3) {
+            if (!has_special_rank || !has_special_str) {
+                return set_error(
+                    Error{ErrorCode::Format,
+                          std::format("{}: malformed tekken special_tokens entry", path_str)});
+            }
+            special_entries.push_back(
+                SpecialEntry{.rank = cur_special_rank, .token_str = std::move(cur_special_str)});
+        } else if (top == Top::Vocab && depth == 3) {
+            if (!has_vocab_rank || !has_vocab_bytes) {
+                return set_error(
+                    Error{ErrorCode::Format, std::format("{}: malformed tekken vocab entry {}",
+                                                         path_str, vocab_count)});
+            }
+            if (static_cast<std::size_t>(cur_vocab_rank) != vocab_count) {
+                return set_error(
+                    Error{ErrorCode::Format, std::format("{}: tekken vocab rank mismatch at {}",
+                                                         path_str, vocab_count)});
+            }
+            vocab_offsets.push_back(vocab_bytes_flat.size());
+            ++vocab_count;
+        }
+        --depth;
+        if (depth == 1) {
+            top = Top::None;
+        }
+        return true;
+    }
+
+    bool start_array(std::size_t elements) {
+        if (depth == 0) {
+            not_tekken = true;
+            return false;
+        }
+        if (depth == 1 && awaiting_top_value) {
+            awaiting_top_value = false;
+            if (top_key == "vocab") {
+                top = Top::Vocab;
+                saw_vocab = true;
+                if (elements != static_cast<std::size_t>(-1) && elements <= 1'000'000) {
+                    vocab_offsets.reserve(elements + 1);
+                    vocab_bytes_flat.reserve(elements * 6);
+                } else {
+                    vocab_offsets.reserve(262145);
+                    vocab_bytes_flat.reserve(2 * 1024 * 1024);
+                }
+            } else if (top_key == "special_tokens") {
+                top = Top::SpecialTokens;
+            } else if (top_key == "config") {
+                not_tekken = true;
+                return false;
+            } else {
+                top = Top::Ignore;
+            }
+            ++depth;
+            return true;
+        }
+        if (top == Top::SpecialTokens && depth == 2) {
+            return set_error(
+                Error{ErrorCode::Format,
+                      std::format("{}: malformed tekken special_tokens entry", path_str)});
+        }
+        if (top == Top::Vocab && depth == 2) {
+            return set_error(
+                Error{ErrorCode::Format,
+                      std::format("{}: malformed tekken vocab entry {}", path_str, vocab_count)});
+        }
+        if (!fail_bad_field_type()) {
+            return false;
+        }
+        field_key.clear();
+        ++depth;
+        return true;
+    }
+
+    bool end_array() {
+        --depth;
+        if (depth == 1) {
+            top = Top::None;
+        }
+        return true;
+    }
+
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) {
+        syntax_error = true;
+        return false;
+    }
+};
 
 } // namespace
 
@@ -475,162 +884,160 @@ const std::array<std::string, 256>& byte_to_unicode() {
     return table;
 }
 
+void BpeTokenizer::insert_added_trie(std::string_view token, std::int32_t id) {
+    if (token.empty()) {
+        return;
+    }
+    if (added_trie_.empty()) {
+        added_trie_.emplace_back();
+    }
+    std::uint32_t node = 0;
+    for (const char raw_ch : token) {
+        const auto ch = static_cast<unsigned char>(raw_ch);
+        std::uint32_t next = 0;
+        for (const auto& [edge_ch, child] : added_trie_[node].edges) {
+            if (edge_ch == ch) {
+                next = child;
+                break;
+            }
+        }
+        if (next == 0) {
+            next = static_cast<std::uint32_t>(added_trie_.size());
+            added_trie_[node].edges.emplace_back(ch, next);
+            added_trie_.emplace_back();
+        }
+        node = next;
+    }
+    added_trie_[node].token_id = id;
+}
+
 Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_json) {
     auto text = read_text_file(tokenizer_json);
     if (!text) {
         return forward_error(text);
     }
+    {
+        TekkenSaxHandler sax;
+        sax.path_str = tokenizer_json.string();
+        const bool sax_ok = nlohmann::json::sax_parse(*text, &sax);
+        if (sax.syntax_error) {
+            return fail(ErrorCode::Format, "{} is not valid JSON", tokenizer_json.string());
+        }
+        if (!sax.not_tekken &&
+            (sax.error.has_value() || (sax_ok && sax.saw_config && sax.saw_vocab))) {
+            if (sax.error) {
+                return std::unexpected(*sax.error);
+            }
+            if (!sax.has_pattern) {
+                return fail(ErrorCode::Format, "{}: tekken config missing pattern",
+                            tokenizer_json.string());
+            }
+            auto splitter = PreSplitter::create(sax.pattern);
+            if (!splitter) {
+                return forward_error(splitter, tokenizer_json.string());
+            }
+            constexpr std::int64_t kMaxVocab = TekkenSaxHandler::kMaxVocab;
+            const std::int64_t num_special_i64 = sax.cfg_num_special.value_or(0);
+            if (num_special_i64 < 0 || num_special_i64 > kMaxVocab - 256) {
+                return fail(ErrorCode::Format, "{}: invalid tekken num_special_tokens {}",
+                            tokenizer_json.string(), num_special_i64);
+            }
+            if (sax.vocab_count > static_cast<std::size_t>(kMaxVocab)) {
+                return fail(ErrorCode::Format, "{}: tekken vocab size {} exceeds 32-bit range",
+                            tokenizer_json.string(), sax.vocab_count);
+            }
+            const std::int64_t default_total =
+                static_cast<std::int64_t>(sax.vocab_count) + num_special_i64;
+            const std::int64_t total_vocab_i64 = sax.cfg_vocab_size.value_or(default_total);
+            if (total_vocab_i64 < num_special_i64 + 256 || total_vocab_i64 > kMaxVocab) {
+                return fail(ErrorCode::Format,
+                            "{}: invalid tekken vocab_size {} / num_special_tokens {}",
+                            tokenizer_json.string(), total_vocab_i64, num_special_i64);
+            }
+            const auto num_special = static_cast<int>(num_special_i64);
+            const auto total_vocab = static_cast<int>(total_vocab_i64);
+            const std::size_t inner_size =
+                static_cast<std::size_t>(total_vocab_i64 - num_special_i64);
+            if (inner_size > sax.vocab_count) {
+                return fail(ErrorCode::Format, "{}: tekken vocab has {} entries, need at least {}",
+                            tokenizer_json.string(), sax.vocab_count, inner_size);
+            }
+
+            // Free the 33+ MB JSON text buffer before allocating vocabulary tables.
+            text->clear();
+            text->shrink_to_fit();
+
+            BpeTokenizer tokenizer(std::move(*splitter), Mode::Tekken);
+            tokenizer.id_to_bytes_.resize(static_cast<std::size_t>(total_vocab));
+            tokenizer.special_ids_.assign(static_cast<std::size_t>(total_vocab), false);
+            tokenizer.byte_ids_.fill(-1);
+            tokenizer.ascii_ids_.fill(-1);
+            tokenizer.token_ids_ = BytesTable(inner_size);
+
+            std::vector<std::string> special_names(static_cast<std::size_t>(num_special));
+            for (auto& entry : sax.special_entries) {
+                if (entry.rank < 0 || entry.rank >= num_special_i64) {
+                    return fail(ErrorCode::Format, "{}: special token rank {} out of range",
+                                tokenizer_json.string(), entry.rank);
+                }
+                special_names[static_cast<std::size_t>(entry.rank)] = std::move(entry.token_str);
+            }
+            tokenizer.added_ids_ =
+                BytesTable(std::max<std::size_t>(static_cast<std::size_t>(num_special), 1));
+            tokenizer.added_trie_.reserve(static_cast<std::size_t>(num_special) * 2 + 1);
+            bool first_added = true;
+            for (int i = 0; i < num_special; ++i) {
+                auto& name = special_names[static_cast<std::size_t>(i)];
+                if (name.empty()) {
+                    name = "<SPECIAL_" + std::to_string(i) + ">";
+                }
+                const auto idx = static_cast<std::size_t>(i);
+                const auto id = static_cast<std::int32_t>(i);
+                tokenizer.id_to_bytes_[idx] = name;
+                tokenizer.special_ids_[idx] = true;
+                tokenizer.added_ids_.insert(name, id);
+                tokenizer.insert_added_trie(name, id);
+                tokenizer.added_first_[static_cast<unsigned char>(name[0])] = true;
+                if (first_added) {
+                    tokenizer.added_prefix_ = name;
+                    first_added = false;
+                } else {
+                    const auto [mismatch, unused] =
+                        std::ranges::mismatch(tokenizer.added_prefix_, name);
+                    tokenizer.added_prefix_.erase(mismatch, tokenizer.added_prefix_.end());
+                }
+            }
+
+            for (std::size_t i = 0; i < inner_size; ++i) {
+                const std::size_t off0 = sax.vocab_offsets[i];
+                const std::size_t off1 = sax.vocab_offsets[i + 1];
+                const std::string_view raw(sax.vocab_bytes_flat.data() + off0, off1 - off0);
+                const std::int32_t id = static_cast<std::int32_t>(i) + num_special;
+                if (i < 256) {
+                    if (raw.size() != 1 || static_cast<unsigned char>(raw[0]) != i) {
+                        return fail(ErrorCode::Format,
+                                    "{}: tekken byte token {} does not match its byte value",
+                                    tokenizer_json.string(), i);
+                    }
+                    tokenizer.byte_ids_[i] = id;
+                } else if (raw.empty()) {
+                    return fail(ErrorCode::Format,
+                                "{}: tekken vocab entry {} has empty token_bytes",
+                                tokenizer_json.string(), i);
+                }
+                // Preserve lowest rank when a Tekken vocabulary repeats a byte sequence.
+                if (tokenizer.token_ids_.find(raw) == BytesTable::kNotFound) {
+                    tokenizer.token_ids_.insert(raw, id);
+                }
+                tokenizer.id_to_bytes_[static_cast<std::size_t>(id)].assign(raw);
+            }
+            return tokenizer;
+        }
+    }
+
     const auto root = nlohmann::json::parse(*text, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
         return fail(ErrorCode::Format, "{} is not valid JSON", tokenizer_json.string());
-    }
-    if (root.contains("config") && root["config"].is_object() && root.contains("vocab") &&
-        root["vocab"].is_array()) {
-        const auto& cfg = root["config"];
-        if (!cfg.contains("pattern") || !cfg["pattern"].is_string()) {
-            return fail(ErrorCode::Format, "{}: tekken config missing pattern",
-                        tokenizer_json.string());
-        }
-        auto splitter = PreSplitter::create(cfg["pattern"].get<std::string>());
-        if (!splitter) {
-            return forward_error(splitter, tokenizer_json.string());
-        }
-        const auto& vocab = root["vocab"];
-        constexpr std::int64_t kMaxVocab = std::numeric_limits<std::int32_t>::max();
-        auto read_cfg_int = [&](const char* key, std::int64_t fallback) -> Result<std::int64_t> {
-            if (!cfg.contains(key)) {
-                return fallback;
-            }
-            const auto& field = cfg[key];
-            if (!field.is_number_integer()) {
-                return fail(ErrorCode::Format, "{}: tekken {} must be an integer",
-                            tokenizer_json.string(), key);
-            }
-            if (field.is_number_unsigned()) {
-                const auto uval = field.get<std::uint64_t>();
-                if (uval > static_cast<std::uint64_t>(kMaxVocab)) {
-                    return fail(ErrorCode::Format, "{}: tekken {} exceeds 32-bit range",
-                                tokenizer_json.string(), key);
-                }
-                return static_cast<std::int64_t>(uval);
-            }
-            return field.get<std::int64_t>();
-        };
-
-        auto num_special_r = read_cfg_int("default_num_special_tokens", 0);
-        if (!num_special_r) {
-            return std::unexpected(num_special_r.error());
-        }
-        const std::int64_t num_special_i64 = *num_special_r;
-        if (num_special_i64 < 0 || num_special_i64 > kMaxVocab - 256) {
-            return fail(ErrorCode::Format, "{}: invalid tekken num_special_tokens {}",
-                        tokenizer_json.string(), num_special_i64);
-        }
-        if (vocab.size() > static_cast<std::size_t>(kMaxVocab)) {
-            return fail(ErrorCode::Format, "{}: tekken vocab size {} exceeds 32-bit range",
-                        tokenizer_json.string(), vocab.size());
-        }
-        const std::int64_t default_total =
-            static_cast<std::int64_t>(vocab.size()) + num_special_i64;
-        auto total_vocab_r = read_cfg_int("default_vocab_size", default_total);
-        if (!total_vocab_r) {
-            return std::unexpected(total_vocab_r.error());
-        }
-        const std::int64_t total_vocab_i64 = *total_vocab_r;
-        if (total_vocab_i64 < num_special_i64 + 256 || total_vocab_i64 > kMaxVocab) {
-            return fail(ErrorCode::Format,
-                        "{}: invalid tekken vocab_size {} / num_special_tokens {}",
-                        tokenizer_json.string(), total_vocab_i64, num_special_i64);
-        }
-        const auto num_special = static_cast<int>(num_special_i64);
-        const auto total_vocab = static_cast<int>(total_vocab_i64);
-        const std::size_t inner_size = static_cast<std::size_t>(total_vocab_i64 - num_special_i64);
-        if (inner_size > vocab.size()) {
-            return fail(ErrorCode::Format, "{}: tekken vocab has {} entries, need at least {}",
-                        tokenizer_json.string(), vocab.size(), inner_size);
-        }
-
-        BpeTokenizer tokenizer(std::move(*splitter), Mode::Tekken);
-        tokenizer.id_to_bytes_.resize(static_cast<std::size_t>(total_vocab));
-        tokenizer.special_ids_.assign(static_cast<std::size_t>(total_vocab), false);
-        tokenizer.byte_ids_.fill(-1);
-        tokenizer.ascii_ids_.fill(-1);
-        tokenizer.token_ids_ = BytesTable(inner_size);
-
-        // Special tokens occupy IDs 0 .. num_special - 1, filled with <SPECIAL_i> if omitted.
-        std::vector<std::string> special_names(static_cast<std::size_t>(num_special));
-        if (root.contains("special_tokens") && root["special_tokens"].is_array()) {
-            for (const auto& entry : root["special_tokens"]) {
-                if (!entry.is_object() || !entry.contains("rank") || !entry.contains("token_str") ||
-                    !entry["rank"].is_number_integer() || !entry["token_str"].is_string()) {
-                    return fail(ErrorCode::Format, "{}: malformed tekken special_tokens entry",
-                                tokenizer_json.string());
-                }
-                const int rank = entry["rank"].get<int>();
-                if (rank < 0 || rank >= num_special) {
-                    return fail(ErrorCode::Format, "{}: special token rank {} out of range",
-                                tokenizer_json.string(), rank);
-                }
-                special_names[static_cast<std::size_t>(rank)] =
-                    entry["token_str"].get<std::string>();
-            }
-        }
-        tokenizer.added_ids_ =
-            BytesTable(std::max<std::size_t>(static_cast<std::size_t>(num_special), 1));
-        bool first_added = true;
-        for (int i = 0; i < num_special; ++i) {
-            auto& name = special_names[static_cast<std::size_t>(i)];
-            if (name.empty()) {
-                name = "<SPECIAL_" + std::to_string(i) + ">";
-            }
-            const auto idx = static_cast<std::size_t>(i);
-            tokenizer.id_to_bytes_[idx] = name;
-            tokenizer.special_ids_[idx] = true;
-            tokenizer.added_ids_.insert(name, static_cast<std::int32_t>(i));
-            tokenizer.added_lengths_.push_back(name.size());
-            tokenizer.added_first_[static_cast<unsigned char>(name[0])] = true;
-            if (first_added) {
-                tokenizer.added_prefix_ = name;
-                first_added = false;
-            } else {
-                const auto [mismatch, unused] =
-                    std::ranges::mismatch(tokenizer.added_prefix_, name);
-                tokenizer.added_prefix_.erase(mismatch, tokenizer.added_prefix_.end());
-            }
-        }
-        std::ranges::sort(tokenizer.added_lengths_, std::greater<>());
-        const auto repeated = std::ranges::unique(tokenizer.added_lengths_);
-        tokenizer.added_lengths_.erase(repeated.begin(), repeated.end());
-
-        // Regular tokens occupy IDs num_special .. total_vocab - 1.
-        for (std::size_t i = 0; i < inner_size; ++i) {
-            const auto& entry = vocab[i];
-            if (!entry.is_object() || !entry.contains("rank") || !entry.contains("token_bytes") ||
-                !entry["rank"].is_number_integer() || !entry["token_bytes"].is_string()) {
-                return fail(ErrorCode::Format, "{}: malformed tekken vocab entry {}",
-                            tokenizer_json.string(), i);
-            }
-            if (entry["rank"].get<std::size_t>() != i) {
-                return fail(ErrorCode::Format, "{}: tekken vocab rank mismatch at {}",
-                            tokenizer_json.string(), i);
-            }
-            auto raw = base64_decode(entry["token_bytes"].get<std::string>());
-            if (!raw) {
-                return forward_error(raw, tokenizer_json.string());
-            }
-            const std::int32_t id = static_cast<std::int32_t>(i) + num_special;
-            if (i < 256) {
-                if (raw->size() != 1 || static_cast<unsigned char>((*raw)[0]) != i) {
-                    return fail(ErrorCode::Format,
-                                "{}: tekken byte token {} does not match its byte value",
-                                tokenizer_json.string(), i);
-                }
-                tokenizer.byte_ids_[i] = id;
-            }
-            tokenizer.token_ids_.insert(*raw, id);
-            tokenizer.id_to_bytes_[static_cast<std::size_t>(id)] = std::move(*raw);
-        }
-        return tokenizer;
     }
     const auto& model = root["model"];
     if (model.value("type", "") != "BPE" || !model["vocab"].is_object() ||
@@ -832,6 +1239,7 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_j
     // skip_special_tokens does.
     const std::size_t added_count = has_added ? root["added_tokens"].size() : 0;
     tokenizer.added_ids_ = BytesTable(std::max<std::size_t>(added_count, 1));
+    tokenizer.added_trie_.reserve(added_count * 2 + 1);
     bool first_added = true;
     if (has_added) {
         for (const auto& added : root["added_tokens"]) {
@@ -844,7 +1252,7 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_j
             tokenizer.id_to_bytes_[index] = content;
             tokenizer.special_ids_[index] = added.value("special", true);
             tokenizer.added_ids_.insert(content, id);
-            tokenizer.added_lengths_.push_back(content.size());
+            tokenizer.insert_added_trie(content, id);
             tokenizer.added_first_[static_cast<unsigned char>(content[0])] = true;
             if (first_added) {
                 tokenizer.added_prefix_ = content;
@@ -856,9 +1264,6 @@ Result<BpeTokenizer> BpeTokenizer::load(const std::filesystem::path& tokenizer_j
             }
         }
     }
-    std::ranges::sort(tokenizer.added_lengths_, std::greater<>());
-    const auto repeated = std::ranges::unique(tokenizer.added_lengths_);
-    tokenizer.added_lengths_.erase(repeated.begin(), repeated.end());
     return tokenizer;
 }
 
@@ -1290,22 +1695,32 @@ Result<std::vector<std::int32_t>> BpeTokenizer::encode(std::string_view text,
     Scratch scratch;
     std::size_t start = 0; // start of text not yet encoded
     std::size_t search = 0;
-    while (allow_special && !added_lengths_.empty() && search < text.size()) {
-        // Find the next position where an added token can start, then the longest added
-        // token that starts there.
+    while (allow_special && added_trie_.size() > 1 && search < text.size()) {
+        // Find the next position where an added token can start, then walk added_trie_ to find
+        // the longest added token that starts there in O(match_len) without per-length hashing.
         const std::size_t at = next_added_candidate(text, search);
         if (at == std::string_view::npos) {
             break;
         }
         std::int32_t match = BytesTable::kNotFound;
         std::size_t length = 0;
-        for (const std::size_t candidate : added_lengths_) {
-            if (candidate <= text.size() - at) {
-                match = added_ids_.find(text.substr(at, candidate));
-                if (match != BytesTable::kNotFound) {
-                    length = candidate;
+        std::uint32_t node = 0;
+        for (std::size_t pos = at; pos < text.size(); ++pos) {
+            const auto ch = static_cast<unsigned char>(text[pos]);
+            std::uint32_t next = 0;
+            for (const auto& [edge_ch, child] : added_trie_[node].edges) {
+                if (edge_ch == ch) {
+                    next = child;
                     break;
                 }
+            }
+            if (next == 0) {
+                break;
+            }
+            node = next;
+            if (added_trie_[node].token_id != BytesTable::kNotFound) {
+                match = added_trie_[node].token_id;
+                length = pos - at + 1;
             }
         }
         if (match == BytesTable::kNotFound) {
@@ -1365,7 +1780,7 @@ std::size_t BpeTokenizer::next_added_candidate(std::string_view text, std::size_
 }
 
 std::optional<std::int32_t> BpeTokenizer::token_id(std::string_view token) const {
-    if (!added_lengths_.empty()) {
+    if (added_trie_.size() > 1) {
         if (const auto id = added_ids_.find(token); id != BytesTable::kNotFound) {
             return id;
         }

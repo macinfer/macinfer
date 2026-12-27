@@ -121,6 +121,8 @@ TEST(CliInteractive, PullMenuAnnotatesHardwareFitDiskSpaceAndInstalledState) {
 
     bool saw_installed_qwen = false;
     bool saw_glm_ram_warning = false;
+    bool saw_m5_flash_ram_warning = false;
+    bool saw_m5_nano_ram_warning = false;
     bool saw_deepseek_ssd_warning = false;
     for (const auto& c : menu.choices) {
         if (c.label == "qwen4-35b-a3b-fp8") {
@@ -129,12 +131,20 @@ TEST(CliInteractive, PullMenuAnnotatesHardwareFitDiskSpaceAndInstalledState) {
         if (c.label == "glm-5.3-flash") {
             saw_glm_ram_warning = c.detail.find("128 GB+ RAM") != std::string::npos;
         }
+        if (c.label == "mistral-5-flash") {
+            saw_m5_flash_ram_warning = c.detail.find("64 GB+ RAM") != std::string::npos;
+        }
+        if (c.label == "mistral-5-nano") {
+            saw_m5_nano_ram_warning = c.detail.find("GB+ RAM") != std::string::npos;
+        }
         if (c.label == "deepseek-v4-flash-0731") {
             saw_deepseek_ssd_warning = c.detail.find("free SSD") != std::string::npos;
         }
     }
     EXPECT_TRUE(saw_installed_qwen);
     EXPECT_TRUE(saw_glm_ram_warning);
+    EXPECT_TRUE(saw_m5_flash_ram_warning);
+    EXPECT_FALSE(saw_m5_nano_ram_warning);
     EXPECT_TRUE(saw_deepseek_ssd_warning);
     // Default should pick a model that fits 24 GB RAM and 80 GB free SSD and is not installed.
     EXPECT_LT(menu.default_index, catalog.size());

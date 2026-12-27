@@ -23,6 +23,8 @@ struct CatalogModel {
     ModelFamily family = ModelFamily::Unknown;
     double download_gb = 0; // the files that pull downloads, in decimal GB
     double repack_gb = 0;   // the output of macinfer-repack, in decimal GB
+    double recommended_ram_gb =
+        0; // minimum unified RAM recommended to run well, 0 for family default
 };
 
 std::span<const CatalogModel> catalog_models();

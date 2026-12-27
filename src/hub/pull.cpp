@@ -548,19 +548,32 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     const auto listed = [&](std::string_view path) {
         return std::ranges::any_of(*files, [&](const RepoFile& file) { return file.path == path; });
     };
-    const std::string_view config_file =
-        listed("config.json") ? "config.json" : (listed("params.json") ? "params.json" : "");
-    if (config_file.empty()) {
+    const bool has_config_json = listed("config.json");
+    const bool has_params_json = listed("params.json");
+    if (!has_config_json && !has_params_json) {
         return fail(ErrorCode::Unsupported,
                     "{} has no config.json or params.json, so it is not a model that "
                     "MacInfer runs",
                     ref.repo);
     }
+    std::string_view config_file = has_config_json ? "config.json" : "params.json";
     auto config = fetch_text_file(hub, ref.repo, info->commit, config_file);
     if (!config) {
         return forward_error(config);
     }
-    const ModelFamily family = model_family_from_config(*config);
+    ModelFamily family = model_family_from_config(*config);
+    if (family == ModelFamily::Unknown && has_config_json && has_params_json) {
+        auto params_text = fetch_text_file(hub, ref.repo, info->commit, "params.json");
+        if (!params_text) {
+            return forward_error(params_text);
+        }
+        const ModelFamily from_params = model_family_from_config(*params_text);
+        if (from_params != ModelFamily::Unknown) {
+            family = from_params;
+            config = std::move(params_text);
+            config_file = "params.json";
+        }
+    }
     if (family == ModelFamily::Unknown) {
         const auto root = nlohmann::json::parse(*config, nullptr, false);
         const std::string type =
@@ -617,6 +630,16 @@ Result<PullResult> pull_model(const ModelRef& ref, const PullOptions& options, P
     }
 
     if (family == ModelFamily::Mistral5) {
+        // Prefer params.json when both config.json and params.json exist, matching
+        // Mistral5Config::config_path().
+        if (has_params_json && config_file != "params.json") {
+            auto params_text = fetch_text_file(hub, ref.repo, info->commit, "params.json");
+            if (!params_text) {
+                return forward_error(params_text);
+            }
+            config = std::move(params_text);
+            config_file = "params.json";
+        }
         auto mistral = mistral5::Mistral5Config::parse(*config);
         if (!mistral) {
             return fail(ErrorCode::Unsupported,

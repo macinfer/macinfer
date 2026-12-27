@@ -130,11 +130,17 @@ private:
     std::vector<bool> special_ids_;
     // The added tokens, which encode() cuts out of the text first. A position can start one
     // when the text there begins with added_prefix_, the start that all of them share
-    // (gpt-oss: "<|"). With no shared start (DeepSeek-V4), any first byte of one qualifies.
-    // At such a position, the lookups go from the longest length down, so the longest added
-    // token wins, as in Hugging Face.
-    BytesTable added_ids_;                   // the text of an added token to its ID
-    std::vector<std::size_t> added_lengths_; // the different lengths, longest first
+    // (gpt-oss: "<|"). With no shared start (DeepSeek-V4 or Tekken), any first byte of one
+    // qualifies. At such a position, added_trie_ walks matching bytes in O(match_len) so the
+    // longest added token wins without hashing every distinct length.
+    struct AddedTrieNode {
+        std::vector<std::pair<unsigned char, std::uint32_t>> edges;
+        std::int32_t token_id = BytesTable::kNotFound;
+    };
+    void insert_added_trie(std::string_view token, std::int32_t id);
+
+    BytesTable added_ids_; // the text of an added token to its ID
+    std::vector<AddedTrieNode> added_trie_;
     std::string added_prefix_;
     std::array<bool, 256> added_first_{};
     bool ignore_merges_ = false;

@@ -72,8 +72,8 @@ constexpr std::array<ServedFamily, 6> kServedFamilies = {{
      .default_thinking = true,
      .efforts = kMistral5Efforts,
      .default_effort = "high",
-     // Sparse MQA (n_kv_heads = 1, head_dim = 256) plus 128-dim DSA indexer keys on 8 (Nano) or
-     // 12 (Flash) blocks: 65,536 positions take 1.34 GB (Nano) or 2.01 GB (Flash).
+     // Sparse MQA (n_kv_heads = 1, head_dim = 256) plus 128-dim DSA indexer keys in bfloat16 on 8
+     // (Nano) or 12 (Flash) blocks: 65,536 positions take 0.67 GB (Nano) or 1.01 GB (Flash).
      .default_context = 65536},
 }};
 

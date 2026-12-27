@@ -449,5 +449,17 @@ TEST_F(PullTest, RefusesAFilePathOutsideTheFolder) {
     EXPECT_FALSE(fs::exists(dir_.path() / "outside.txt"));
 }
 
+TEST_F(PullTest, FallsBackToParamsJsonWhenConfigJsonIsUnrecognizedForMistral5) {
+    auto params = read_text_file(test::fixture("mistral5/small_params.json"));
+    ASSERT_TRUE(params);
+    hub_.add_file("config.json", R"({"architectures":["Mistral5ForConditionalGeneration"]})",
+                  false);
+    hub_.add_file("params.json", *params, false);
+    auto result = hub::pull_model(ref(), options(), reporter_);
+    ASSERT_TRUE(result) << result.error().describe() << "\n" << reporter_.all();
+    EXPECT_EQ(result->family, ModelFamily::Mistral5);
+    EXPECT_TRUE(fs::exists(folder() / "params.json"));
+}
+
 } // namespace
 } // namespace macinfer::test

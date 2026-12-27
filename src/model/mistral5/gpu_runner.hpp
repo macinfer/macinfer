@@ -40,12 +40,16 @@ struct GpuRunnerOptions {
     bool prefetch = true;
     // Number of guesses per block to prefetch (0: experts_per_token).
     int prefetch_guesses = 0;
-    // Reserved for batched prompt prefill (0 or 1 runs token by token).
+    // Maximum tokens per batched prompt pass (0 uses kDefaultPromptPassTokens; 1 runs token by
+    // token).
     int prompt_pass_tokens = 0;
+    // Score/logit bonus added to resident experts during routing (0 keeps the exact model).
+    float cache_bonus = 0.0f;
 };
 
-inline constexpr std::uint64_t kCacheBlockBytes = std::uint64_t{1} << 30;
+inline constexpr std::uint64_t kCacheBlockBytes = std::uint64_t{512} << 20;
 inline constexpr std::size_t kMinCacheBlocks = 2;
+inline constexpr int kDefaultPromptPassTokens = 512;
 
 struct DecodeProfile {
     std::uint64_t tokens = 0;

@@ -37,3 +37,5 @@
 #include "mistral5_ops.h"
 #include "mistral5_gdp.h"
 #include "mistral5_dsa.h"
+#include "mistral5_matmul.h"
+#include "mistral5_prompt.h"

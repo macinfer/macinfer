@@ -399,16 +399,18 @@ void Engine::serve(Job& job) {
     const bool keep = stop_sequence.empty() && !call_cut;
     if (keep) {
         std::vector<std::int32_t> body = parser->answer_body(generated, done);
-        tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
-                                    .content = parser->answer(),
-                                    .thinking = parser->reasoning(),
-                                    .tool_calls = parser->tool_calls()};
-        TokenHash prompt_hash;
-        const std::size_t repeated = std::min(parser->prompt_tokens_in_body(), prompt.size());
-        prompt_hash.add(prompt.first(prompt.size() - repeated));
-        const std::string tag = parser->answer_tag();
-        answers_.remember(request.message_id, canonical_answer(turn) + tag, std::move(body),
-                          visible_answer(turn) + tag, prompt_hash.value());
+        if (!body.empty()) {
+            tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
+                                        .content = parser->answer(),
+                                        .thinking = parser->reasoning(),
+                                        .tool_calls = parser->tool_calls()};
+            TokenHash prompt_hash;
+            const std::size_t repeated = std::min(parser->prompt_tokens_in_body(), prompt.size());
+            prompt_hash.add(prompt.first(prompt.size() - repeated));
+            const std::string tag = parser->answer_tag();
+            answers_.remember(request.message_id, canonical_answer(turn) + tag, std::move(body),
+                              visible_answer(turn) + tag, prompt_hash.value());
+        }
     }
     end(job, finished);
     // A kept answer also gets a checkpoint at its end, where the client's next message

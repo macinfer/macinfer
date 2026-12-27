@@ -145,7 +145,8 @@ PullMenu build_pull_menu(std::span<const hub::CatalogModel> catalog,
     for (std::size_t i = 0; i < catalog.size(); ++i) {
         const auto& model = catalog[i];
         const auto* local = find_installed(installed, model.id);
-        const double need_ram = recommended_ram_gb(model.family);
+        const double need_ram = model.recommended_ram_gb > 0.0 ? model.recommended_ram_gb
+                                                               : recommended_ram_gb(model.family);
         const bool ram_tight = ram_gb > 0.0 && ram_gb + 1.0 < need_ram;
 
         double need_ssd_gb = model.download_gb + model.repack_gb;

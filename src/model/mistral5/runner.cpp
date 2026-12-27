@@ -61,6 +61,7 @@ Result<Runner> open_runner(const std::filesystem::path& model_dir, const RunnerO
     gpu.prefetch = options.prefetch;
     gpu.prefetch_guesses = options.prefetch_guesses;
     gpu.prompt_pass_tokens = options.prompt_pass_tokens;
+    gpu.cache_bonus = options.cache_bonus;
     gpu.rolling_copies = options.rolling_copies;
     gpu.host_bytes = options.host_bytes;
     auto runner = GpuRunner::open(model_dir, gpu);

@@ -88,6 +88,8 @@ struct Mistral5Config {
     float indexer_norm_eps = 1e-6f;
     bool dsa_fp8_indexer = true;
     bool dsa_fp8_kv_cache = true;
+    // Matches the GPU runner's bfloat16 K, V, and indexer caches in parity tests (ADR-080).
+    bool bf16_kv_cache = false;
 
     // Latent shortcut Mixture of Experts.
     int num_experts = 0;

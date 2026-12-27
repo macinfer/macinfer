@@ -62,6 +62,10 @@ public:
 
     std::vector<std::int32_t> answer_body(std::span<const std::int32_t> generated,
                                           bool done) const override {
+        if (parser_.malformed_tool_calls() || parser_.place() == Mistral5Parser::Place::CallName ||
+            parser_.place() == Mistral5Parser::Place::CallArgs) {
+            return {};
+        }
         std::vector<std::int32_t> body(generated.begin(), generated.end());
         if (done && !body.empty() && std::ranges::contains(stop_ids_, body.back())) {
             body.pop_back();
@@ -253,7 +257,7 @@ public:
                 body =
                     answers.find_after(shared::visible_answer(request.messages[i]), hash.value());
             }
-            if (!body) {
+            if (!body || body->empty()) {
                 continue;
             }
             hash.add(*body);

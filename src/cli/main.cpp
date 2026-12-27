@@ -2304,9 +2304,10 @@ std::optional<Mistral5Setup> mistral5_setup(const std::vector<std::string>& args
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
     const auto guesses = number_flag(args, "--prefetch-guesses", 0, 0, true);
     const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 1, true);
+    const auto cache_bonus = number_flag(args, "--cache-bonus", 0, 0, true);
     const auto seed = seed_flag(args);
     if (!mode || !max_tokens || !temperature || !top_p || !context || !cache_gb || !guesses ||
-        !prefill_chunk || !seed) {
+        !prefill_chunk || !cache_bonus || !seed) {
         return std::nullopt;
     }
     const auto eos = tokenizer.token_id(tokenizer::kMistral5Eos);
@@ -2323,6 +2324,7 @@ std::optional<Mistral5Setup> mistral5_setup(const std::vector<std::string>& args
     setup.runner.prefetch = !has_flag(args, "--no-prefetch");
     setup.runner.prefetch_guesses = static_cast<int>(*guesses);
     setup.runner.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
+    setup.runner.cache_bonus = static_cast<float>(*cache_bonus);
     setup.generate.max_new_tokens = static_cast<int>(*max_tokens);
     setup.generate.stop_tokens = {*eos};
     setup.generate.sampling = {.temperature = static_cast<float>(*temperature),
@@ -4050,12 +4052,13 @@ int cmd_serve_mistral5(const std::vector<std::string>& args, const ServeUiOption
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
     const auto guesses = number_flag(args, "--prefetch-guesses", 0, 0, true);
     const auto prefill_chunk = number_flag(args, "--prefill-chunk", 0, 1, true);
+    const auto cache_bonus = number_flag(args, "--cache-bonus", 0, 0, true);
     const auto port = number_flag(args, "--port", 8740, 1, true);
     const auto checkpoints = number_flag(args, "--checkpoints", 4, 0, true);
     const auto park_mb = number_flag(args, "--park-mb", 1024, 0, true);
     const auto slot_gb = number_flag(args, "--slot-gb", 8, 0, true);
     if (!temperature || !top_p || !seed || !context || !cache_gb || !guesses || !prefill_chunk ||
-        !port || *port > 65535 || !checkpoints || !park_mb || !slot_gb) {
+        !cache_bonus || !port || *port > 65535 || !checkpoints || !park_mb || !slot_gb) {
         if (port && *port > 65535) {
             std::println(stderr, "error: --port is at most 65535");
         }
@@ -4068,6 +4071,7 @@ int cmd_serve_mistral5(const std::vector<std::string>& args, const ServeUiOption
     runner_flags.prefetch = !has_flag(args, "--no-prefetch");
     runner_flags.prefetch_guesses = static_cast<int>(*guesses);
     runner_flags.prompt_pass_tokens = static_cast<int>(*prefill_chunk);
+    runner_flags.cache_bonus = static_cast<float>(*cache_bonus);
     runner_flags.rolling_copies = static_cast<std::size_t>(*checkpoints) + 1;
     runner_flags.host_bytes = static_cast<std::uint64_t>(*park_mb * 1024 * 1024);
 
@@ -4490,12 +4494,14 @@ int cmd_bench(const std::vector<std::string>& args) {
                      dir.string());
         return 1;
     }
-    if (family != Family::DeepseekV4 && flag_value(args, "--cache-bonus")) {
-        std::println(stderr, "error: --cache-bonus is for DeepSeek-V4 only");
+    if (family != Family::DeepseekV4 && family != Family::Mistral5 &&
+        flag_value(args, "--cache-bonus")) {
+        std::println(stderr, "error: --cache-bonus is for DeepSeek-V4 and Mistral 5 only");
         return 2;
     }
     const auto cache_gb = number_flag(args, "--cache-gb", 0, 0, true);
-    const auto cache_bonus = number_flag(args, "--cache-bonus", kCacheBonus, 0, true);
+    const double default_bonus = family == Family::DeepseekV4 ? kCacheBonus : 0.0;
+    const auto cache_bonus = number_flag(args, "--cache-bonus", default_bonus, 0, true);
     if (!cache_gb || !cache_bonus) {
         return 2;
     }
@@ -4594,10 +4600,13 @@ int cmd_bench(const std::vector<std::string>& args) {
         options.cache_bytes = cache_bytes;
         options.prefetch = true;
         options.shrink_cache = true;
+        options.cache_bonus = static_cast<float>(*cache_bonus);
         auto model = mistral5::open_runner(dir, options);
         if (!model) {
             return report(model.error());
         }
+        result.routing = *cache_bonus > 0 ? std::format("cache bonus {:g}", *cache_bonus)
+                                          : std::string("exact routing");
         return run_bench({.step = &model->step,
                           .description = model->description,
                           .stats = model->stats,

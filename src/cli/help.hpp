@@ -73,8 +73,8 @@ inline constexpr std::string_view kFixedCacheText =
     "other apps need RAM.";
 inline constexpr std::string_view kCacheBonusText =
     "Prefer an expert that is in the cache when its router score is within B of the best one. "
-    "This is faster, but the answers change from run to run. The default is 0.32, and 0 gives "
-    "the exact model.";
+    "This is faster, but the answers change from run to run. The default is 0.32 for DeepSeek-V4 "
+    "and 0 otherwise, and 0 gives the exact model.";
 inline constexpr std::string_view kNoPrefetchText =
     "Do not read experts from the SSD before the model asks for them";
 inline constexpr std::string_view kGuessesText =
@@ -130,13 +130,14 @@ inline constexpr auto kChatOptions = std::to_array<OptionHelp>({
     {"--hide-reasoning", "", "Do not print the reasoning of a thinking model"},
     {"--cache-gb", "<GB>", kCacheGbText},
     {"--fixed-cache", "", kFixedCacheText},
-    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4 | kQwen4},
+    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4 | kQwen4 | kMistral5},
     {"--no-prefetch", "", kNoPrefetchText,
      kDeepseekV4 | kInkling2 | kGlm5Next | kGemma4 | kMistral5},
     {"--prefetch-guesses", "<N>", kGuessesText,
      kDeepseekV4 | kInkling2 | kGlm5Next | kGemma4 | kMistral5},
     {"--prefill-chunk", "<N>",
-     "The most prompt tokens in one pass (default 2048, 128 for GLM-5.3-Flash, 64 for Gemma 4)"},
+     "The most prompt tokens in one pass (default 2048, 512 for Mistral 5, 128 for GLM-5.3-Flash, "
+     "64 for Gemma 4)"},
     {"--trace", "<file>", kTraceText, kDeepseekV4},
 });
 
@@ -162,12 +163,13 @@ inline constexpr auto kServeOptions = std::to_array<OptionHelp>({
      "The folder of the saved conversations (default ~/Library/Caches/macinfer/slots)"},
     {"--cache-gb", "<GB>", kCacheGbText},
     {"--fixed-cache", "", kFixedCacheText},
-    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
+    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4 | kMistral5},
     {"--no-prefetch", "", kNoPrefetchText},
     {"--prefetch-guesses", "<N>", kGuessesText,
      kDeepseekV4 | kInkling2 | kGlm5Next | kGemma4 | kMistral5},
     {"--prefill-chunk", "<N>",
-     "The most prompt tokens in one pass (default 2048, 128 for GLM-5.3-Flash, 64 for Gemma 4)"},
+     "The most prompt tokens in one pass (default 2048, 512 for Mistral 5, 128 for GLM-5.3-Flash, "
+     "64 for Gemma 4)"},
     {"--trace", "<file>", kTraceText, kDeepseekV4},
 });
 
@@ -183,7 +185,7 @@ inline constexpr auto kRmOptions = std::to_array<OptionHelp>({
 
 inline constexpr auto kBenchOptions = std::to_array<OptionHelp>({
     {"--cache-gb", "<GB>", kCacheGbText},
-    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4},
+    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4 | kMistral5},
     {"--json", "", "Print one JSON object instead of the text"},
 });
 
@@ -202,14 +204,14 @@ inline constexpr auto kGenerateOptions = std::to_array<OptionHelp>({
     {"--cache-gb", "<GB>", kCacheGbText},
     {"--fixed-cache", "", kFixedCacheText,
      kDeepseekV4 | kInkling2 | kQwen4 | kGlm5Next | kGemma4 | kMistral5},
-    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4 | kQwen4},
+    {"--cache-bonus", "<B>", kCacheBonusText, kDeepseekV4 | kQwen4 | kMistral5},
     {"--no-prefetch", "", kNoPrefetchText,
      kGptOss | kDeepseekV4 | kInkling2 | kGlm5Next | kGemma4 | kMistral5},
     {"--prefetch-guesses", "<N>", kGuessesText,
      kGptOss | kDeepseekV4 | kInkling2 | kGlm5Next | kGemma4 | kMistral5},
     {"--prefill-chunk", "<N>",
-     "The most prompt tokens in one pass (default 2048, 128 for GLM-5.3-Flash, 64 for Gemma 4, 512 "
-     "with --cpu)"},
+     "The most prompt tokens in one pass (default 2048, 512 for Mistral 5, 128 for GLM-5.3-Flash, "
+     "64 for Gemma 4, 512 with --cpu)"},
     {"--trace", "<file>", kTraceText, kGptOss | kDeepseekV4},
     {"--cpu", "", "Run the model on the CPU instead of the GPU", kGptOss},
     {"--profile", "<file>", "Write the time of each step to a JSONL file for profile-report",
@@ -510,6 +512,9 @@ inline std::string wrap(std::string_view given, std::size_t width, std::size_t i
     }
     for (std::size_t at = 0; (at = kept.find("Gemma 4", at)) != std::string::npos; at += 7) {
         kept[at + 5] = kKeep;
+    }
+    for (std::size_t at = 0; (at = kept.find("Mistral 5", at)) != std::string::npos; at += 9) {
+        kept[at + 7] = kKeep;
     }
     const std::string_view text = kept;
     std::string out;

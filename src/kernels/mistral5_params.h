@@ -25,9 +25,23 @@ namespace macinfer::kernels {
 #define MACINFER_MISTRAL5_MAX_EXPERTS 1024u
 #define MACINFER_MISTRAL5_MAX_TOPK_EXPERTS 32u
 
+#define MACINFER_MISTRAL5_MATMUL_TILE_TOKENS 32
+#define MACINFER_MISTRAL5_MATMUL_TILE_OUTPUTS 128
+#define MACINFER_MISTRAL5_MATMUL_SIMDGROUPS 4
+#define MACINFER_MISTRAL5_MATMUL_THREADS (MACINFER_MISTRAL5_MATMUL_SIMDGROUPS * 32)
+
 struct Mistral5MatvecParams {
     MACINFER_M5_U32 rows;
     MACINFER_M5_U32 cols;
+};
+
+struct Mistral5MatmulParams {
+    MACINFER_M5_U32 rows;
+    MACINFER_M5_U32 cols;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 x_stride;
+    MACINFER_M5_U32 y_stride;
+    MACINFER_M5_U32 pad;
 };
 
 struct Mistral5NormParams {
@@ -64,7 +78,9 @@ struct Mistral5RouterParams {
     MACINFER_M5_U32 has_bias;
     MACINFER_M5_U32 bias_on_logits;
     float routed_scale;
-    MACINFER_M5_U32 pad;
+    float cache_bonus;
+    MACINFER_M5_U32 has_cached_bits;
+    MACINFER_M5_U32 tokens;
 };
 
 struct Mistral5ExpertProduct {
@@ -85,6 +101,13 @@ struct Mistral5ExpertW2Params {
     MACINFER_M5_U32 rows; // moe_latent
     MACINFER_M5_U32 cols; // moe_intermediate (multiple of 32)
     MACINFER_M5_U32 k;    // experts_per_token
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5ExpertReduceNormParams {
+    MACINFER_M5_U32 rows; // moe_latent
+    MACINFER_M5_U32 k;    // experts_per_token
+    float eps;
     MACINFER_M5_U32 pad;
 };
 
@@ -113,6 +136,8 @@ struct Mistral5StoreKvParams {
     MACINFER_M5_U32 index_dim;
     MACINFER_M5_U32 position;
     MACINFER_M5_U32 has_indexer;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 pad;
 };
 
 struct Mistral5IndexScoreParams {
@@ -132,6 +157,90 @@ struct Mistral5AttnParams {
     MACINFER_M5_U32 head_dim;
     MACINFER_M5_U32 count; // min(position + 1, topk)
     float scale;
+    MACINFER_M5_U32 use_picked;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5EmbedPassParams {
+    MACINFER_M5_U32 hidden;
+    MACINFER_M5_U32 num_streams;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5ConvertParams {
+    MACINFER_M5_U32 count;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5WideReadNormPassParams {
+    MACINFER_M5_U32 hidden;
+    MACINFER_M5_U32 num_streams;
+    MACINFER_M5_U32 tokens;
+    float eps;
+    MACINFER_M5_U32 write_f32;
+    MACINFER_M5_U32 write_f16;
+};
+
+struct Mistral5WideWritePassParams {
+    MACINFER_M5_U32 hidden;
+    MACINFER_M5_U32 num_streams;
+    MACINFER_M5_U32 tokens;
+    float max_forget;
+    MACINFER_M5_U32 has_extra;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5NormPassParams {
+    MACINFER_M5_U32 size;
+    MACINFER_M5_U32 tokens;
+    float eps;
+    MACINFER_M5_U32 write_f32;
+    MACINFER_M5_U32 write_f16;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5ConvPassParams {
+    MACINFER_M5_U32 q_width;
+    MACINFER_M5_U32 k_width;
+    MACINFER_M5_U32 v_width;
+    MACINFER_M5_U32 taps;
+    MACINFER_M5_U32 state_rows;
+    MACINFER_M5_U32 start_pos;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5GdpPassParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 k_dim;
+    MACINFER_M5_U32 v_dim;
+    MACINFER_M5_U32 num_householder;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 has_lower_bound;
+    float lower_bound;
+    float eps;
+};
+
+struct Mistral5MqaPassParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 head_dim;
+    MACINFER_M5_U32 start_pos;
+    MACINFER_M5_U32 tokens;
+    float scale;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5GatherParams {
+    MACINFER_M5_U32 cols;
+    MACINFER_M5_U32 count;
+};
+
+struct Mistral5AccumExpertsParams {
+    MACINFER_M5_U32 cols;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 topk;
+    float eps;
 };
 
 #ifndef __METAL_VERSION__

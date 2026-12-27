@@ -4,9 +4,11 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
+#include "core/file_io.hpp"
 #include "test_support.hpp"
 #include "tokenizer/bpe.hpp"
 #include "tokenizer/mistral5_test_tokenizer.hpp"
@@ -122,6 +124,44 @@ TEST(TekkenTokenizerTest, RejectsInvalidAndOverflowingConfigFields) {
         R"({"config":{"pattern":".","default_num_special_tokens":18446744073709551615},"vocab":[]})");
     ASSERT_FALSE(uint64_overflow);
     EXPECT_EQ(uint64_overflow.error().code, ErrorCode::Format);
+
+    // 64-bit special token rank that would truncate to 1 in 32-bit int must be rejected.
+    const auto special_rank_trunc = write_and_load(
+        "special_rank_trunc.json",
+        R"({"config":{"pattern":".","default_num_special_tokens":10,"default_vocab_size":266},)"
+        R"("special_tokens":[{"rank":4294967297,"token_str":"<BAD>"}],"vocab":[]})");
+    ASSERT_FALSE(special_rank_trunc);
+    EXPECT_EQ(special_rank_trunc.error().code, ErrorCode::Format);
+
+    // Duplicate token_bytes in Tekken vocab preserves the lowest rank (single byte 'A' stays at
+    // rank 65 -> ID 105), and empty token_bytes at rank >= 256 is rejected.
+    auto valid_text = read_text_file(dir / "valid_tekken.json");
+    if (!valid_text) {
+        std::ignore = test::make_test_tekken_tokenizer(dir / "valid_tekken.json");
+        valid_text = read_text_file(dir / "valid_tekken.json");
+    }
+    ASSERT_TRUE(valid_text);
+    auto dup_json = nlohmann::json::parse(*valid_text);
+    const std::size_t next_rank = dup_json["vocab"].size();
+    dup_json["vocab"].push_back({{"rank", next_rank}, {"token_bytes", "QQ=="}}); // duplicate 'A'
+    dup_json["config"]["default_vocab_size"] =
+        dup_json["config"]["default_num_special_tokens"].get<std::size_t>() + next_rank + 1;
+    const auto dup_loaded = write_and_load("dup_vocab.json", dup_json.dump());
+    ASSERT_TRUE(dup_loaded) << dup_loaded.error().describe();
+    EXPECT_EQ(dup_loaded->token_id("A"), 40 + 65);
+    auto encoded_a = dup_loaded->encode("A", /*allow_special=*/false);
+    ASSERT_TRUE(encoded_a);
+    ASSERT_EQ(encoded_a->size(), 1U);
+    EXPECT_EQ((*encoded_a)[0], 40 + 65);
+
+    auto empty_json = nlohmann::json::parse(*valid_text);
+    const std::size_t empty_rank = empty_json["vocab"].size();
+    empty_json["vocab"].push_back({{"rank", empty_rank}, {"token_bytes", ""}});
+    empty_json["config"]["default_vocab_size"] =
+        empty_json["config"]["default_num_special_tokens"].get<std::size_t>() + empty_rank + 1;
+    const auto empty_loaded = write_and_load("empty_vocab.json", empty_json.dump());
+    ASSERT_FALSE(empty_loaded);
+    EXPECT_EQ(empty_loaded.error().code, ErrorCode::Format);
 }
 
 } // namespace

@@ -3,6 +3,7 @@
 #include "generate/mistral5_conversation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <optional>
 
 #include "tokenizer/mistral5_parser.hpp"
@@ -62,33 +63,30 @@ Result<Mistral5Turn> Mistral5Conversation::say(std::string_view text, const Sess
         return fail(ErrorCode::InvalidArgument,
                     "the conversation stopped at an error; reset it to go on");
     }
-    std::vector<ChatMessage> after = messages_;
-    if (after.empty() && !options_.system.empty()) {
-        after.push_back({.role = ChatMessage::Role::System, .content = options_.system});
-    }
-    after.push_back({.role = ChatMessage::Role::User, .content = std::string(text)});
-    auto after_pieces = render(after, true);
-    if (!after_pieces) {
-        return forward_error(after_pieces);
-    }
-    std::size_t known = 0;
-    if (!messages_.empty()) {
-        auto before = render(messages_, false);
-        if (!before) {
-            return forward_error(before);
+    ChatMessage user_msg{.role = ChatMessage::Role::User, .content = std::string(text)};
+    Result<std::vector<std::int32_t>> ids;
+    if (messages_.empty()) {
+        std::vector<ChatMessage> first_turn;
+        first_turn.reserve(2);
+        if (!options_.system.empty()) {
+            first_turn.push_back({.role = ChatMessage::Role::System, .content = options_.system});
         }
-        const auto same = [](const Mistral5Piece& a, const Mistral5Piece& b) {
-            return a.control == b.control && a.text == b.text;
-        };
-        if (before->size() > after_pieces->size() ||
-            !std::equal(before->begin(), before->end(), after_pieces->begin(), same)) {
-            return fail(ErrorCode::Unsupported,
-                        "the chat format changed an earlier turn, so the new tokens are unknown");
+        first_turn.push_back(user_msg);
+        auto first_pieces = render(first_turn, true);
+        if (!first_pieces) {
+            return forward_error(first_pieces);
         }
-        known = before->size();
+        ids = tokenizer::encode_mistral5_prompt(*tokenizer_, *first_pieces);
+    } else {
+        // After turn 1 the preamble ([MODEL_SETTINGS]) is already in context_, and the prior
+        // assistant turn ended with </s>, so a new user message always appends [INST] text [/INST].
+        const std::array<Mistral5Piece, 3> delta = {{
+            {.text = std::string(tokenizer::kMistral5InstOpen), .control = true},
+            {.text = std::string(text), .control = false},
+            {.text = std::string(tokenizer::kMistral5InstClose), .control = true},
+        }};
+        ids = tokenizer::encode_mistral5_prompt(*tokenizer_, delta);
     }
-    auto ids =
-        tokenizer::encode_mistral5_prompt(*tokenizer_, std::span(*after_pieces).subspan(known));
     if (!ids) {
         return forward_error(ids);
     }
@@ -164,7 +162,10 @@ Result<Mistral5Turn> Mistral5Conversation::say(std::string_view text, const Sess
     context_.insert(context_.end(), closing.begin(), closing.end());
     context_.push_back(eos_id_);
 
-    messages_ = std::move(after);
+    if (messages_.empty() && !options_.system.empty()) {
+        messages_.push_back({.role = ChatMessage::Role::System, .content = options_.system});
+    }
+    messages_.push_back(std::move(user_msg));
     messages_.push_back({.role = ChatMessage::Role::Assistant,
                          .content = parser->answer(),
                          .thinking = parser->reasoning(),

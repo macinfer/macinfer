@@ -60,7 +60,8 @@ class BlockWeightStore {
 public:
     static Result<BlockWeightStore> load(const TensorLookup& lookup, const Mistral5Config& config,
                                          int block_index, FileMaps* maps = nullptr,
-                                         const RepackedExperts* experts = nullptr);
+                                         const RepackedExperts* experts = nullptr,
+                                         bool load_experts = true);
 
     const BlockWeights& weights() const { return weights_; }
     std::uint64_t size_bytes() const { return buffers_.size_bytes(); }

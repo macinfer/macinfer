@@ -40,9 +40,9 @@ inline constexpr std::array<std::string_view, 10> kGlm5NextWithValue = {
 inline constexpr std::array<std::string_view, 10> kGemma4WithValue = {
     "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
     "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
-inline constexpr std::array<std::string_view, 10> kMistral5WithValue = {
-    "--system", "--effort",  "--max-tokens", "--temperature",      "--top-p",
-    "--seed",   "--context", "--cache-gb",   "--prefetch-guesses", "--prefill-chunk"};
+inline constexpr std::array<std::string_view, 11> kMistral5WithValue = {
+    "--system",  "--effort",   "--max-tokens",       "--temperature",   "--top-p",      "--seed",
+    "--context", "--cache-gb", "--prefetch-guesses", "--prefill-chunk", "--cache-bonus"};
 
 // The options of `chat` that stand alone, for each family.
 inline constexpr std::array<std::string_view, 3> kChatDeepseekAlone = {
@@ -92,9 +92,10 @@ inline constexpr std::array<std::string_view, 11> kGenerateGemma4WithValue = {
     "--context", "--cache-gb", "--prefetch-guesses", "--prefill-chunk", "--prompt-file"};
 inline constexpr std::array<std::string_view, 3> kGenerateGemma4Alone = {
     "--show-reasoning", "--fixed-cache", "--no-prefetch"};
-inline constexpr std::array<std::string_view, 11> kGenerateMistral5WithValue = {
-    "--system",  "--effort",   "--max-tokens",       "--temperature",   "--top-p",      "--seed",
-    "--context", "--cache-gb", "--prefetch-guesses", "--prefill-chunk", "--prompt-file"};
+inline constexpr std::array<std::string_view, 12> kGenerateMistral5WithValue = {
+    "--system",      "--effort",     "--max-tokens", "--temperature",      "--top-p",
+    "--seed",        "--context",    "--cache-gb",   "--prefetch-guesses", "--prefill-chunk",
+    "--cache-bonus", "--prompt-file"};
 inline constexpr std::array<std::string_view, 3> kGenerateMistral5Alone = {
     "--show-reasoning", "--fixed-cache", "--no-prefetch"};
 
@@ -120,10 +121,10 @@ inline constexpr std::array<std::string_view, 13> kServeGemma4WithValue = {
     "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
     "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
     "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
-inline constexpr std::array<std::string_view, 13> kServeMistral5WithValue = {
-    "--port",     "--api-key-file",     "--temperature",  "--top-p",   "--seed",
-    "--context",  "--cache-gb",         "--checkpoints",  "--park-mb", "--slot-gb",
-    "--slot-dir", "--prefetch-guesses", "--prefill-chunk"};
+inline constexpr std::array<std::string_view, 14> kServeMistral5WithValue = {
+    "--port",     "--api-key-file",     "--temperature",   "--top-p",      "--seed",
+    "--context",  "--cache-gb",         "--checkpoints",   "--park-mb",    "--slot-gb",
+    "--slot-dir", "--prefetch-guesses", "--prefill-chunk", "--cache-bonus"};
 inline constexpr std::array<std::string_view, 3> kServeAlone = {"--no-prefetch", "--fixed-cache",
                                                                 "--exit-with-stdin"};
 

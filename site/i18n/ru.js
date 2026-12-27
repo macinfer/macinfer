@@ -97,8 +97,8 @@ window.MACINFER_I18N["ru"] = {
     "models.gemmaDecodeSub": "контекст 2,3K / код",
     "models.gemmaPrefill": "28 – 31 ток/с",
     "models.gemmaPrefillSub": "3,3 – 5,9 с / ход",
-    "models.m5DecodeSub": "кэш 7,3 ГБ · 85,3% попаданий",
-    "models.m5PrefillSub": "94,5 с / 1K токенов",
+    "models.m5DecodeSub": "кэш 8,3 ГБ · 20,5 с бонусом кэша",
+    "models.m5PrefillSub": "7,3 с / 1K токенов",
     "footer.license": "MacInfer · Лицензия Apache 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -197,8 +197,8 @@ window.MACINFER_I18N["ru"] = {
             "Qwen4-35B-A3B (кэш 10 ГБ)",
             "Qwen4-35B-A3B (кэш 6 ГБ, бонус кэша 0,32, промпт 2,4K)",
             "Qwen4-35B-A3B (кэш 6 ГБ, точный роутер, промпт 2,4K)",
+            "Mistral 5 Nano (кэш 8,3 ГБ, точный роутер)",
             "Gemma 4 26B-A4B (автокэш, прогретый ход программирования)",
-            "Mistral 5 Nano (кэш 7,3 ГБ, точный роутер)",
             "DeepSeek-V4-Flash (кэш 8 ГБ, бонус кэша 0,32)",
             "Gemma 4 26B-A4B (автокэш, контекст 2,3K, split-KV)",
             "DeepSeek-V4-Flash (кэш 8 ГБ, точный роутер)"
@@ -213,7 +213,8 @@ window.MACINFER_I18N["ru"] = {
             "gpt-oss-20b (все эксперты в ОЗУ, промпт 8 192 токена)",
             "Inkling-2-Mini (кэш 8 ГБ, промпт 1 024 токена)",
             "Qwen4-35B-A3B (кэш 6 ГБ, промпт 2 423 токена)",
-            "DeepSeek-V4-Flash (кэш 8 ГБ, промпт 2 048 токенов)"
+            "DeepSeek-V4-Flash (кэш 8 ГБ, промпт 2 048 токенов)",
+            "Mistral 5 Nano (кэш 8,3 ГБ, промпт 1 016 токенов)"
           ]
         }
       ],

@@ -125,5 +125,61 @@ TEST(Mistral5FormatTest, SplicesRememberedAnswersAndForcesToolCalls) {
     EXPECT_TRUE((*forced_parser)->instead_of(*tok.token_id("hello")).empty());
 }
 
+TEST(Mistral5FormatTest, DropsMalformedAndTruncatedToolCallsFromAnswerBody) {
+    const test::TempDir dir;
+    const tokenizer::BpeTokenizer tok = test::make_test_tekken_tokenizer(dir / "tekken.json");
+    const auto format = mistral5_format();
+
+    const std::string req_json =
+        R"({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hello"}]})";
+    auto req = shared::parse_messages_request(req_json, *format);
+    ASSERT_TRUE(req);
+
+    // Truncated mid-call (stopped at max_tokens while still in CallArgs).
+    auto truncated = format->parser(*req, tok);
+    ASSERT_TRUE(truncated);
+    std::vector<std::int32_t> trunc_gen = {*tok.token_id(tokenizer::kMistral5ToolCalls)};
+    auto fn_ids = tok.encode("ping", /*allow_special=*/false);
+    ASSERT_TRUE(fn_ids);
+    trunc_gen.insert(trunc_gen.end(), fn_ids->begin(), fn_ids->end());
+    trunc_gen.push_back(*tok.token_id(tokenizer::kMistral5Args));
+    for (const auto id : trunc_gen) {
+        ASSERT_TRUE((*truncated)->push(id));
+    }
+    EXPECT_TRUE((*truncated)->answer_body(trunc_gen, /*done=*/false).empty());
+
+    // Malformed JSON tool call finished at EOS.
+    auto malformed = format->parser(*req, tok);
+    ASSERT_TRUE(malformed);
+    std::vector<std::int32_t> bad_gen = trunc_gen;
+    auto bad_args = tok.encode("{not_json", /*allow_special=*/false);
+    ASSERT_TRUE(bad_args);
+    bad_gen.insert(bad_gen.end(), bad_args->begin(), bad_args->end());
+    bad_gen.push_back(*tok.token_id(tokenizer::kMistral5Eos));
+    for (const auto id : bad_gen) {
+        ASSERT_TRUE((*malformed)->push(id));
+    }
+    EXPECT_TRUE((*malformed)->malformed_tool_calls());
+    EXPECT_TRUE((*malformed)->answer_body(bad_gen, /*done=*/true).empty());
+
+    // Even if an empty body were present in AnswerMemory, prompt_tokens must re-encode the turn
+    // rather than splicing zero tokens and erasing it.
+    shared::AnswerMemory answers;
+    tokenizer::ChatMessage turn{.role = tokenizer::ChatMessage::Role::Assistant,
+                                .content = "world"};
+    answers.remember("msg_empty", shared::canonical_answer(turn), {}, shared::visible_answer(turn),
+                     0);
+    const std::string follow_json =
+        R"({"model":"m","max_tokens":32,"messages":[)"
+        R"({"role":"user","content":"hello"},)"
+        R"({"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"msg_empty"},{"type":"text","text":"world"}]},)"
+        R"({"role":"user","content":"hello"}]})";
+    auto req_follow = shared::parse_messages_request(follow_json, *format);
+    ASSERT_TRUE(req_follow);
+    auto pt = format->prompt_tokens(*req_follow, tok, answers);
+    ASSERT_TRUE(pt);
+    EXPECT_EQ(pt->spliced, 0U);
+}
+
 } // namespace
 } // namespace macinfer::server::mistral5

@@ -56,13 +56,15 @@ TEST(BenchCommand, RefusesNumbersThatAreNotFinite) {
     }
 }
 
-TEST(BenchCommand, CacheBonusIsForDeepseekOnly) {
+TEST(BenchCommand, CacheBonusRefusesUnsupportedFamily) {
     TempDir root;
     write_model_folder(root / "gpt-oss-20b", "gpt_oss", false);
     const auto run =
         run_macinfer({"bench", (root / "gpt-oss-20b").string(), "--cache-bonus", "0.32"});
     EXPECT_EQ(run.exit_code, 2);
-    EXPECT_NE(run.err.find("--cache-bonus is for DeepSeek-V4 only"), std::string::npos) << run.err;
+    EXPECT_NE(run.err.find("--cache-bonus is for DeepSeek-V4 and Mistral 5 only"),
+              std::string::npos)
+        << run.err;
 }
 
 } // namespace

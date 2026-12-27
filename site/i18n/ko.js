@@ -97,8 +97,8 @@ window.MACINFER_I18N["ko"] = {
     "models.gemmaDecodeSub": "2.3K 컨텍스트 / 코딩",
     "models.gemmaPrefill": "28 ~ 31 tok/s",
     "models.gemmaPrefillSub": "3.3 ~ 5.9초 / 턴",
-    "models.m5DecodeSub": "7.3 GB 캐시 · 적중률 85.3%",
-    "models.m5PrefillSub": "94.5초 / 1K 토큰",
+    "models.m5DecodeSub": "8.3 GB 캐시 · 캐시 보너스 시 20.5",
+    "models.m5PrefillSub": "7.3초 / 1K 토큰",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -197,8 +197,8 @@ window.MACINFER_I18N["ko"] = {
             "Qwen4-35B-A3B (10 GB 캐시)",
             "Qwen4-35B-A3B (6 GB 캐시, 캐시 보너스 0.32, 2.4K 프롬프트)",
             "Qwen4-35B-A3B (6 GB 캐시, 정확 라우터, 2.4K 프롬프트)",
+            "Mistral 5 Nano (8.3 GB 캐시, 정확 라우터)",
             "Gemma 4 26B-A4B (자동 캐시, 워밍업된 코딩 턴)",
-            "Mistral 5 Nano (7.3 GB 캐시, 정확 라우터)",
             "DeepSeek-V4-Flash (8 GB 캐시, 캐시 보너스 0.32)",
             "Gemma 4 26B-A4B (자동 캐시, 2.3K 컨텍스트, split-KV)",
             "DeepSeek-V4-Flash (8 GB 캐시, 정확 라우터)"
@@ -213,7 +213,8 @@ window.MACINFER_I18N["ko"] = {
             "gpt-oss-20b (모든 엑스퍼트 RAM 상주, 8,192토큰 프롬프트)",
             "Inkling-2-Mini (8 GB 캐시, 1,024토큰 프롬프트)",
             "Qwen4-35B-A3B (6 GB 캐시, 2,423토큰 프롬프트)",
-            "DeepSeek-V4-Flash (8 GB 캐시, 2,048토큰 프롬프트)"
+            "DeepSeek-V4-Flash (8 GB 캐시, 2,048토큰 프롬프트)",
+            "Mistral 5 Nano (8.3 GB 캐시, 1,016토큰 프롬프트)"
           ]
         }
       ],

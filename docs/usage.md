@@ -14,7 +14,7 @@ Each model runs text generation only. The speeds below are examples from one Mac
 | `deepseek-ai/DeepSeek-V4-Flash-0731` | 284B / 13B | FP4, FP8, BF16 | 156.0 GB | `generate`, `chat`, `serve` | 7.7 tok/s exact (about 10 tok/s with cache bonus), 10.4 s for 2K prompt, up to 1M context |
 | `zai-org/GLM-5.3-Flash` | 320B / 18B | FP8, BF16 | 319.8 GB | `generate`, `chat`, `serve` | 0.5 tok/s decode (2.2 GB cache, SSD-bound on 24 GB of RAM), 3.8 tok/s prefill for a 126-token prompt |
 | `google/gemma-4-26B-A4B-it` | 25.2B / 3.8B | BF16 (text only) | 50.5 GB | `generate`, `chat`, `serve` | 9.2 to 13.4 tok/s decode (auto cache), 9.2 tok/s at 2.3K context with split-KV and dynamic memory return |
-| `mistralai/NemoChonk-Nano-95B-A7B-Preview` | 95.2B / 6.7B | MXFP4, BF16 (text only) | 57.9 GB | `generate`, `chat`, `serve` | 10.7 tok/s decode (7.34 GB cache, 85.3% hit rate), 11 tok/s prefill on a 1,016-token prompt, up to 1M context |
+| `mistralai/NemoChonk-Nano-95B-A7B-Preview` | 95.2B / 6.7B | MXFP4, BF16 (text only) | 57.9 GB | `generate`, `chat`, `serve` | 16.5 tok/s exact decode (8.32 GB cache, 87.0% hit rate), 20.5 tok/s with `--cache-bonus 0.08`, 139 tok/s (7.31 s) prefill on a 1,016-token prompt, up to 1M context |
 | `mistralai/NemoChonk-Flash-422B-A24B-Preview` | 422B / 24B | MXFP4, BF16 (text only) | 248.3 GB | `generate`, `chat`, `serve` | Runs best on Macs with 64 GB or more of RAM, up to 1M context |
 
 `gpt-oss-20b` runs on the GPU by default and also supports `--cpu` in `macinfer generate`. `Inkling-2-Mini`, `Qwen4-35B-A3B`, `DeepSeek-V4-Flash-0731`, `GLM-5.3-Flash`, `Gemma 4 26B-A4B`, and `Mistral 5` run on the GPU. If other apps need RAM, these six models give memory back. `Mistral 5 Flash` needs about 520 GB of free SSD space for the download and the repack, and runs best on Macs with 64 GB or more of RAM. `GLM-5.3-Flash` needs about 665 GB of free SSD space for the download and the repack. It runs faster on a Mac with more RAM, because more of its experts stay in the cache.
@@ -155,7 +155,7 @@ The expert cache holds hot experts in unified RAM. When a token selects an exper
 
 macOS shares unified RAM across all apps. During `DeepSeek-V4`, `Inkling-2-Mini`, `Qwen 4`, `GLM-5.3-Flash`, `Gemma 4`, and `Mistral 5` runs, MacInfer watches system swap and GPU memory waits. If macOS swaps and memory waits exceed 30%, MacInfer returns cache blocks (512 MiB to 1.4 GB each) to macOS down to a two-block floor. Pass `--fixed-cache` to disable dynamic shrinking.
 
-For `DeepSeek-V4`, `chat`, `generate`, and `serve` apply `--cache-bonus 0.32` during decode to favor experts already in RAM. That raises decode speed by up to 50% with different tokens than the exact router. Pass `--cache-bonus 0` for exact output ([ADR-057](adr/ADR-057-v4-cache-aware-routing.md)).
+For `DeepSeek-V4`, `chat`, `generate`, and `serve` apply `--cache-bonus 0.32` during decode to favor experts already in RAM. That raises decode speed by up to 50% with different tokens than the exact router. Pass `--cache-bonus 0` for exact output ([ADR-057](adr/ADR-057-v4-cache-aware-routing.md)). `Qwen 4` and `Mistral 5` default to `--cache-bonus 0` for exact routing, and accept an explicit bonus such as `--cache-bonus 0.32` on Qwen 4 or `--cache-bonus 0.08` on Mistral 5 Nano ([ADR-098](adr/ADR-098-profiler-optimizations-and-qwen4-routing.md), [ADR-104](adr/ADR-104-mistral5-prompt-passes-and-gpu-optimizations.md)).
 
 ## Build from source
 

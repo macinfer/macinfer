@@ -73,7 +73,7 @@ const MODELS = {
   },
   "mistral-5-nano": {
     name: "Mistral 5 Nano",
-    fixedGb: 8.51,
+    fixedGb: 8.60,
     stateGb: 0.5,
     expertsGb: 47.92,
     repackGb: 57.9,
@@ -159,8 +159,8 @@ const BENCHMARKS = {
           { name: "Qwen4-35B-A3B (10 GB cache)", val: "32.0 tok/s", pct: 47.9, cls: "" },
           { name: "Qwen4-35B-A3B (6 GB cache, cache bonus 0.32, 2.4K prompt)", val: "25.2 tok/s", pct: 37.7, cls: "" },
           { name: "Qwen4-35B-A3B (6 GB cache, exact router, 2.4K prompt)", val: "21.5 tok/s", pct: 32.2, cls: "" },
+          { name: "Mistral 5 Nano (8.3 GB cache, exact router)", val: "16.5 tok/s", pct: 24.7, cls: "" },
           { name: "Gemma 4 26B-A4B (auto cache, warmed coding turn)", val: "13.4 tok/s", pct: 20.1, cls: "" },
-          { name: "Mistral 5 Nano (7.3 GB cache, exact router)", val: "10.7 tok/s", pct: 16.0, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, cache bonus 0.32)", val: "10.0 tok/s", pct: 15.0, cls: "" },
           { name: "Gemma 4 26B-A4B (auto cache, 2.3K context, split-KV)", val: "9.2 tok/s", pct: 13.8, cls: "" },
           { name: "DeepSeek-V4-Flash (8 GB cache, exact router)", val: "7.7 tok/s", pct: 11.5, cls: "" }
@@ -175,7 +175,8 @@ const BENCHMARKS = {
           { name: "gpt-oss-20b (all experts in RAM, 8,192-token prompt)", val: "2,179 tok/s", pct: 77.7, cls: "" },
           { name: "Inkling-2-Mini (8 GB cache, 1,024-token prompt)", val: "490 tok/s", pct: 17.5, cls: "" },
           { name: "Qwen4-35B-A3B (6 GB cache, 2,423-token prompt)", val: "524 tok/s", pct: 18.7, cls: "" },
-          { name: "DeepSeek-V4-Flash (8 GB cache, 2,048-token prompt)", val: "197 tok/s", pct: 7.0, cls: "" }
+          { name: "DeepSeek-V4-Flash (8 GB cache, 2,048-token prompt)", val: "197 tok/s", pct: 7.0, cls: "" },
+          { name: "Mistral 5 Nano (8.3 GB cache, 1,016-token prompt)", val: "139 tok/s", pct: 5.0, cls: "" }
         ]
       }
     ],

@@ -97,8 +97,8 @@ window.MACINFER_I18N["id"] = {
     "models.gemmaDecodeSub": "konteks 2,3K / coding",
     "models.gemmaPrefill": "28 sampai 31 tok/s",
     "models.gemmaPrefillSub": "3,3 sampai 5,9 dtk / giliran",
-    "models.m5DecodeSub": "cache 7,3 GB · 85,3% hit rate",
-    "models.m5PrefillSub": "94,5 dtk / 1K token",
+    "models.m5DecodeSub": "cache 8,3 GB · 20,5 dengan bonus cache",
+    "models.m5PrefillSub": "7,3 dtk / 1K token",
     "footer.license": "MacInfer · Lisensi Apache 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -197,8 +197,8 @@ window.MACINFER_I18N["id"] = {
             "Qwen4-35B-A3B (cache 10 GB)",
             "Qwen4-35B-A3B (cache 6 GB, bonus cache 0,32, prompt 2,4K)",
             "Qwen4-35B-A3B (cache 6 GB, router eksak, prompt 2,4K)",
+            "Mistral 5 Nano (cache 8,3 GB, router eksak)",
             "Gemma 4 26B-A4B (cache otomatis, giliran coding hangat)",
-            "Mistral 5 Nano (cache 7,3 GB, router eksak)",
             "DeepSeek-V4-Flash (cache 8 GB, bonus cache 0,32)",
             "Gemma 4 26B-A4B (cache otomatis, konteks 2,3K, split-KV)",
             "DeepSeek-V4-Flash (cache 8 GB, router eksak)"
@@ -213,7 +213,8 @@ window.MACINFER_I18N["id"] = {
             "gpt-oss-20b (semua expert di RAM, prompt 8.192 token)",
             "Inkling-2-Mini (cache 8 GB, prompt 1.024 token)",
             "Qwen4-35B-A3B (cache 6 GB, prompt 2.423 token)",
-            "DeepSeek-V4-Flash (cache 8 GB, prompt 2.048 token)"
+            "DeepSeek-V4-Flash (cache 8 GB, prompt 2.048 token)",
+            "Mistral 5 Nano (cache 8,3 GB, prompt 1.016 token)"
           ]
         }
       ],

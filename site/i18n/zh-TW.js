@@ -97,8 +97,8 @@ window.MACINFER_I18N["zh-TW"] = {
     "models.gemmaDecodeSub": "2.3K 上下文 / 寫程式",
     "models.gemmaPrefill": "28 至 31 tok/s",
     "models.gemmaPrefillSub": "3.3 至 5.9 秒 / 輪",
-    "models.m5DecodeSub": "7.3 GB 快取 · 85.3% 命中率",
-    "models.m5PrefillSub": "94.5 秒 / 1K token",
+    "models.m5DecodeSub": "8.3 GB 快取 · 開啟快取加成 20.5",
+    "models.m5PrefillSub": "7.3 秒 / 1K token",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -197,8 +197,8 @@ window.MACINFER_I18N["zh-TW"] = {
             "Qwen4-35B-A3B（10 GB 快取）",
             "Qwen4-35B-A3B（6 GB 快取，快取加成 0.32，2.4K 提示詞）",
             "Qwen4-35B-A3B（6 GB 快取，精確路由，2.4K 提示詞）",
+            "Mistral 5 Nano（8.3 GB 快取，精確路由）",
             "Gemma 4 26B-A4B（自動快取，預熱後寫程式輪次）",
-            "Mistral 5 Nano（7.3 GB 快取，精確路由）",
             "DeepSeek-V4-Flash（8 GB 快取，快取加成 0.32）",
             "Gemma 4 26B-A4B（自動快取，2.3K 上下文，分段 KV）",
             "DeepSeek-V4-Flash（8 GB 快取，精確路由）"
@@ -213,7 +213,8 @@ window.MACINFER_I18N["zh-TW"] = {
             "gpt-oss-20b（全部專家常駐記憶體，8,192-token 提示詞）",
             "Inkling-2-Mini（8 GB 快取，1,024-token 提示詞）",
             "Qwen4-35B-A3B（6 GB 快取，2,423-token 提示詞）",
-            "DeepSeek-V4-Flash（8 GB 快取，2,048-token 提示詞）"
+            "DeepSeek-V4-Flash（8 GB 快取，2,048-token 提示詞）",
+            "Mistral 5 Nano（8.3 GB 快取，1,016-token 提示詞）"
           ]
         }
       ],

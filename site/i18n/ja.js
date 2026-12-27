@@ -97,8 +97,8 @@ window.MACINFER_I18N["ja"] = {
     "models.gemmaDecodeSub": "2.3K コンテキスト / コーディング",
     "models.gemmaPrefill": "28 ～ 31 tok/s",
     "models.gemmaPrefillSub": "3.3 ～ 5.9 秒 / ターン",
-    "models.m5DecodeSub": "7.3 GB キャッシュ · 85.3% ヒット率",
-    "models.m5PrefillSub": "94.5 秒 / 1K トークン",
+    "models.m5DecodeSub": "8.3 GB キャッシュ · ボーナス適用時 20.5",
+    "models.m5PrefillSub": "7.3 秒 / 1K トークン",
     "footer.license": "MacInfer · Apache License 2.0",
     "footer.github": "GitHub",
     "footer.readme": "README",
@@ -197,8 +197,8 @@ window.MACINFER_I18N["ja"] = {
             "Qwen4-35B-A3B（10 GB キャッシュ）",
             "Qwen4-35B-A3B（6 GB キャッシュ、キャッシュボーナス 0.32、2.4K プロンプト）",
             "Qwen4-35B-A3B（6 GB キャッシュ、厳密ルーター、2.4K プロンプト）",
+            "Mistral 5 Nano（8.3 GB キャッシュ、厳密ルーター）",
             "Gemma 4 26B-A4B（自動キャッシュ、ウォーム済みコーディングターン）",
-            "Mistral 5 Nano（7.3 GB キャッシュ、厳密ルーター）",
             "DeepSeek-V4-Flash（8 GB キャッシュ、キャッシュボーナス 0.32）",
             "Gemma 4 26B-A4B（自動キャッシュ、2.3K コンテキスト、split-KV）",
             "DeepSeek-V4-Flash（8 GB キャッシュ、厳密ルーター）"
@@ -213,7 +213,8 @@ window.MACINFER_I18N["ja"] = {
             "gpt-oss-20b（全エキスパート RAM 常駐、8,192 トークン）",
             "Inkling-2-Mini（8 GB キャッシュ、1,024 トークン）",
             "Qwen4-35B-A3B（6 GB キャッシュ、2,423 トークン）",
-            "DeepSeek-V4-Flash（8 GB キャッシュ、2,048 トークン）"
+            "DeepSeek-V4-Flash（8 GB キャッシュ、2,048 トークン）",
+            "Mistral 5 Nano（8.3 GB キャッシュ、1,016 トークン）"
           ]
         }
       ],

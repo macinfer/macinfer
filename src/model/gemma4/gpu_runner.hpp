@@ -141,6 +141,7 @@ private:
         MTL::ComputePipelineState* rope = nullptr;
         MTL::ComputePipelineState* matvec_bf16 = nullptr;
         MTL::ComputePipelineState* matmul_bf16 = nullptr;
+        MTL::ComputePipelineState* matmul2d_bf16_f32 = nullptr;
         MTL::ComputePipelineState* geglu_separate = nullptr;
         MTL::ComputePipelineState* geglu_chunked = nullptr;
         MTL::ComputePipelineState* router_prep = nullptr;

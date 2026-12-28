@@ -357,6 +357,9 @@ Result<std::unique_ptr<GpuRunner>> GpuRunner::open(const metal::Device& device,
     if (auto s = load_pipe("gemma4_attention_merge", runner->p_.attention_merge); !s) {
         return forward_error(s);
     }
+    if (auto s = load_pipe("gemma4_matmul2d_bf16_f32", runner->p_.matmul2d_bf16_f32); !s) {
+        return forward_error(s);
+    }
     if (auto s = load_pipe("gemma4_noop", runner->p_.noop); !s) {
         return forward_error(s);
     }
@@ -1001,14 +1004,21 @@ generate::ModelState GpuRunner::model_state() {
 void GpuRunner::encode_linear(MTL4::ComputeCommandEncoder* enc, MTL::GPUAddress w,
                               MTL::GPUAddress x, MTL::GPUAddress y, std::uint32_t rows,
                               std::uint32_t cols, std::uint32_t tokens) {
-    const Gemma4MatvecParams pm{rows, cols, tokens, 0};
-    const auto pa = *params_->push(pm);
     if (tokens == 1) {
-        metal::dispatch(enc, arg_table_.get(), p_.matvec_bf16, {w, x, y, pa},
+        const Gemma4MatvecParams pm{rows, cols, tokens, 0};
+        metal::dispatch(enc, arg_table_.get(), p_.matvec_bf16, {w, x, y, *params_->push(pm)},
                         ceil_div(rows, kRowsPerGroup), kThreads);
+    } else if (tokens >= 8) {
+        const Gemma4MatmulParams pm{rows, cols, tokens, cols, rows, 0};
+        const MTL::Size grid(ceil_div(rows, MACINFER_GEMMA4_MATMUL_TILE_OUTPUTS),
+                             ceil_div(tokens, MACINFER_GEMMA4_MATMUL_TILE_TOKENS), 1);
+        metal::dispatch(enc, arg_table_.get(), p_.matmul2d_bf16_f32, {x, w, y, *params_->push(pm)},
+                        grid, MACINFER_GEMMA4_MATMUL_THREADS);
     } else {
+        const Gemma4MatvecParams pm{rows, cols, tokens, 0};
         const MTL::Size grid(ceil_div(rows, kRowsPerGroup), ceil_div(tokens, 4), 1);
-        metal::dispatch(enc, arg_table_.get(), p_.matmul_bf16, {w, x, y, pa}, grid, kThreads);
+        metal::dispatch(enc, arg_table_.get(), p_.matmul_bf16, {w, x, y, *params_->push(pm)}, grid,
+                        kThreads);
     }
 }
 
@@ -1695,9 +1705,14 @@ Result<std::span<const float>> GpuRunner::run_prompt_chunk(std::span<const std::
                 by_expert[e].push_back({static_cast<std::int32_t>(t), w_ptr[t * top_k + k]});
             }
         }
-        // Ascending expert order keeps scatter_weighted_add summation deterministic across cache
-        // sizes.
-        std::ranges::sort(active);
+        // Sort active experts by ascending prompt frequency (tie-breaking by expert ID) so hot
+        // prompt experts stay resident at the end of the layer while keeping scatter_weighted_add
+        // summation deterministic across cache sizes.
+        std::ranges::sort(active, [&](int a, int b) {
+            const std::size_t ca = by_expert[static_cast<std::size_t>(a)].size();
+            const std::size_t cb = by_expert[static_cast<std::size_t>(b)].size();
+            return ca != cb ? ca < cb : a < b;
+        });
 
         // Process active experts in batches so SSD reads run in parallel and one command buffer
         // executes an entire batch while the next batch prefetches in the background.

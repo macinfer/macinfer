@@ -45,6 +45,7 @@ elseif(MACINFER_HAVE_METAL_COMPILER)
       "${CMAKE_CURRENT_SOURCE_DIR}/glm5_next_dsa.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/gemma4_params.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/gemma4_ops.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/gemma4_matmul.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/gemma4_attention.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_params.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/mistral5_common.h"

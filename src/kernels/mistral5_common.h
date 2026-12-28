@@ -62,6 +62,31 @@ inline float m5_mxfp4_block32_dot(uint4 packed, device const float4* x4, uchar s
     return block_sum * kM5E2M1Unscale * m5_e8m0(scale_code);
 }
 
+// Dot product of two rows' 32-element MXFP4 blocks against the same x4[0..7], loading x4 once.
+inline void m5_mxfp4_block32_dot2(uint4 packed0, uint4 packed1, device const float4* x4,
+                                  uchar scale0, uchar scale1, thread float& out0,
+                                  thread float& out1) {
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    const uint w0[4] = {packed0.x, packed0.y, packed0.z, packed0.w};
+    const uint w1[4] = {packed1.x, packed1.y, packed1.z, packed1.w};
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        const float4 a = x4[2 * j];
+        const float4 c = x4[2 * j + 1];
+        const float4 even(a.x, a.z, c.x, c.z);
+        const float4 odd(a.y, a.w, c.y, c.w);
+        const ushort4 b0 = ushort4(as_type<uchar4>(w0[j]));
+        const ushort4 b1 = ushort4(as_type<uchar4>(w1[j]));
+        sum0 += metal::dot(m5_e2m1x4_scaled(b0 & ushort4(15)), even);
+        sum0 += metal::dot(m5_e2m1x4_scaled(b0 >> 4), odd);
+        sum1 += metal::dot(m5_e2m1x4_scaled(b1 & ushort4(15)), even);
+        sum1 += metal::dot(m5_e2m1x4_scaled(b1 >> 4), odd);
+    }
+    out0 += sum0 * kM5E2M1Unscale * m5_e8m0(scale0);
+    out1 += sum1 * kM5E2M1Unscale * m5_e8m0(scale1);
+}
+
 inline float m5_silu(float x) {
     return x / (1.0f + metal::precise::exp(-x));
 }

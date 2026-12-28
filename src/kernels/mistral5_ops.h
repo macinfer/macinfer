@@ -36,6 +36,73 @@ kernel void mistral5_matvec_bf16(device const ushort* w [[buffer(0)]],
     }
 }
 
+// 4-row register-reuse BF16 matrix-vector multiply: each SIMD group computes 4 consecutive output
+// rows per pass, loading each float4 slice of x once across all 4 rows.
+kernel void mistral5_matvec_bf16_4row(device const ushort* w [[buffer(0)]],
+                                      device const float* x [[buffer(1)]],
+                                      device float* y [[buffer(2)]],
+                                      constant Mistral5MatvecParams& p [[buffer(3)]],
+                                      uint tg [[threadgroup_position_in_grid]],
+                                      uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = (tg * kM5RowsPerGroup + simdgroup) * 4u;
+    if (row0 >= p.rows) {
+        return;
+    }
+    const uint vecs = p.cols / 4u;
+    device const float4* x4 = reinterpret_cast<device const float4*>(x);
+
+    if (row0 + 4u <= p.rows && (p.cols & 3u) == 0u) {
+        device const metal::packed_ushort4* wr0 =
+            reinterpret_cast<device const metal::packed_ushort4*>(w + ulong(row0) * p.cols);
+        device const metal::packed_ushort4* wr1 =
+            reinterpret_cast<device const metal::packed_ushort4*>(w + ulong(row0 + 1u) * p.cols);
+        device const metal::packed_ushort4* wr2 =
+            reinterpret_cast<device const metal::packed_ushort4*>(w + ulong(row0 + 2u) * p.cols);
+        device const metal::packed_ushort4* wr3 =
+            reinterpret_cast<device const metal::packed_ushort4*>(w + ulong(row0 + 3u) * p.cols);
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        float s2 = 0.0f;
+        float s3 = 0.0f;
+        for (uint i = lane; i < vecs; i += 32u) {
+            const float4 xv = x4[i];
+            s0 += metal::dot(m5_bf16x4(ushort4(wr0[i])), xv);
+            s1 += metal::dot(m5_bf16x4(ushort4(wr1[i])), xv);
+            s2 += metal::dot(m5_bf16x4(ushort4(wr2[i])), xv);
+            s3 += metal::dot(m5_bf16x4(ushort4(wr3[i])), xv);
+        }
+        s0 = metal::simd_sum(s0);
+        s1 = metal::simd_sum(s1);
+        s2 = metal::simd_sum(s2);
+        s3 = metal::simd_sum(s3);
+        if (lane == 0) {
+            y[row0] = s0;
+            y[row0 + 1u] = s1;
+            y[row0 + 2u] = s2;
+            y[row0 + 3u] = s3;
+        }
+        return;
+    }
+
+    for (uint r = 0; r < 4u && row0 + r < p.rows; ++r) {
+        device const ushort* wr = w + ulong(row0 + r) * p.cols;
+        device const metal::packed_ushort4* wr4 =
+            reinterpret_cast<device const metal::packed_ushort4*>(wr);
+        float sum = 0.0f;
+        for (uint i = lane; i < vecs; i += 32u) {
+            sum += metal::dot(m5_bf16x4(ushort4(wr4[i])), x4[i]);
+        }
+        for (uint i = vecs * 4u + lane; i < p.cols; i += 32u) {
+            sum += m5_bf16(wr[i]) * x[i];
+        }
+        sum = metal::simd_sum(sum);
+        if (lane == 0) {
+            y[row0 + r] = sum;
+        }
+    }
+}
+
 // Wide BF16 matrix-vector multiply: one 256-thread threadgroup per output row for narrow rows.
 kernel void mistral5_matvec_bf16_wide(device const ushort* w [[buffer(0)]],
                                       device const float* x [[buffer(1)]],
@@ -278,7 +345,8 @@ kernel void mistral5_router(device const float* logits [[buffer(0)]],
 }
 
 // MXFP4 expert W1 + clamped squared-ReLU for k picked experts in parallel.
-// Grid: k * ceil(rows / kM5RowsPerGroup) threadgroups of 256 threads.
+// Each SIMD group computes 2 consecutive rows of the same expert, reusing latent_in in registers.
+// Grid: k * ceil(rows / (kM5RowsPerGroup * 2)) threadgroups of 256 threads.
 kernel void mistral5_experts_w1_relu2(device const float* latent_in [[buffer(0)]],
                                       device const Mistral5ExpertProduct* products [[buffer(1)]],
                                       device float* mid [[buffer(2)]],
@@ -286,34 +354,55 @@ kernel void mistral5_experts_w1_relu2(device const float* latent_in [[buffer(0)]
                                       uint tg [[threadgroup_position_in_grid]],
                                       uint simdgroup [[simdgroup_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_groups = (p.rows + kM5RowsPerGroup - 1) / kM5RowsPerGroup;
+    const uint row_groups = (p.rows + kM5RowsPerGroup * 2u - 1u) / (kM5RowsPerGroup * 2u);
     const uint expert_idx = tg / row_groups;
-    const uint row = (tg % row_groups) * kM5RowsPerGroup + simdgroup;
-    if (expert_idx >= p.k || row >= p.rows) {
+    const uint row0 = ((tg % row_groups) * kM5RowsPerGroup + simdgroup) * 2u;
+    if (expert_idx >= p.k || row0 >= p.rows) {
         return;
     }
-    const uint blocks = p.cols / 32;
-    const uint packed_cols = p.cols / 2;
-    device const uint4* c16 = reinterpret_cast<device const uint4*>(
-        reinterpret_cast<device const uchar*>(products[expert_idx].w1_codes) +
-        ulong(row) * packed_cols);
-    device const uchar* scales =
-        reinterpret_cast<device const uchar*>(products[expert_idx].w1_scales) +
-        ulong(row) * blocks;
+    const uint blocks = p.cols / 32u;
+    const uint packed_cols = p.cols / 2u;
+    device const uchar* base_codes =
+        reinterpret_cast<device const uchar*>(products[expert_idx].w1_codes);
+    device const uchar* base_scales =
+        reinterpret_cast<device const uchar*>(products[expert_idx].w1_scales);
     device const float4* x4 = reinterpret_cast<device const float4*>(latent_in);
 
+    device const uint4* c0 =
+        reinterpret_cast<device const uint4*>(base_codes + ulong(row0) * packed_cols);
+    device const uchar* s0 = base_scales + ulong(row0) * blocks;
+
+    if (row0 + 1u < p.rows) {
+        device const uint4* c1 =
+            reinterpret_cast<device const uint4*>(base_codes + ulong(row0 + 1u) * packed_cols);
+        device const uchar* s1 = base_scales + ulong(row0 + 1u) * blocks;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        for (uint b = lane; b < blocks; b += 32u) {
+            m5_mxfp4_block32_dot2(c0[b], c1[b], x4 + b * 8u, s0[b], s1[b], sum0, sum1);
+        }
+        sum0 = metal::simd_sum(sum0);
+        sum1 = metal::simd_sum(sum1);
+        if (lane == 0) {
+            mid[ulong(expert_idx) * p.rows + row0] = m5_clamped_relu2(sum0, p.clamp_scale);
+            mid[ulong(expert_idx) * p.rows + row0 + 1u] = m5_clamped_relu2(sum1, p.clamp_scale);
+        }
+        return;
+    }
+
     float sum = 0.0f;
-    for (uint b = lane; b < blocks; b += 32) {
-        sum += m5_mxfp4_block32_dot(c16[b], x4 + b * 8, scales[b]);
+    for (uint b = lane; b < blocks; b += 32u) {
+        sum += m5_mxfp4_block32_dot(c0[b], x4 + b * 8u, s0[b]);
     }
     sum = metal::simd_sum(sum);
     if (lane == 0) {
-        mid[ulong(expert_idx) * p.rows + row] = m5_clamped_relu2(sum, p.clamp_scale);
+        mid[ulong(expert_idx) * p.rows + row0] = m5_clamped_relu2(sum, p.clamp_scale);
     }
 }
 
 // MXFP4 expert W2 across all k picked experts in parallel, writing weighted per-expert rows to
-// ranked_out[k][rows]. Grid: k * ceil(rows / kM5RowsPerGroup) threadgroups of 256 threads.
+// ranked_out[k][rows]. Each SIMD group computes 2 consecutive rows of the same expert.
+// Grid: k * ceil(rows / (kM5RowsPerGroup * 2)) threadgroups of 256 threads.
 kernel void mistral5_experts_w2_ranked(device const float* mid [[buffer(0)]],
                                        device const Mistral5ExpertProduct* products [[buffer(1)]],
                                        device const float* weights [[buffer(2)]],
@@ -322,30 +411,51 @@ kernel void mistral5_experts_w2_ranked(device const float* mid [[buffer(0)]],
                                        uint tg [[threadgroup_position_in_grid]],
                                        uint simdgroup [[simdgroup_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_groups = (p.rows + kM5RowsPerGroup - 1) / kM5RowsPerGroup;
+    const uint row_groups = (p.rows + kM5RowsPerGroup * 2u - 1u) / (kM5RowsPerGroup * 2u);
     const uint expert_idx = tg / row_groups;
-    const uint row = (tg % row_groups) * kM5RowsPerGroup + simdgroup;
-    if (expert_idx >= p.k || row >= p.rows) {
+    const uint row0 = ((tg % row_groups) * kM5RowsPerGroup + simdgroup) * 2u;
+    if (expert_idx >= p.k || row0 >= p.rows) {
         return;
     }
-    const uint blocks = p.cols / 32;
-    const uint packed_cols = p.cols / 2;
-    device const uint4* c16 = reinterpret_cast<device const uint4*>(
-        reinterpret_cast<device const uchar*>(products[expert_idx].w2_codes) +
-        ulong(row) * packed_cols);
-    device const uchar* scales =
-        reinterpret_cast<device const uchar*>(products[expert_idx].w2_scales) +
-        ulong(row) * blocks;
+    const uint blocks = p.cols / 32u;
+    const uint packed_cols = p.cols / 2u;
+    device const uchar* base_codes =
+        reinterpret_cast<device const uchar*>(products[expert_idx].w2_codes);
+    device const uchar* base_scales =
+        reinterpret_cast<device const uchar*>(products[expert_idx].w2_scales);
     device const float4* x4 =
         reinterpret_cast<device const float4*>(mid + ulong(expert_idx) * p.cols);
 
+    device const uint4* c0 =
+        reinterpret_cast<device const uint4*>(base_codes + ulong(row0) * packed_cols);
+    device const uchar* s0 = base_scales + ulong(row0) * blocks;
+
+    if (row0 + 1u < p.rows) {
+        device const uint4* c1 =
+            reinterpret_cast<device const uint4*>(base_codes + ulong(row0 + 1u) * packed_cols);
+        device const uchar* s1 = base_scales + ulong(row0 + 1u) * blocks;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        for (uint b = lane; b < blocks; b += 32u) {
+            m5_mxfp4_block32_dot2(c0[b], c1[b], x4 + b * 8u, s0[b], s1[b], sum0, sum1);
+        }
+        sum0 = metal::simd_sum(sum0);
+        sum1 = metal::simd_sum(sum1);
+        if (lane == 0) {
+            const float w = weights[expert_idx];
+            ranked_out[ulong(expert_idx) * p.rows + row0] = w * sum0;
+            ranked_out[ulong(expert_idx) * p.rows + row0 + 1u] = w * sum1;
+        }
+        return;
+    }
+
     float sum = 0.0f;
-    for (uint b = lane; b < blocks; b += 32) {
-        sum += m5_mxfp4_block32_dot(c16[b], x4 + b * 8, scales[b]);
+    for (uint b = lane; b < blocks; b += 32u) {
+        sum += m5_mxfp4_block32_dot(c0[b], x4 + b * 8u, s0[b]);
     }
     sum = metal::simd_sum(sum);
     if (lane == 0) {
-        ranked_out[ulong(expert_idx) * p.rows + row] = weights[expert_idx] * sum;
+        ranked_out[ulong(expert_idx) * p.rows + row0] = weights[expert_idx] * sum;
     }
 }
 

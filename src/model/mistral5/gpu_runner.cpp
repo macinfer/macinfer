@@ -107,7 +107,7 @@ consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& n
     throw "unknown compile-time kernel name";
 }
 
-constexpr std::array<std::string_view, 36> kKernelNames{{
+constexpr std::array<std::string_view, 37> kKernelNames{{
     "mistral5_accum_experts_norm_f16",
     "mistral5_add",
     "mistral5_clamped_relu2",
@@ -129,6 +129,7 @@ constexpr std::array<std::string_view, 36> kKernelNames{{
     "mistral5_matmul_bf16_f32",
     "mistral5_matmul_mxfp4",
     "mistral5_matvec_bf16",
+    "mistral5_matvec_bf16_4row",
     "mistral5_matvec_bf16_wide",
     "mistral5_rms_norm",
     "mistral5_router",
@@ -427,6 +428,9 @@ struct GpuRunner::Impl {
         if (m.rows <= kWideRows) {
             step(e, "mistral5_matvec_bf16_wide", {m.address, x, y, param(p)}, m.rows, kThreads,
                  barrier);
+        } else if (m.rows >= 1024 && (m.cols % 4) == 0) {
+            step(e, "mistral5_matvec_bf16_4row", {m.address, x, y, param(p)},
+                 groups_of(m.rows, kRowsPerGroup * 4), kThreads, barrier);
         } else {
             step(e, "mistral5_matvec_bf16", {m.address, x, y, param(p)},
                  groups_of(m.rows, kRowsPerGroup), kThreads, barrier);
@@ -558,10 +562,13 @@ struct GpuRunner::Impl {
     }
 
     void encode_gdp(Encoder* e, const GpuBlock& g, std::int64_t pos, Address x, Address out) {
-        // Project q, k, and v first, then overlap causal conv1d with gate, decay, and beta.
+        // Project all six x-dependent inputs in one wave to keep x hot in L2 cache.
         matvec(e, g.gdp_wq, x, addr(scratch[0]), false);
         matvec(e, g.gdp_wk, x, addr(scratch[1]), false);
-        matvec(e, g.gdp_wv, x, addr(scratch[2]), true);
+        matvec(e, g.gdp_wv, x, addr(scratch[2]), false);
+        matvec(e, g.gdp_wo_gate, x, addr(scratch[3]), false);
+        matvec(e, g.gdp_w_decay, x, addr(scratch[4]), false);
+        matvec(e, g.gdp_w_beta, x, addr(scratch[5]), true);
 
         const std::uint32_t state_rows = u32(config.gdp_conv_kernel - 1);
         const std::uint32_t head = static_cast<std::uint32_t>(pos % state_rows);
@@ -577,10 +584,7 @@ struct GpuRunner::Impl {
         step(e, "mistral5_conv_step",
              {addr(scratch[0]), addr(scratch[1]), addr(scratch[2]), addr(g.conv_state), g.gdp_conv,
               addr(scratch[6]), param(cp)},
-             groups_of(channels, kThreads), kThreads, false);
-        matvec(e, g.gdp_wo_gate, x, addr(scratch[3]), false);
-        matvec(e, g.gdp_w_decay, x, addr(scratch[4]), false);
-        matvec(e, g.gdp_w_beta, x, addr(scratch[5]), true);
+             groups_of(channels, kThreads), kThreads, true);
 
         const Mistral5GdpParams gp{
             .heads = u32(config.gdp_num_v_heads),
@@ -1420,7 +1424,7 @@ struct GpuRunner::Impl {
             };
             step(enc, "mistral5_experts_w1_relu2",
                  {addr(routed_latent), prod_addr, addr(expert_mid), param(w1p)},
-                 k_count * groups_of(inter, kRowsPerGroup), kThreads);
+                 k_count * groups_of(inter, kRowsPerGroup * 2), kThreads);
 
             const Mistral5ExpertW2Params w2p{
                 .rows = u32(latent),
@@ -1431,7 +1435,7 @@ struct GpuRunner::Impl {
             step(enc, "mistral5_experts_w2_ranked",
                  {addr(expert_mid), prod_addr, addr(expert_weights), addr(expert_ranked),
                   param(w2p)},
-                 k_count * groups_of(latent, kRowsPerGroup), kThreads);
+                 k_count * groups_of(latent, kRowsPerGroup * 2), kThreads);
 
             const Mistral5ExpertReduceNormParams rnp{
                 .rows = u32(latent),
@@ -1876,7 +1880,10 @@ struct GpuRunner::Impl {
 
         matmul_bf16(e, g.gdp_wq, x_f16, q_raw, m, false);
         matmul_bf16(e, g.gdp_wk, x_f16, k_raw, m, false);
-        matmul_bf16(e, g.gdp_wv, x_f16, v_raw, m, true);
+        matmul_bf16(e, g.gdp_wv, x_f16, v_raw, m, false);
+        matmul_bf16(e, g.gdp_wo_gate, x_f16, gate, m, false);
+        matmul_bf16_f32(e, g.gdp_w_decay, x_f32, decay, m, false);
+        matmul_bf16_f32(e, g.gdp_w_beta, x_f32, beta, m, true);
 
         const Mistral5ConvPassParams cp{
             .q_width = u32(config.gdp_q_dim()),
@@ -1891,10 +1898,7 @@ struct GpuRunner::Impl {
         const std::size_t channels = sz(config.gdp_conv_channels());
         step(e, "mistral5_conv_pass",
              {q_raw, k_raw, v_raw, addr(g.conv_state), g.gdp_conv, conv_out, param(cp)},
-             groups_of(channels, kThreads), kThreads, false);
-        matmul_bf16(e, g.gdp_wo_gate, x_f16, gate, m, false);
-        matmul_bf16_f32(e, g.gdp_w_decay, x_f32, decay, m, false);
-        matmul_bf16_f32(e, g.gdp_w_beta, x_f32, beta, m, true);
+             groups_of(channels, kThreads), kThreads, true);
 
         const Mistral5GdpPassParams gp{
             .heads = u32(config.gdp_num_v_heads),

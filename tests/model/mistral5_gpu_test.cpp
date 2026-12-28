@@ -359,5 +359,37 @@ TEST_F(Mistral5Gpu, CacheBonusPrefersResidentExpertsInPool) {
     EXPECT_GT((*biased)->store_stats().hits, (*exact)->store_stats().hits);
 }
 
+TEST_F(Mistral5Gpu, LongSparsePromptPassMatchesTokenByToken) {
+    const mtest::LoadedFixture small = mtest::load_fixture();
+    const auto base = small.run_i32("prompt_ids");
+    ASSERT_FALSE(base.empty());
+
+    // Build a 16-token prompt (> 2 * index_topk = 8) so both dense and multi-chunk sparse
+    // indexer/top-k/attention passes run.
+    std::vector<std::int32_t> long_prompt;
+    long_prompt.reserve(16);
+    for (std::size_t i = 0; i < 16; ++i) {
+        long_prompt.push_back(base[i % base.size()]);
+    }
+
+    auto ref_runner = GpuRunner::open(dir_.path(), {
+                                                       .metallib = MACINFER_METALLIB_PATH,
+                                                       .prompt_pass_tokens = 1,
+                                                   });
+    ASSERT_TRUE(ref_runner) << ref_runner.error().describe();
+    auto ref_out = (*ref_runner)->prompt(long_prompt);
+    ASSERT_TRUE(ref_out) << ref_out.error().describe();
+    const std::vector<float> ref_logits(ref_out->begin(), ref_out->end());
+
+    auto batched_runner = GpuRunner::open(dir_.path(), {
+                                                           .metallib = MACINFER_METALLIB_PATH,
+                                                           .prompt_pass_tokens = 8,
+                                                       });
+    ASSERT_TRUE(batched_runner) << batched_runner.error().describe();
+    auto batched_out = (*batched_runner)->prompt(long_prompt);
+    ASSERT_TRUE(batched_out) << batched_out.error().describe();
+    EXPECT_LT(mtest::max_abs_diff(*batched_out, ref_logits), 1e-2f);
+}
+
 } // namespace
 } // namespace macinfer::mistral5

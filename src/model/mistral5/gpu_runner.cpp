@@ -107,7 +107,7 @@ consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& n
     throw "unknown compile-time kernel name";
 }
 
-constexpr std::array<std::string_view, 32> kKernelNames{{
+constexpr std::array<std::string_view, 34> kKernelNames{{
     "mistral5_accum_experts_norm_f16",
     "mistral5_add",
     "mistral5_clamped_relu2",
@@ -118,11 +118,11 @@ constexpr std::array<std::string_view, 32> kKernelNames{{
     "mistral5_experts_reduce_norm",
     "mistral5_experts_w1_relu2",
     "mistral5_experts_w2_ranked",
-    "mistral5_f32_to_f16",
     "mistral5_gather_to_f16",
     "mistral5_gdp_pass",
     "mistral5_gdp_step",
     "mistral5_indexer_scores",
+    "mistral5_indexer_scores_pass",
     "mistral5_layer_norm",
     "mistral5_layer_norm_pass",
     "mistral5_matmul_bf16",
@@ -134,8 +134,10 @@ constexpr std::array<std::string_view, 32> kKernelNames{{
     "mistral5_router",
     "mistral5_sparse_mqa_attention",
     "mistral5_sparse_mqa_pass_dense",
+    "mistral5_sparse_mqa_pass_sparse",
     "mistral5_store_kv_idx",
     "mistral5_topk",
+    "mistral5_topk_pass",
     "mistral5_wide_read_norm",
     "mistral5_wide_read_norm_pass",
     "mistral5_wide_write",
@@ -610,7 +612,7 @@ struct GpuRunner::Impl {
                 matvec(e, g.idx_wk, x, addr(scratch[4]), false);
                 matvec(e, g.idx_weights_proj, x, addr(scratch[5]), true);
 
-                matvec(e, g.idx_wq_b, addr(scratch[3]), addr(scratch[6]), false);
+                matvec(e, g.idx_wq_b, addr(scratch[3]), addr(scratch[6]), true);
                 layer_norm(e, addr(scratch[4]), g.idx_k_norm_w, g.idx_k_norm_b, addr(scratch[3]),
                            idx_dim, config.indexer_norm_eps, true);
             } else {
@@ -1659,6 +1661,9 @@ struct GpuRunner::Impl {
 
         const std::size_t attn_dim = sz(c.num_heads) * sz(c.head_dim);
         const std::size_t idx_q_dim = sz(c.index_heads) * sz(c.index_head_dim);
+        const std::size_t scores_pass_bytes = prompt_scores_pass_bytes(max_m);
+        const std::size_t picked_pass_bytes =
+            align256(max_m * std::max<std::size_t>(sz(c.index_topk), 1) * sizeof(std::int32_t));
         const std::size_t mqa_bytes =
             align256(max_m * attn_dim * sizeof(float)) +
             align256(max_m * sz(c.head_dim) * sizeof(float)) +
@@ -1668,8 +1673,8 @@ struct GpuRunner::Impl {
             align256(max_m * hidden * sizeof(std::uint16_t)) +
             align256(max_m * std::max<std::size_t>(idx_q_dim, 1) * sizeof(float)) +
             align256(max_m * std::max<std::size_t>(sz(c.index_heads), 1) * sizeof(float)) +
-            align256(max_m * attn_dim * sizeof(std::uint16_t)) +
-            align256(std::max<std::size_t>(attn_dim, 1) * sizeof(float));
+            align256(max_m * attn_dim * sizeof(std::uint16_t)) + scores_pass_bytes +
+            picked_pass_bytes;
 
         const std::size_t max_ffn_inter =
             std::max<std::size_t>({sz(c.intermediate_size), sz(c.shared_intermediate_size()), 1});
@@ -1856,6 +1861,17 @@ struct GpuRunner::Impl {
         matmul_bf16(e, g.gdp_wo, gdp_out_f16, out_f32, m, true);
     }
 
+    static constexpr std::size_t kMaxScorePassBytes = std::size_t{32} << 20;
+
+    std::size_t prompt_scores_pass_bytes(std::size_t max_m) const {
+        const std::size_t max_stride =
+            (static_cast<std::size_t>(options.max_context) + 63) / 64 * 64;
+        const std::size_t one_row = align256(std::max<std::size_t>(max_stride, 1) * sizeof(float));
+        const std::size_t full =
+            align256(max_m * std::max<std::size_t>(max_stride, 1) * sizeof(float));
+        return std::max(one_row, std::min(kMaxScorePassBytes, full));
+    }
+
     void encode_pass_sparse_mqa(Encoder* e, const GpuBlock& g, bool has_indexer,
                                 std::int64_t start_pos, Address x_f32, Address x_f16,
                                 Address phase_base, Address out_f32, std::size_t m) {
@@ -1873,6 +1889,7 @@ struct GpuRunner::Impl {
             dense_m = pos0 >= topk ? 0 : std::min<std::size_t>(m, topk - pos0);
         }
         const std::size_t sparse_m = m - dense_m;
+        const std::size_t scores_pass_bytes = prompt_scores_pass_bytes(m);
 
         Address cur_off = phase_base;
         const auto slice = [&](std::size_t bytes) {
@@ -1889,7 +1906,9 @@ struct GpuRunner::Impl {
         const Address idx_q = slice(m * std::max<std::size_t>(idx_q_dim, 1) * sizeof(float));
         const Address idx_w = slice(m * std::max<std::size_t>(idx_heads, 1) * sizeof(float));
         const Address mqa_out_f16 = slice(m * attn_dim * sizeof(std::uint16_t));
-        const Address mqa_one_f32 = slice(std::max<std::size_t>(attn_dim, 1) * sizeof(float));
+        const Address scores_pass = slice(scores_pass_bytes);
+        const Address picked_pass =
+            slice(m * std::max<std::size_t>(topk, 1) * sizeof(std::int32_t));
 
         matmul_bf16(e, g.attn_wq, x_f16, mqa_q, m, false);
         matmul_bf16(e, g.attn_wk, x_f16, mqa_k, m, false);
@@ -1958,45 +1977,58 @@ struct GpuRunner::Impl {
                     kThreads, sparse_m == 0);
         }
 
-        for (std::size_t s = 0; s < sparse_m; ++s) {
-            const std::size_t t = dense_m + s;
-            const std::size_t positions = pos0 + t + 1;
+        if (sparse_m > 0) {
+            const std::size_t max_pos = pos0 + m;
+            const std::size_t scores_stride = (max_pos + 63) / 64 * 64;
+            const std::size_t max_step = std::clamp<std::size_t>(
+                scores_pass_bytes / (scores_stride * sizeof(float)), 1, sparse_m);
 
-            const Mistral5IndexScoreParams ip{
-                .positions = u32(positions),
-                .index_heads = u32(idx_heads),
-                .index_dim = u32(idx_dim),
-                .pad = 0,
-            };
-            step(e, "mistral5_indexer_scores",
-                 {idx_q + s * idx_q_dim * sizeof(float), idx_w + s * idx_heads * sizeof(float),
-                  addr(g.idx_k_cache), addr(shared_scores), param(ip)},
-                 groups_of(positions, kThreads / 32), kThreads, true);
+            for (std::size_t s0 = 0; s0 < sparse_m; s0 += max_step) {
+                const std::size_t step_m = std::min(max_step, sparse_m - s0);
+                const std::size_t t0 = dense_m + s0;
+                const std::size_t step_start_pos = pos0 + t0;
+                const std::size_t step_max_pos = step_start_pos + step_m;
 
-            const Mistral5TopkParams tp{
-                .positions = u32(positions),
-                .topk = u32(topk),
-            };
-            step(e, "mistral5_topk", {addr(shared_scores), addr(shared_positions), param(tp)}, 1,
-                 MACINFER_MISTRAL5_TOPK_THREADS, true);
+                const Mistral5IndexScorePassParams ip{
+                    .start_pos = u32(step_start_pos),
+                    .max_positions = u32(step_max_pos),
+                    .tokens = u32(step_m),
+                    .scores_stride = u32(scores_stride),
+                    .index_heads = u32(idx_heads),
+                    .index_dim = u32(idx_dim),
+                };
+                const MTL::Size score_grid =
+                    MTL::Size::Make(groups_of(step_max_pos, kThreads / 32), step_m, 1);
+                step_2d(e, "mistral5_indexer_scores_pass",
+                        {idx_q + s0 * idx_q_dim * sizeof(float),
+                         idx_w + s0 * idx_heads * sizeof(float), addr(g.idx_k_cache), scores_pass,
+                         param(ip)},
+                        score_grid, kThreads, true);
 
-            const Mistral5AttnParams ap{
-                .heads = u32(config.num_heads),
-                .head_dim = u32(head_dim),
-                .count = u32(topk),
-                .scale = attn_scale,
-                .use_picked = 1u,
-                .pad = 0,
-            };
-            step(e, "mistral5_sparse_mqa_attention",
-                 {mqa_q + t * attn_dim * sizeof(float), addr(g.k_cache), addr(g.v_cache),
-                  addr(shared_positions), mqa_one_f32, param(ap)},
-                 sz(config.num_heads), kThreads, true);
+                const Mistral5TopkPassParams tp{
+                    .start_pos = u32(step_start_pos),
+                    .tokens = u32(step_m),
+                    .scores_stride = u32(scores_stride),
+                    .topk = u32(topk),
+                };
+                step(e, "mistral5_topk_pass", {scores_pass, picked_pass, param(tp)}, step_m,
+                     MACINFER_MISTRAL5_TOPK_THREADS, true);
 
-            const Mistral5ConvertParams cvp{.count = u32(attn_dim), .pad = 0};
-            step(e, "mistral5_f32_to_f16",
-                 {mqa_one_f32, mqa_out_f16 + t * attn_dim * sizeof(std::uint16_t), param(cvp)},
-                 groups_of(attn_dim, kThreads), kThreads, true);
+                const Mistral5AttnSparsePassParams ap{
+                    .heads = u32(config.num_heads),
+                    .head_dim = u32(head_dim),
+                    .tokens = u32(step_m),
+                    .topk = u32(topk),
+                    .scale = attn_scale,
+                    .pad = 0,
+                };
+                const MTL::Size attn_grid = MTL::Size::Make(sz(config.num_heads), step_m, 1);
+                step_2d(e, "mistral5_sparse_mqa_pass_sparse",
+                        {mqa_q + t0 * attn_dim * sizeof(float), addr(g.k_cache), addr(g.v_cache),
+                         picked_pass, mqa_out_f16 + t0 * attn_dim * sizeof(std::uint16_t),
+                         param(ap)},
+                        attn_grid, kThreads, true);
+            }
         }
 
         matmul_bf16(e, g.attn_wo, mqa_out_f16, out_f32, m, true);

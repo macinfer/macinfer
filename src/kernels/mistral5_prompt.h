@@ -613,6 +613,205 @@ kernel void mistral5_sparse_mqa_pass_dense(device const float* q [[buffer(0)]],
     }
 }
 
+// Batched DSA lightning indexer scores across p.tokens sparse prompt tokens.
+// Grid: (groups_of(max_positions, 8), tokens) threadgroups of 256 threads.
+kernel void mistral5_indexer_scores_pass(device const float* idx_q [[buffer(0)]],
+                                         device const float* idx_w [[buffer(1)]],
+                                         device const ushort* idx_k_cache [[buffer(2)]],
+                                         device float* scores [[buffer(3)]],
+                                         constant Mistral5IndexScorePassParams& p [[buffer(4)]],
+                                         uint2 tg [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint s = tg.y;
+    if (s >= p.tokens) {
+        return;
+    }
+    constexpr uint kMaxHeads = 64;
+    constexpr uint kMaxQ = 1024;
+    threadgroup float w_sh[kMaxHeads];
+    threadgroup float q_sh[kMaxQ];
+
+    const float w_scale = (1.0f / metal::precise::sqrt(float(p.index_dim))) *
+                          (1.0f / metal::precise::sqrt(float(p.index_heads)));
+    const uint q_total = p.index_heads * p.index_dim;
+    const bool shared_w = p.index_heads <= kMaxHeads;
+    const bool shared_q = q_total <= kMaxQ;
+
+    device const float* q_tok = idx_q + ulong(s) * q_total;
+    device const float* w_tok = idx_w + ulong(s) * p.index_heads;
+
+    if (shared_w) {
+        for (uint h = tid; h < p.index_heads; h += kM5Threads) {
+            w_sh[h] = w_tok[h] * w_scale;
+        }
+    }
+    if (shared_q) {
+        for (uint i = tid; i < q_total; i += kM5Threads) {
+            q_sh[i] = q_tok[i];
+        }
+    }
+    if (shared_w || shared_q) {
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+
+    const uint pos = tg.x * kM5SimdGroups + simdgroup;
+    const uint positions_s = p.start_pos + s + 1;
+    if (pos >= positions_s || pos >= p.max_positions) {
+        return;
+    }
+
+    device const ushort* key = idx_k_cache + ulong(pos) * p.index_dim;
+    device const metal::packed_ushort4* key4 =
+        reinterpret_cast<device const metal::packed_ushort4*>(key);
+    const uint vecs = p.index_dim / 4;
+    float total = 0.0f;
+
+    for (uint h = 0; h < p.index_heads; ++h) {
+        float dot = 0.0f;
+        if (shared_q && (p.index_dim & 3u) == 0) {
+            threadgroup const float4* q4 =
+                reinterpret_cast<threadgroup const float4*>(q_sh + h * p.index_dim);
+            for (uint i = lane; i < vecs; i += 32) {
+                dot += metal::dot(q4[i], m5_bf16x4(ushort4(key4[i])));
+            }
+        } else {
+            device const float* q = q_tok + h * p.index_dim;
+            for (uint i = lane; i < vecs; i += 32) {
+                const float4 qv(q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3]);
+                dot += metal::dot(qv, m5_bf16x4(ushort4(key4[i])));
+            }
+            for (uint d = vecs * 4 + lane; d < p.index_dim; d += 32) {
+                dot += q[d] * m5_bf16(key[d]);
+            }
+        }
+        const float relu = metal::max(metal::simd_sum(dot), 0.0f);
+        const float hw = shared_w ? w_sh[h] : (w_tok[h] * w_scale);
+        total += hw * relu;
+    }
+    if (lane == 0) {
+        scores[ulong(s) * p.scores_stride + pos] = total;
+    }
+}
+
+// Batched top-k radix selection across p.tokens sparse prompt tokens.
+// Grid: p.tokens threadgroups of 1024 threads.
+kernel void mistral5_topk_pass(device const float* scores [[buffer(0)]],
+                               device int* picked [[buffer(1)]],
+                               constant Mistral5TopkPassParams& p [[buffer(2)]],
+                               uint s [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint simdgroup [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    if (s >= p.tokens) {
+        return;
+    }
+    threadgroup metal::atomic_uint hist[256];
+    threadgroup uint sums[65];
+    threadgroup uint chosen_bucket;
+    threadgroup uint chosen_above;
+    device const float* row_scores = scores + ulong(s) * p.scores_stride;
+    device int* row_picked = picked + ulong(s) * p.topk;
+    m5_topk_select_row(row_scores, row_picked, p.start_pos + s + 1, p.topk, hist, sums,
+                       chosen_bucket, chosen_above, tid, simdgroup, lane);
+}
+
+// Batched sparse NoPE MQA attention over picked_pass[tok][0..topk-1], writing half directly for
+// attn_wo. Grid: (heads, tokens) threadgroups of 256 threads.
+kernel void mistral5_sparse_mqa_pass_sparse(device const float* q [[buffer(0)]],
+                                            device const ushort* k_cache [[buffer(1)]],
+                                            device const ushort* v_cache [[buffer(2)]],
+                                            device const int* picked [[buffer(3)]],
+                                            device half* out_f16 [[buffer(4)]],
+                                            constant Mistral5AttnSparsePassParams& p [[buffer(5)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = group.x;
+    const uint tok = group.y;
+    if (head >= p.heads || tok >= p.tokens) {
+        return;
+    }
+    constexpr uint kMaxDim = MACINFER_MISTRAL5_MAX_HEAD_DIM;
+    threadgroup float sg_max[kM5SimdGroups];
+    threadgroup float sg_denom[kM5SimdGroups];
+    threadgroup float sg_acc[kM5SimdGroups * kMaxDim];
+
+    const ulong head_offset = (ulong(tok) * p.heads + head) * p.head_dim;
+    device const float* qh = q + head_offset;
+    device const int* row_picked = picked + ulong(tok) * p.topk;
+    const uint base0 = lane * 4;
+    const uint base1 = (32 + lane) * 4;
+    const float4 q0 = m5_load_f32_vec4(qh, base0, p.head_dim);
+    const float4 q1 = m5_load_f32_vec4(qh, base1, p.head_dim);
+
+    float max_s = -FLT_MAX;
+    float denom = 0.0f;
+    float4 acc0(0.0f);
+    float4 acc1(0.0f);
+
+    for (uint idx = simdgroup; idx < p.topk; idx += kM5SimdGroups) {
+        const uint pos = uint(row_picked[idx]);
+        device const ushort* kh = k_cache + ulong(pos) * p.head_dim;
+        device const ushort* vh = v_cache + ulong(pos) * p.head_dim;
+
+        const float4 k0 = m5_load_bf16_vec4(kh, base0, p.head_dim);
+        const float4 k1 = m5_load_bf16_vec4(kh, base1, p.head_dim);
+        const float score = metal::simd_sum(metal::dot(q0, k0) + metal::dot(q1, k1)) * p.scale;
+
+        const float new_max = metal::max(max_s, score);
+        const float old_scale = max_s == -FLT_MAX ? 0.0f : metal::precise::exp(max_s - new_max);
+        const float w = metal::precise::exp(score - new_max);
+        denom = denom * old_scale + w;
+
+        const float4 v0 = m5_load_bf16_vec4(vh, base0, p.head_dim);
+        const float4 v1 = m5_load_bf16_vec4(vh, base1, p.head_dim);
+        acc0 = acc0 * old_scale + w * v0;
+        acc1 = acc1 * old_scale + w * v1;
+        max_s = new_max;
+    }
+
+    if (lane == 0) {
+        sg_max[simdgroup] = max_s;
+        sg_denom[simdgroup] = denom;
+    }
+    threadgroup float* my_acc = sg_acc + simdgroup * kMaxDim;
+    const float a0[4] = {acc0.x, acc0.y, acc0.z, acc0.w};
+    const float a1[4] = {acc1.x, acc1.y, acc1.z, acc1.w};
+    for (uint m = 0; m < 4; ++m) {
+        if (base0 + m < p.head_dim) {
+            my_acc[base0 + m] = a0[m];
+        }
+        if (base1 + m < p.head_dim) {
+            my_acc[base1 + m] = a1[m];
+        }
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    if (tid < p.head_dim) {
+        float global_max = -FLT_MAX;
+        for (uint g = 0; g < kM5SimdGroups; ++g) {
+            if (sg_denom[g] > 0.0f) {
+                global_max = metal::max(global_max, sg_max[g]);
+            }
+        }
+        float total_denom = 0.0f;
+        float total_acc = 0.0f;
+        if (global_max > -FLT_MAX) {
+            for (uint g = 0; g < kM5SimdGroups; ++g) {
+                if (sg_denom[g] > 0.0f) {
+                    const float s = metal::precise::exp(sg_max[g] - global_max);
+                    total_denom += sg_denom[g] * s;
+                    total_acc += sg_acc[g * kMaxDim + tid] * s;
+                }
+            }
+        }
+        out_f16[head_offset + tid] = half(total_denom > 0.0f ? (total_acc / total_denom) : 0.0f);
+    }
+}
+
 // Gathers routed_latent[gather_tok[row], :] into half precision for grouped MXFP4 expert matmul2d.
 kernel void mistral5_gather_to_f16(device const float* src [[buffer(0)]],
                                    device const int* gather_tok [[buffer(1)]],

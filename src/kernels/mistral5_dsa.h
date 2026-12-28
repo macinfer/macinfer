@@ -130,20 +130,16 @@ inline uint m5_scan_1024(uint value, threadgroup uint* sums, uint simdgroup, uin
 
 // Selects the top min(positions, topk) indices using a 4-pass 8-bit radix histogram select over
 // order-preserving signed float keys with deterministic lower-index tie-breaking.
-kernel void mistral5_topk(device const float* scores [[buffer(0)]],
-                          device int* picked [[buffer(1)]],
-                          constant Mistral5TopkParams& p [[buffer(2)]],
-                          uint tid [[thread_index_in_threadgroup]],
-                          uint simdgroup [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
+// Emits picked in strictly ascending position order so downstream KV gathers stride forward.
+inline void m5_topk_select_row(device const float* scores, device int* picked, uint positions,
+                               uint topk, threadgroup metal::atomic_uint* hist,
+                               threadgroup uint* sums, threadgroup uint& chosen_bucket,
+                               threadgroup uint& chosen_above, uint tid, uint simdgroup,
+                               uint lane) {
     constexpr uint kThreads = MACINFER_MISTRAL5_TOPK_THREADS;
-    threadgroup metal::atomic_uint hist[256];
-    threadgroup uint sums[65];
-    threadgroup uint chosen_bucket;
-    threadgroup uint chosen_above;
 
-    if (p.positions <= p.topk) {
-        for (uint j = tid; j < p.positions; j += kThreads) {
+    if (positions <= topk) {
+        for (uint j = tid; j < positions; j += kThreads) {
             picked[j] = int(j);
         }
         return;
@@ -151,14 +147,14 @@ kernel void mistral5_topk(device const float* scores [[buffer(0)]],
 
     uint prefix = 0;
     uint mask = 0;
-    uint k_rem = p.topk;
+    uint k_rem = topk;
     for (int shift = 24; shift >= 0; shift -= 8) {
         if (tid < 256) {
             metal::atomic_store_explicit(&hist[tid], 0u, metal::memory_order_relaxed);
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        for (uint j = tid; j < p.positions; j += kThreads) {
+        for (uint j = tid; j < positions; j += kThreads) {
             const uint key = m5_float_order_key(scores[j]);
             if ((key & mask) == prefix) {
                 const uint bucket = (key >> uint(shift)) & 0xFFu;
@@ -190,9 +186,9 @@ kernel void mistral5_topk(device const float* scores [[buffer(0)]],
     }
     const uint threshold = prefix;
 
-    const uint run = (p.positions + kThreads - 1) / kThreads;
-    const uint begin = metal::min(tid * run, p.positions);
-    const uint end = metal::min(begin + run, p.positions);
+    const uint run = (positions + kThreads - 1) / kThreads;
+    const uint begin = metal::min(tid * run, positions);
+    const uint end = metal::min(begin + run, positions);
     uint above = 0;
     uint equal = 0;
     for (uint j = begin; j < end; ++j) {
@@ -202,25 +198,44 @@ kernel void mistral5_topk(device const float* scores [[buffer(0)]],
     }
     uint above_total = 0;
     uint equal_total = 0;
-    uint above_at = m5_scan_1024(above, sums, simdgroup, lane, above_total);
-    uint equal_at = m5_scan_1024(equal, sums, simdgroup, lane, equal_total);
-    const uint equal_room = p.topk - above_total;
+    (void)m5_scan_1024(above, sums, simdgroup, lane, above_total);
+    const uint equal_base = m5_scan_1024(equal, sums, simdgroup, lane, equal_total);
+    const uint equal_room = topk - above_total;
 
+    const uint my_equal_taken =
+        equal_base < equal_room ? metal::min(equal, equal_room - equal_base) : 0u;
+    const uint my_taken = above + my_equal_taken;
+    uint taken_total = 0;
+    uint out_at = m5_scan_1024(my_taken, sums, simdgroup, lane, taken_total);
+
+    uint eq_rank = equal_base;
     for (uint j = begin; j < end; ++j) {
         const uint key = m5_float_order_key(scores[j]);
-        uint slot = ~0u;
+        bool take = false;
         if (key > threshold) {
-            slot = above_at++;
+            take = true;
         } else if (key == threshold) {
-            if (equal_at < equal_room) {
-                slot = above_total + equal_at;
-            }
-            ++equal_at;
+            take = eq_rank < equal_room;
+            ++eq_rank;
         }
-        if (slot != ~0u) {
-            picked[slot] = int(j);
+        if (take) {
+            picked[out_at++] = int(j);
         }
     }
+}
+
+kernel void mistral5_topk(device const float* scores [[buffer(0)]],
+                          device int* picked [[buffer(1)]],
+                          constant Mistral5TopkParams& p [[buffer(2)]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint simdgroup [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup metal::atomic_uint hist[256];
+    threadgroup uint sums[65];
+    threadgroup uint chosen_bucket;
+    threadgroup uint chosen_above;
+    m5_topk_select_row(scores, picked, p.positions, p.topk, hist, sums, chosen_bucket,
+                       chosen_above, tid, simdgroup, lane);
 }
 
 inline float4 m5_load_bf16_vec4(device const ushort* ptr, uint base, uint limit) {

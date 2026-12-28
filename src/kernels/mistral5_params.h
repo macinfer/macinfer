@@ -231,6 +231,31 @@ struct Mistral5MqaPassParams {
     MACINFER_M5_U32 pad;
 };
 
+struct Mistral5IndexScorePassParams {
+    MACINFER_M5_U32 start_pos;
+    MACINFER_M5_U32 max_positions;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 scores_stride;
+    MACINFER_M5_U32 index_heads;
+    MACINFER_M5_U32 index_dim;
+};
+
+struct Mistral5TopkPassParams {
+    MACINFER_M5_U32 start_pos;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 scores_stride;
+    MACINFER_M5_U32 topk;
+};
+
+struct Mistral5AttnSparsePassParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 head_dim;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 topk;
+    float scale;
+    MACINFER_M5_U32 pad;
+};
+
 struct Mistral5GatherParams {
     MACINFER_M5_U32 cols;
     MACINFER_M5_U32 count;

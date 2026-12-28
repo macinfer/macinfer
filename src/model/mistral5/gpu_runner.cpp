@@ -182,6 +182,7 @@ struct GpuBlock {
     Address shortcut_pre_norm = 0;
     GpuMatrix router;
     Address router_bias = 0;
+    std::vector<float> router_bias_cpu;
     GpuMatrix down_proj;
     Address latent_norm = 0;
     GpuMatrix up_proj;
@@ -206,6 +207,8 @@ struct PromptWorkspace {
     Address shared_y = 0;
     Address routed_latent = 0;
     Address router_logits = 0;
+    float* guess_logits_cpu = nullptr;
+    Address guess_logits = 0;
     std::int32_t* picked_cpu = nullptr;
     Address picked = 0;
     Address weights = 0;
@@ -1077,6 +1080,7 @@ struct GpuRunner::Impl {
                 put_f32(g.shortcut_pre_norm, w.moe.shortcut_pre_norm);
                 put_bf16(g.router, w.moe.router);
                 put_f32(g.router_bias, w.moe.router_bias);
+                g.router_bias_cpu.assign(w.moe.router_bias.begin(), w.moe.router_bias.end());
                 put_bf16(g.down_proj, w.moe.down_proj);
                 put_f32(g.latent_norm, w.moe.latent_norm);
                 put_bf16(g.up_proj, w.moe.up_proj);
@@ -1687,6 +1691,7 @@ struct GpuRunner::Impl {
         const std::size_t o_shared = take(max_m * hidden * sizeof(float));
         const std::size_t o_rlat = take(max_m * latent * sizeof(float));
         const std::size_t o_rlog = take(max_m * num_exp * sizeof(float));
+        const std::size_t o_glog = take(max_m * num_exp * sizeof(float));
         const std::size_t o_pick = take(max_m * topk * sizeof(std::int32_t));
         const std::size_t o_w = take(max_m * topk * sizeof(float));
         const std::size_t o_gtok = take(max_m * topk * sizeof(std::int32_t));
@@ -1747,6 +1752,7 @@ struct GpuRunner::Impl {
         ws.shared_y = o_shared;
         ws.routed_latent = o_rlat;
         ws.router_logits = o_rlog;
+        ws.guess_logits = o_glog;
         ws.picked = o_pick;
         ws.weights = o_w;
         ws.gather_tok = o_gtok;
@@ -1763,6 +1769,8 @@ struct GpuRunner::Impl {
         ws.cpu_base = cpu;
         ws.gpu_base = gpu;
         ws.embed_rows_cpu = cpu + static_cast<std::size_t>(ws.embed_rows);
+        ws.guess_logits_cpu =
+            reinterpret_cast<float*>(cpu + static_cast<std::size_t>(ws.guess_logits));
         ws.picked_cpu = ptr_i32(ws.picked);
         ws.gather_tok_cpu = ptr_i32(ws.gather_tok);
         ws.tok_slot_cpu = ptr_i32(ws.tok_slot);
@@ -1778,6 +1786,7 @@ struct GpuRunner::Impl {
         ws.shared_y = rel(ws.shared_y);
         ws.routed_latent = rel(ws.routed_latent);
         ws.router_logits = rel(ws.router_logits);
+        ws.guess_logits = rel(ws.guess_logits);
         ws.picked = rel(ws.picked);
         ws.weights = rel(ws.weights);
         ws.gather_tok = rel(ws.gather_tok);
@@ -2078,6 +2087,71 @@ struct GpuRunner::Impl {
         matmul_bf16(e, g.attn_wo, mqa_out_f16, out_f32, m, true);
     }
 
+    void pass_prefetch(int next_moe_block, std::size_t m, const float* guess_logits_cpu,
+                       std::size_t max_likely) {
+        const GpuBlock& ng = blocks[sz(next_moe_block)];
+        if (ng.expert_layer_idx < 0 || !store || max_likely == 0) {
+            return;
+        }
+        const std::size_t num_exp = sz(config.num_experts);
+        const bool has_bias = ng.router_bias_cpu.size() == num_exp;
+        const bool logit_space = config.router_bias_space == RouterBiasSpace::Logit;
+        const auto score_of = [&](float l, std::size_t e) {
+            float s = logit_space ? l : (1.0f / (1.0f + std::exp(-l)));
+            if (has_bias) {
+                s += ng.router_bias_cpu[e];
+            }
+            return s;
+        };
+
+        std::vector<std::uint32_t> hits(num_exp, 0u);
+        for (std::size_t t = 0; t < m; ++t) {
+            const float* row = guess_logits_cpu + t * num_exp;
+            int best0 = -1;
+            int best1 = -1;
+            float val0 = -std::numeric_limits<float>::infinity();
+            float val1 = -std::numeric_limits<float>::infinity();
+            for (std::size_t e = 0; e < num_exp; ++e) {
+                const float v = score_of(row[e], e);
+                if (v > val0) {
+                    val1 = val0;
+                    best1 = best0;
+                    val0 = v;
+                    best0 = static_cast<int>(e);
+                } else if (v > val1) {
+                    val1 = v;
+                    best1 = static_cast<int>(e);
+                }
+            }
+            if (best0 >= 0) {
+                hits[static_cast<std::size_t>(best0)] += 1u;
+            }
+            if (best1 >= 0) {
+                hits[static_cast<std::size_t>(best1)] += 1u;
+            }
+        }
+
+        std::vector<int> ids;
+        ids.reserve(num_exp);
+        for (std::size_t e = 0; e < num_exp; ++e) {
+            if (hits[e] > 0) {
+                ids.push_back(static_cast<int>(e));
+            }
+        }
+        if (ids.empty()) {
+            return;
+        }
+        const std::size_t take = std::min(ids.size(), max_likely);
+        std::partial_sort(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(take), ids.end(),
+                          [&](int a, int b) {
+                              const std::uint32_t ha = hits[static_cast<std::size_t>(a)];
+                              const std::uint32_t hb = hits[static_cast<std::size_t>(b)];
+                              return ha != hb ? ha > hb : a < b;
+                          });
+        ids.resize(take);
+        store->prefetch(ng.expert_layer_idx, ids, queue->completed_value());
+    }
+
     Result<std::span<const float>> run_prompt_pass(std::span<const std::int32_t> chunk,
                                                    PromptWorkspace& ws, bool compute_logits) {
         const std::size_t m = chunk.size();
@@ -2125,6 +2199,7 @@ struct GpuRunner::Impl {
 
         auto sample_start = wall_start;
         bool seen_moe_block = false;
+        std::size_t moe_pos = 0;
         for (int b = 0; b < config.num_blocks; ++b) {
             const BlockSpec& spec = config.blocks[sz(b)];
             const GpuBlock& g = blocks[sz(b)];
@@ -2194,6 +2269,17 @@ struct GpuRunner::Impl {
             // Shared expert runs in the same command buffer before we wait on the router picks.
             encode_pass_dense_ffn(enc, g.shared_w1, g.shared_w2, ws.normed_f16, ws.phase_base,
                                   ws.shared_y, m, false);
+
+            const int next_moe = (moe_pos + 1 < moe_blocks.size()) ? moe_blocks[moe_pos + 1] : -1;
+            ++moe_pos;
+            if (use_prefetch && next_moe >= 0) {
+                // ws.shortcut_f32 was already consumed by this block's router at block start.
+                const GpuBlock& ng = blocks[sz(next_moe)];
+                encode_pass_wide_read_norm(enc, cur_ws, ng.shortcut_read_logit,
+                                           ng.shortcut_pre_norm, ws.shortcut_f32, ws.shortcut_f16,
+                                           m, /*write_f32=*/true, /*write_f16=*/false, true);
+                matmul_bf16_f32(enc, ng.router, ws.shortcut_f32, ws.guess_logits, m, false);
+            }
 
             const std::uint64_t router_val = queue->submit(*list);
             allowed_submits.emplace_back(router_val, metal::host_time_seconds());
@@ -2284,8 +2370,11 @@ struct GpuRunner::Impl {
                                               ? half_pool
                                               : std::min(half_pool, streaming_batch);
 
-            for (std::size_t u0 = 0; u0 < unique_experts.size(); u0 += max_batch) {
+            std::uint64_t last_sub_val = 0;
+            for (std::size_t u0 = 0, chunk_idx = 0; u0 < unique_experts.size();
+                 u0 += max_batch, ++chunk_idx) {
                 const std::size_t u1 = std::min(unique_experts.size(), u0 + max_batch);
+                const bool is_last = (u1 == unique_experts.size());
                 const auto sub_experts = std::span<const int>(unique_experts).subspan(u0, u1 - u0);
                 const std::uint64_t next_submit = queue->last_submitted_value() + 1;
                 experts::AcquireInfo acq_info;
@@ -2296,18 +2385,13 @@ struct GpuRunner::Impl {
                 if (!acquisition) {
                     return forward_error(acquisition);
                 }
-                while (!acquisition->done()) {
-                    double waited = 0;
-                    if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
-                        return forward_error(ready);
-                    }
-                    profile.expert_wait_seconds += waited;
-                }
-                profile.expert_hits += static_cast<std::uint64_t>(acq_info.hits);
-                profile.expert_misses += static_cast<std::uint64_t>(acq_info.misses);
 
+                cur_params = &*arenas[chunk_idx % 2];
+                cur_params->reset();
                 list = queue->begin("mistral5 prompt experts");
                 if (!list) {
+                    while (!acquisition->done() && store->wait_any(*acquisition)) {
+                    }
                     return forward_error(list);
                 }
                 enc = list->compute();
@@ -2356,43 +2440,82 @@ struct GpuRunner::Impl {
                 }
                 metal::barrier(enc);
 
-                if (u1 < unique_experts.size()) {
-                    const std::uint64_t sub_val = queue->submit(*list);
-                    allowed_submits.emplace_back(sub_val, metal::host_time_seconds());
-                    profile.submits += 1;
-                    if (use_prefetch) {
-                        const std::size_t u2 = std::min(unique_experts.size(), u1 + max_batch);
-                        const auto next_sub =
-                            std::span<const int>(unique_experts).subspan(u1, u2 - u1);
-                        store->prefetch(g.expert_layer_idx, next_sub, queue->completed_value());
+                if (is_last) {
+                    const Mistral5AccumExpertsParams ap{
+                        .cols = u32(latent),
+                        .tokens = u32(m),
+                        .topk = u32(topk),
+                        .eps = config.rms_norm_eps,
+                    };
+                    step(enc, "mistral5_accum_experts_norm_f16",
+                         {gather_y, ws.tok_slot, ws.weights, g.latent_norm, latent_f16, accum_tmp,
+                          param(ap)},
+                         m, kThreads, true);
+
+                    matmul_bf16(enc, g.up_proj, latent_f16, ws.block_out, m, true);
+                    encode_pass_wide_write(enc, cur_ws, ws.block_out, ws.shared_y, g.ffn_conn,
+                                           next_ws, m, true, false);
+                }
+
+                const std::uint64_t gate_at = ++gate_value;
+                const std::uint64_t sub_val = queue->submit_gated(*list, gate_event.get(), gate_at);
+                profile.submits += 1;
+                const auto fail_open = [&](Error error) -> Result<std::span<const float>> {
+                    gate_event->setSignaledValue(gate_at);
+                    (void)queue->wait(sub_val, kWaitTimeout);
+                    return std::unexpected(std::move(error));
+                };
+
+                if (use_prefetch && !is_last) {
+                    const std::size_t u2 = std::min(unique_experts.size(), u1 + max_batch);
+                    const auto next_sub = std::span<const int>(unique_experts).subspan(u1, u2 - u1);
+                    store->prefetch(g.expert_layer_idx, next_sub, queue->completed_value());
+                }
+
+                while (!acquisition->done()) {
+                    double waited = 0;
+                    if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
+                        return fail_open(ready.error());
                     }
+                    profile.expert_wait_seconds += waited;
+                }
+                profile.expert_hits += static_cast<std::uint64_t>(acq_info.hits);
+                profile.expert_misses += static_cast<std::uint64_t>(acq_info.misses);
+
+                if (last_sub_val != 0) {
                     const auto sw = std::chrono::steady_clock::now();
-                    if (!queue->wait(sub_val, kWaitTimeout)) {
-                        return fail(ErrorCode::Timeout, "GPU timed out at prompt MoE sub-batch");
+                    if (!queue->wait(last_sub_val, kWaitTimeout)) {
+                        return fail_open(
+                            Error{ErrorCode::Timeout, "GPU timed out at prompt MoE sub-batch"});
                     }
                     profile.gpu_wait_seconds +=
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - sw)
                             .count();
-                    reset_arena0_if_idle();
                 }
+
+                gate_event->setSignaledValue(gate_at);
+                allowed_submits.emplace_back(sub_val, metal::host_time_seconds());
+                last_sub_val = sub_val;
             }
 
-            const Mistral5AccumExpertsParams ap{
-                .cols = u32(latent),
-                .tokens = u32(m),
-                .topk = u32(topk),
-                .eps = config.rms_norm_eps,
-            };
-            step(enc, "mistral5_accum_experts_norm_f16",
-                 {gather_y, ws.tok_slot, ws.weights, g.latent_norm, latent_f16, accum_tmp,
-                  param(ap)},
-                 m, kThreads, true);
-
-            matmul_bf16(enc, g.up_proj, latent_f16, ws.block_out, m, true);
-            const bool more_work = (b + 1 < config.num_blocks) || compute_logits;
-            encode_pass_wide_write(enc, cur_ws, ws.block_out, ws.shared_y, g.ffn_conn, next_ws, m,
-                                   true, more_work);
+            if (use_prefetch && next_moe >= 0) {
+                pass_prefetch(next_moe, m, ws.guess_logits_cpu, streaming_batch);
+            }
+            if (last_sub_val != 0) {
+                const auto sw = std::chrono::steady_clock::now();
+                if (!queue->wait(last_sub_val, kWaitTimeout)) {
+                    return fail(ErrorCode::Timeout, "GPU timed out at prompt MoE final sub-batch");
+                }
+                profile.gpu_wait_seconds +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - sw).count();
+            }
             std::swap(cur_ws, next_ws);
+            reset_arena0_if_idle();
+            list = queue->begin("mistral5 prompt pass");
+            if (!list) {
+                return forward_error(list);
+            }
+            enc = list->compute();
         }
 
         if (compute_logits) {

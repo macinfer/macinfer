@@ -778,6 +778,7 @@ struct GpuRunner::Impl {
              groups_of(g.shared_w1.rows, kThreads), kThreads, false);
 
         const bool use_bonus = options.cache_bonus > 0.0f && store != nullptr;
+        const bool gpu_guess_router = (next_moe >= 0) && !use_bonus;
         const Address bits_addr = cached_bits_addr(g.expert_layer_idx);
         const Mistral5RouterParams rp{
             .num_experts = u32(config.num_experts),
@@ -792,9 +793,9 @@ struct GpuRunner::Impl {
         step(enc, "mistral5_router",
              {addr(router_logits), g.router_bias != 0 ? g.router_bias : zeros.address,
               addr(experts_picked), addr(expert_weights), bits_addr, param(rp)},
-             1, 32, next_moe < 0);
+             1, 32, !gpu_guess_router);
 
-        if (next_moe >= 0) {
+        if (gpu_guess_router) {
             const GpuBlock& ng = blocks[sz(next_moe)];
             const Mistral5RouterParams nrp{
                 .num_experts = u32(config.num_experts),
@@ -1587,12 +1588,72 @@ struct GpuRunner::Impl {
                 (use_prefetch && seg + 1 < moe_blocks.size()) ? moe_blocks[seg + 1] : -1;
             guesses.clear();
             if (next_moe >= 0) {
-                const auto* g_i32 = static_cast<const std::int32_t*>(guessed_picked->contents());
-                const int gcount =
-                    options.prefetch_guesses > 0
-                        ? std::min(options.prefetch_guesses, config.experts_per_token)
-                        : std::min(kDefaultPrefetchGuesses, config.experts_per_token);
-                guesses.assign(g_i32, g_i32 + gcount);
+                if (options.cache_bonus > 0.0f && store != nullptr) {
+                    const GpuBlock& ng = blocks[sz(next_moe)];
+                    const std::size_t num_exp = sz(config.num_experts);
+                    const std::size_t pick_n =
+                        sz(options.prefetch_guesses > 0
+                               ? std::min(options.prefetch_guesses, config.experts_per_token)
+                               : config.experts_per_token);
+                    const auto* logits_ptr = static_cast<const float*>(guess_logits->contents());
+                    const std::vector<bool> resident = store->cached(ng.expert_layer_idx);
+                    const bool has_bias = ng.router_bias_cpu.size() == num_exp;
+                    const bool logit_space = config.router_bias_space == RouterBiasSpace::Logit;
+
+                    constexpr std::size_t kStackMax = MACINFER_MISTRAL5_MAX_TOPK_EXPERTS;
+                    const std::size_t k = std::min({pick_n, num_exp, kStackMax});
+                    std::array<float, kStackMax> top_val{};
+                    std::array<int, kStackMax> top_id{};
+                    const auto key_of = [&](std::size_t e) {
+                        const float l = logits_ptr[e];
+                        float v = logit_space ? l : (1.0f / (1.0f + std::exp(-l)));
+                        if (has_bias) {
+                            v += ng.router_bias_cpu[e];
+                        }
+                        if (e < resident.size() && resident[e]) {
+                            v += options.cache_bonus;
+                        }
+                        return v;
+                    };
+
+                    std::size_t min_pos = 0;
+                    for (std::size_t r = 0; r < k; ++r) {
+                        top_val[r] = key_of(r);
+                        top_id[r] = static_cast<int>(r);
+                        if (top_val[r] < top_val[min_pos] ||
+                            (top_val[r] == top_val[min_pos] && top_id[r] > top_id[min_pos])) {
+                            min_pos = r;
+                        }
+                    }
+                    float min_val = top_val[min_pos];
+                    int min_id = top_id[min_pos];
+                    for (std::size_t e = k; e < num_exp; ++e) {
+                        const float v = key_of(e);
+                        if (v > min_val || (v == min_val && static_cast<int>(e) < min_id)) {
+                            top_val[min_pos] = v;
+                            top_id[min_pos] = static_cast<int>(e);
+                            min_pos = 0;
+                            for (std::size_t r = 1; r < k; ++r) {
+                                if (top_val[r] < top_val[min_pos] ||
+                                    (top_val[r] == top_val[min_pos] &&
+                                     top_id[r] > top_id[min_pos])) {
+                                    min_pos = r;
+                                }
+                            }
+                            min_val = top_val[min_pos];
+                            min_id = top_id[min_pos];
+                        }
+                    }
+                    guesses.assign(top_id.begin(), top_id.begin() + static_cast<std::ptrdiff_t>(k));
+                } else {
+                    const auto* g_i32 =
+                        static_cast<const std::int32_t*>(guessed_picked->contents());
+                    const int gcount =
+                        options.prefetch_guesses > 0
+                            ? std::min(options.prefetch_guesses, config.experts_per_token)
+                            : std::min(kDefaultPrefetchGuesses, config.experts_per_token);
+                    guesses.assign(g_i32, g_i32 + gcount);
+                }
             }
 
             experts::AcquireInfo acq_info;

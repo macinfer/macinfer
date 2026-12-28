@@ -107,7 +107,7 @@ consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& n
     throw "unknown compile-time kernel name";
 }
 
-constexpr std::array<std::string_view, 34> kKernelNames{{
+constexpr std::array<std::string_view, 36> kKernelNames{{
     "mistral5_accum_experts_norm_f16",
     "mistral5_add",
     "mistral5_clamped_relu2",
@@ -133,8 +133,10 @@ constexpr std::array<std::string_view, 34> kKernelNames{{
     "mistral5_rms_norm",
     "mistral5_router",
     "mistral5_sparse_mqa_attention",
+    "mistral5_sparse_mqa_merge",
     "mistral5_sparse_mqa_pass_dense",
     "mistral5_sparse_mqa_pass_sparse",
+    "mistral5_sparse_mqa_split",
     "mistral5_store_kv_idx",
     "mistral5_topk",
     "mistral5_topk_pass",
@@ -262,9 +264,10 @@ struct GpuRunner::Impl {
     bool use_prefetch = false;
     bool unsettled = false;
 
-    // Shared indexer top-k scratch buffers across all Sparse MQA blocks.
+    // Shared indexer top-k and split-KV attention scratch buffers across Sparse MQA blocks.
     GpuBuf shared_scores;
     GpuBuf shared_positions;
+    GpuBuf shared_partials;
 
     // Scratch buffers for single-token decode (disjoint between shortcut MoE and mixer branches).
     GpuBuf embed_row_buf;
@@ -661,19 +664,51 @@ struct GpuRunner::Impl {
                  MACINFER_MISTRAL5_TOPK_THREADS);
         }
 
-        const Mistral5AttnParams ap{
-            .heads = u32(config.num_heads),
-            .head_dim = u32(head_dim),
-            .count = u32(count),
-            .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
-            .use_picked = use_picked,
-            .pad = 0,
-        };
-        step(e, "mistral5_sparse_mqa_attention",
-             {addr(scratch[0]), addr(g.k_cache), addr(g.v_cache),
-              use_picked != 0 ? addr(shared_positions) : zeros.address, addr(scratch[1]),
-              param(ap)},
-             sz(config.num_heads), kThreads);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        if (head_dim == MACINFER_MISTRAL5_SPLIT_DIM &&
+            (sz(config.num_heads) % MACINFER_MISTRAL5_SPLIT_HEAD_GROUP) == 0 && count > 0) {
+            constexpr std::size_t kMaxChunks = MACINFER_MISTRAL5_SPLIT_MAX_CHUNKS;
+            const std::size_t chunk_size = std::max<std::size_t>(
+                MACINFER_MISTRAL5_SPLIT_CHUNK, (count + kMaxChunks - 1) / kMaxChunks);
+            const std::size_t chunks = (count + chunk_size - 1) / chunk_size;
+            const Mistral5AttnSplitParams sp_split{
+                .heads = u32(config.num_heads),
+                .count = u32(count),
+                .chunks = u32(chunks),
+                .chunk = u32(chunk_size),
+                .scale = attn_scale,
+                .use_picked = use_picked,
+            };
+            const MTL::Size split_grid = MTL::Size::Make(
+                sz(config.num_heads) / MACINFER_MISTRAL5_SPLIT_HEAD_GROUP, chunks, 1);
+            step_2d(e, "mistral5_sparse_mqa_split",
+                    {addr(scratch[0]), addr(g.k_cache), addr(g.v_cache),
+                     use_picked != 0 ? addr(shared_positions) : zeros.address,
+                     addr(shared_partials), param(sp_split)},
+                    split_grid, kThreads, true);
+
+            const Mistral5AttnMergeParams mp{
+                .heads = u32(config.num_heads),
+                .chunks = u32(chunks),
+            };
+            step(e, "mistral5_sparse_mqa_merge",
+                 {addr(shared_partials), addr(scratch[1]), param(mp)}, sz(config.num_heads), 32,
+                 true);
+        } else {
+            const Mistral5AttnParams ap{
+                .heads = u32(config.num_heads),
+                .head_dim = u32(head_dim),
+                .count = u32(count),
+                .scale = attn_scale,
+                .use_picked = use_picked,
+                .pad = 0,
+            };
+            step(e, "mistral5_sparse_mqa_attention",
+                 {addr(scratch[0]), addr(g.k_cache), addr(g.v_cache),
+                  use_picked != 0 ? addr(shared_positions) : zeros.address, addr(scratch[1]),
+                  param(ap)},
+                 sz(config.num_heads), kThreads);
+        }
 
         matvec(e, g.attn_wo, addr(scratch[1]), out);
     }
@@ -1149,6 +1184,15 @@ struct GpuRunner::Impl {
             const std::size_t pos_count = std::min(ctx, sz(c.index_topk));
             if (auto s = alloc(shared_positions, pos_count * sizeof(std::int32_t), "mistral5 pos");
                 !s) {
+                return s;
+            }
+        }
+        if (sz(c.head_dim) == MACINFER_MISTRAL5_SPLIT_DIM &&
+            (sz(c.num_heads) % MACINFER_MISTRAL5_SPLIT_HEAD_GROUP) == 0) {
+            const std::size_t partials_bytes = sz(c.num_heads) *
+                                               MACINFER_MISTRAL5_SPLIT_MAX_CHUNKS *
+                                               MACINFER_MISTRAL5_SPLIT_STRIDE * sizeof(float);
+            if (auto s = alloc(shared_partials, partials_bytes, "mistral5 split_partials"); !s) {
                 return s;
             }
         }

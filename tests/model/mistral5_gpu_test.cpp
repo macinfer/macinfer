@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -13,8 +15,15 @@
 #include <nlohmann/json.hpp>
 #include <vector>
 
+#include "core/quant.hpp"
 #include "core/safetensors.hpp"
 #include "experts/repack.hpp"
+#include "kernels/mistral5_params.h"
+#include "metal/command_queue.hpp"
+#include "metal/device.hpp"
+#include "metal/dispatch.hpp"
+#include "metal/pipeline_cache.hpp"
+#include "metal/residency.hpp"
 #include "model/mistral5/gpu_runner.hpp"
 #include "model/mistral5/model.hpp"
 #include "model/mistral5/weights.hpp"
@@ -389,6 +398,123 @@ TEST_F(Mistral5Gpu, LongSparsePromptPassMatchesTokenByToken) {
     auto batched_out = (*batched_runner)->prompt(long_prompt);
     ASSERT_TRUE(batched_out) << batched_out.error().describe();
     EXPECT_LT(mtest::max_abs_diff(*batched_out, ref_logits), 1e-2f);
+}
+
+TEST(Mistral5SplitMqaKernel, MatchesReferenceAcrossChunksAndPickedIndices) {
+    auto device = metal::Device::create_default();
+    ASSERT_TRUE(device) << device.error().describe();
+    auto pipelines = metal::PipelineCache::load_metallib(*device, MACINFER_METALLIB_PATH);
+    ASSERT_TRUE(pipelines) << pipelines.error().describe();
+    auto queue = metal::CommandQueue::create(*device, "split_mqa");
+    ASSERT_TRUE(queue) << queue.error().describe();
+    auto residency = metal::ResidencySet::create(*device, "split_mqa");
+    ASSERT_TRUE(residency) << residency.error().describe();
+    auto table = metal::new_argument_table(*device);
+    ASSERT_TRUE(table) << table.error().describe();
+    auto params = metal::ParamArena::create(*device, 4096, "split_mqa");
+    ASSERT_TRUE(params) << params.error().describe();
+    residency->add(params->buffer());
+
+    auto p_ref = pipelines->get("mistral5_sparse_mqa_attention");
+    auto p_split = pipelines->get("mistral5_sparse_mqa_split");
+    auto p_merge = pipelines->get("mistral5_sparse_mqa_merge");
+    ASSERT_TRUE(p_ref && p_split && p_merge);
+
+    constexpr std::uint32_t kHeads = 16;
+    constexpr std::uint32_t kDim = MACINFER_MISTRAL5_SPLIT_DIM;
+    constexpr std::uint32_t kTotalPos = 400;
+    constexpr std::uint32_t kCount = 300;
+    constexpr std::uint32_t kChunk = MACINFER_MISTRAL5_SPLIT_CHUNK;
+    constexpr std::uint32_t kChunks = (kCount + kChunk - 1) / kChunk;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kDim));
+
+    auto q_buf = device->new_shared_buffer(kHeads * kDim * sizeof(float), "q");
+    auto k_buf = device->new_shared_buffer(kTotalPos * kDim * sizeof(std::uint16_t), "k");
+    auto v_buf = device->new_shared_buffer(kTotalPos * kDim * sizeof(std::uint16_t), "v");
+    auto pick_buf = device->new_shared_buffer(kCount * sizeof(std::int32_t), "picked");
+    auto partials_buf = device->new_shared_buffer(
+        kHeads * kChunks * MACINFER_MISTRAL5_SPLIT_STRIDE * sizeof(float), "partials");
+    auto ref_out = device->new_shared_buffer(kHeads * kDim * sizeof(float), "ref_out");
+    auto split_out = device->new_shared_buffer(kHeads * kDim * sizeof(float), "split_out");
+    ASSERT_TRUE(q_buf && k_buf && v_buf && pick_buf && partials_buf && ref_out && split_out);
+    for (MTL::Buffer* b : {q_buf->get(), k_buf->get(), v_buf->get(), pick_buf->get(),
+                           partials_buf->get(), ref_out->get(), split_out->get()}) {
+        residency->add(b);
+    }
+    residency->commit();
+    queue->add_residency_set(*residency);
+
+    auto* q_ptr = static_cast<float*>((*q_buf)->contents());
+    for (std::size_t i = 0; i < kHeads * kDim; ++i) {
+        q_ptr[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.5f;
+    }
+    auto to_bf16 = [](float v) {
+        return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16);
+    };
+    auto* k_ptr = static_cast<std::uint16_t*>((*k_buf)->contents());
+    auto* v_ptr = static_cast<std::uint16_t*>((*v_buf)->contents());
+    for (std::size_t i = 0; i < kTotalPos * kDim; ++i) {
+        k_ptr[i] = to_bf16(std::cos(static_cast<float>(i) * 0.017f) * 0.4f);
+        v_ptr[i] = to_bf16(std::sin(static_cast<float>(i) * 0.029f) * 0.6f);
+    }
+    auto* pick_ptr = static_cast<std::int32_t*>((*pick_buf)->contents());
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        pick_ptr[i] = static_cast<std::int32_t>((i * 4) / 3);
+    }
+
+    for (const std::uint32_t use_picked : {0u, 1u}) {
+        params->reset();
+        auto list = queue->begin("split_mqa_test");
+        ASSERT_TRUE(list) << list.error().describe();
+        auto* enc = list->compute();
+
+        const kernels::Mistral5AttnParams ap{
+            .heads = kHeads,
+            .head_dim = kDim,
+            .count = kCount,
+            .scale = scale,
+            .use_picked = use_picked,
+            .pad = 0,
+        };
+        metal::dispatch(enc, table->get(), *p_ref,
+                        {(*q_buf)->gpuAddress(), (*k_buf)->gpuAddress(), (*v_buf)->gpuAddress(),
+                         (*pick_buf)->gpuAddress(), (*ref_out)->gpuAddress(), *params->push(ap)},
+                        kHeads, 256);
+        metal::barrier(enc);
+
+        const kernels::Mistral5AttnSplitParams sp{
+            .heads = kHeads,
+            .count = kCount,
+            .chunks = kChunks,
+            .chunk = kChunk,
+            .scale = scale,
+            .use_picked = use_picked,
+        };
+        metal::dispatch(
+            enc, table->get(), *p_split,
+            {(*q_buf)->gpuAddress(), (*k_buf)->gpuAddress(), (*v_buf)->gpuAddress(),
+             (*pick_buf)->gpuAddress(), (*partials_buf)->gpuAddress(), *params->push(sp)},
+            MTL::Size::Make(kHeads / MACINFER_MISTRAL5_SPLIT_HEAD_GROUP, kChunks, 1), 256);
+        metal::barrier(enc);
+
+        const kernels::Mistral5AttnMergeParams mp{
+            .heads = kHeads,
+            .chunks = kChunks,
+        };
+        metal::dispatch(
+            enc, table->get(), *p_merge,
+            {(*partials_buf)->gpuAddress(), (*split_out)->gpuAddress(), *params->push(mp)}, kHeads,
+            32);
+
+        const std::uint64_t val = queue->submit(*list);
+        ASSERT_TRUE(queue->wait(val, std::chrono::seconds{5}));
+
+        const std::span<const float> ref_span(static_cast<const float*>((*ref_out)->contents()),
+                                              kHeads * kDim);
+        const std::span<const float> split_span(static_cast<const float*>((*split_out)->contents()),
+                                                kHeads * kDim);
+        EXPECT_LT(mtest::max_abs_diff(split_span, ref_span), 1e-5f) << "use_picked=" << use_picked;
+    }
 }
 
 } // namespace

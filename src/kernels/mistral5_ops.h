@@ -202,6 +202,31 @@ kernel void mistral5_wide_read_norm(device const float* streams [[buffer(0)]],
     for (uint s = 0; s < p.num_streams; ++s) {
         factors[s] = m5_sigmoid(read_logit[s]);
     }
+    if (p.hidden <= kMaxRegs * kM5Threads && threads == kM5Threads && (p.hidden & 3u) == 0u) {
+        constexpr uint kMaxVecRegs = kMaxRegs / 4u;
+        const uint quads = p.hidden / 4u;
+        device const float4* streams4 = reinterpret_cast<device const float4*>(streams);
+        device const float4* norm_w4 = reinterpret_cast<device const float4*>(norm_weight);
+        device float4* out4 = reinterpret_cast<device float4*>(out);
+        float4 regs[kMaxVecRegs];
+        float sq = 0.0f;
+        uint count = 0;
+        for (uint q = tid; q < quads; q += kM5Threads) {
+            float4 mix(0.0f);
+            for (uint s = 0; s < p.num_streams; ++s) {
+                mix += factors[s] * streams4[s * quads + q];
+            }
+            regs[count++] = mix;
+            sq += metal::dot(mix, mix);
+        }
+        const float total = m5_group_sum(sq, partial, threads, simdgroup, lane);
+        const float inv = 1.0f / metal::precise::sqrt(total / float(p.hidden) + p.eps);
+        uint idx = 0;
+        for (uint q = tid; q < quads; q += kM5Threads) {
+            out4[q] = regs[idx++] * inv * norm_w4[q];
+        }
+        return;
+    }
     if (p.hidden <= kMaxRegs * kM5Threads && threads == kM5Threads) {
         float regs[kMaxRegs];
         float sq = 0.0f;

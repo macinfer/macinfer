@@ -6,17 +6,37 @@
 #include "mistral5_dsa.h"
 
 // Expands BF16 token embedding rows [tokens][hidden] across all wide residual streams.
+// Grid: (groups_of(width, 64), tokens) threadgroups of 64 threads (width = hidden/4 when aligned).
 kernel void mistral5_embed_pass(device const ushort* embed_rows [[buffer(0)]],
                                 device float* streams [[buffer(1)]],
                                 constant Mistral5EmbedPassParams& p [[buffer(2)]],
-                                uint gid [[thread_position_in_grid]]) {
-    const uint total = p.tokens * p.hidden;
-    if (gid >= total) {
+                                uint2 gid [[thread_position_in_grid]]) {
+    const uint tok = gid.y;
+    if (tok >= p.tokens) {
         return;
     }
-    const uint tok = gid / p.hidden;
-    const uint d = gid % p.hidden;
-    const float val = m5_bf16(embed_rows[gid]);
+    if ((p.hidden & 3u) == 0u) {
+        const uint quads = p.hidden / 4u;
+        const uint q = gid.x;
+        if (q >= quads) {
+            return;
+        }
+        device const metal::packed_ushort4* row4 =
+            reinterpret_cast<device const metal::packed_ushort4*>(embed_rows +
+                                                                  ulong(tok) * p.hidden);
+        const float4 val = m5_bf16x4(ushort4(row4[q]));
+        device float4* dst =
+            reinterpret_cast<device float4*>(streams + ulong(tok) * p.num_streams * p.hidden);
+        for (uint s = 0; s < p.num_streams; ++s) {
+            dst[s * quads + q] = val;
+        }
+        return;
+    }
+    const uint d = gid.x;
+    if (d >= p.hidden) {
+        return;
+    }
+    const float val = m5_bf16(embed_rows[ulong(tok) * p.hidden + d]);
     device float* dst = streams + ulong(tok) * p.num_streams * p.hidden + d;
     for (uint s = 0; s < p.num_streams; ++s) {
         dst[s * p.hidden] = val;
@@ -58,6 +78,39 @@ kernel void mistral5_wide_read_norm_pass(device const float* streams [[buffer(0)
     device const float* tok_streams = streams + ulong(tok) * p.num_streams * p.hidden;
     device float* dst_f32 = out_f32 + ulong(tok) * p.hidden;
     device half* dst_f16 = out_f16 + ulong(tok) * p.hidden;
+
+    if (p.hidden <= kMaxRegs * kM5Threads && threads == kM5Threads && (p.hidden & 3u) == 0u) {
+        constexpr uint kMaxVecRegs = kMaxRegs / 4u;
+        const uint quads = p.hidden / 4u;
+        device const float4* tok_streams4 = reinterpret_cast<device const float4*>(tok_streams);
+        device const float4* norm_w4 = reinterpret_cast<device const float4*>(norm_weight);
+        device float4* dst_f32_4 = reinterpret_cast<device float4*>(dst_f32);
+        device half4* dst_f16_4 = reinterpret_cast<device half4*>(dst_f16);
+        float4 regs[kMaxVecRegs];
+        float sq = 0.0f;
+        uint count = 0;
+        for (uint q = tid; q < quads; q += kM5Threads) {
+            float4 mix(0.0f);
+            for (uint s = 0; s < p.num_streams; ++s) {
+                mix += factors[s] * tok_streams4[s * quads + q];
+            }
+            regs[count++] = mix;
+            sq += metal::dot(mix, mix);
+        }
+        const float total = m5_group_sum(sq, partial, threads, simdgroup, lane);
+        const float inv = 1.0f / metal::precise::sqrt(total / float(p.hidden) + p.eps);
+        uint idx = 0;
+        for (uint q = tid; q < quads; q += kM5Threads) {
+            const float4 val = regs[idx++] * inv * norm_w4[q];
+            if (p.write_f32 != 0) {
+                dst_f32_4[q] = val;
+            }
+            if (p.write_f16 != 0) {
+                dst_f16_4[q] = half4(val);
+            }
+        }
+        return;
+    }
 
     if (p.hidden <= kMaxRegs * kM5Threads && threads == kM5Threads) {
         float regs[kMaxRegs];
@@ -108,7 +161,8 @@ kernel void mistral5_wide_read_norm_pass(device const float* streams [[buffer(0)
     }
 }
 
-// Wide residual write across p.tokens tokens: one thread per (token, hidden channel).
+// Wide residual write across p.tokens tokens: 2D grid (groups_of(width, 64), tokens) of 64
+// threads with float4 loads/stores when hidden is divisible by 4.
 kernel void mistral5_wide_write_pass(device const float* cur_streams [[buffer(0)]],
                                      device const float* update [[buffer(1)]],
                                      device const float* extra_update [[buffer(2)]],
@@ -116,13 +170,37 @@ kernel void mistral5_wide_write_pass(device const float* cur_streams [[buffer(0)
                                      device const float* retention_logit [[buffer(4)]],
                                      device float* next_streams [[buffer(5)]],
                                      constant Mistral5WideWritePassParams& p [[buffer(6)]],
-                                     uint gid [[thread_position_in_grid]]) {
-    const uint total = p.tokens * p.hidden;
-    if (gid >= total) {
+                                     uint2 gid [[thread_position_in_grid]]) {
+    const uint tok = gid.y;
+    if (tok >= p.tokens) {
         return;
     }
-    const uint tok = gid / p.hidden;
-    const uint d = gid % p.hidden;
+    if ((p.hidden & 3u) == 0u) {
+        const uint quads = p.hidden / 4u;
+        const uint q = gid.x;
+        if (q >= quads) {
+            return;
+        }
+        const ulong u_idx = ulong(tok) * quads + q;
+        float4 u = reinterpret_cast<device const float4*>(update)[u_idx];
+        if (p.has_extra != 0) {
+            u += reinterpret_cast<device const float4*>(extra_update)[u_idx];
+        }
+        const ulong base = ulong(tok) * p.num_streams * quads + q;
+        device const float4* cur4 = reinterpret_cast<device const float4*>(cur_streams);
+        device float4* next4 = reinterpret_cast<device float4*>(next_streams);
+        for (uint s = 0; s < p.num_streams; ++s) {
+            const float w = 2.0f * m5_sigmoid(write_logit[s]);
+            const float r = 1.0f - p.max_forget * m5_sigmoid(-retention_logit[s]);
+            const ulong idx = base + ulong(s) * quads;
+            next4[idx] = cur4[idx] * r + u * w;
+        }
+        return;
+    }
+    const uint d = gid.x;
+    if (d >= p.hidden) {
+        return;
+    }
     const ulong u_idx = ulong(tok) * p.hidden + d;
     float u = update[u_idx];
     if (p.has_extra != 0) {
@@ -141,8 +219,16 @@ kernel void mistral5_clamped_relu2_f16_pass(device const float* in [[buffer(0)]]
                                             device half* out [[buffer(1)]],
                                             constant Mistral5ClampedRelu2Params& p [[buffer(2)]],
                                             uint i [[thread_position_in_grid]]) {
-    if (i < p.count) {
-        out[i] = half(m5_clamped_relu2(in[i], p.clamp_scale));
+    const uint base = i * 4u;
+    if (base + 4u <= p.count) {
+        const float4 v = reinterpret_cast<device const float4*>(in)[i];
+        reinterpret_cast<device half4*>(out)[i] =
+            half4(m5_clamped_relu2(v.x, p.clamp_scale), m5_clamped_relu2(v.y, p.clamp_scale),
+                  m5_clamped_relu2(v.z, p.clamp_scale), m5_clamped_relu2(v.w, p.clamp_scale));
+        return;
+    }
+    for (uint k = 0; k < 4u && base + k < p.count; ++k) {
+        out[base + k] = half(m5_clamped_relu2(in[base + k], p.clamp_scale));
     }
 }
 
@@ -813,19 +899,34 @@ kernel void mistral5_sparse_mqa_pass_sparse(device const float* q [[buffer(0)]],
 }
 
 // Gathers routed_latent[gather_tok[row], :] into half precision for grouped MXFP4 expert matmul2d.
+// Grid: (groups_of(width, 64), count) threadgroups of 64 threads (width = cols/4 when aligned).
 kernel void mistral5_gather_to_f16(device const float* src [[buffer(0)]],
                                    device const int* gather_tok [[buffer(1)]],
                                    device half* dst [[buffer(2)]],
                                    constant Mistral5GatherParams& p [[buffer(3)]],
-                                   uint gid [[thread_position_in_grid]]) {
-    const uint total = p.count * p.cols;
-    if (gid >= total) {
+                                   uint2 gid [[thread_position_in_grid]]) {
+    const uint row = gid.y;
+    if (row >= p.count) {
         return;
     }
-    const uint row = gid / p.cols;
-    const uint c = gid % p.cols;
     const uint tok = uint(gather_tok[row]);
-    dst[gid] = half(src[ulong(tok) * p.cols + c]);
+    if ((p.cols & 3u) == 0u) {
+        const uint quads = p.cols / 4u;
+        const uint q = gid.x;
+        if (q >= quads) {
+            return;
+        }
+        device const float4* src4 =
+            reinterpret_cast<device const float4*>(src + ulong(tok) * p.cols);
+        device half4* dst4 = reinterpret_cast<device half4*>(dst + ulong(row) * p.cols);
+        dst4[q] = half4(src4[q]);
+        return;
+    }
+    const uint c = gid.x;
+    if (c >= p.cols) {
+        return;
+    }
+    dst[ulong(row) * p.cols + c] = half(src[ulong(tok) * p.cols + c]);
 }
 
 // Deterministic rank-order reduction across topk grouped expert outputs fused with latent RMSNorm

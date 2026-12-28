@@ -539,14 +539,17 @@ struct GpuRunner::Impl {
 
     void encode_embed(Encoder* e, Address embed_rows_addr, Address dst_streams, std::size_t tokens,
                       bool barrier = true) {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t width = (hidden % 4 == 0) ? (hidden / 4) : hidden;
         const Mistral5EmbedPassParams p{
-            .hidden = u32(config.hidden_size),
+            .hidden = u32(hidden),
             .num_streams = u32(config.num_residual_streams),
             .tokens = u32(tokens),
             .pad = 0,
         };
-        step(e, "mistral5_embed_pass", {embed_rows_addr, dst_streams, param(p)},
-             groups_of(tokens * sz(config.hidden_size), kThreads), kThreads, barrier);
+        const MTL::Size grid = MTL::Size::Make(groups_of(width, 64), tokens, 1);
+        step_2d(e, "mistral5_embed_pass", {embed_rows_addr, dst_streams, param(p)}, grid, 64,
+                barrier);
     }
 
     void encode_dense_ffn(Encoder* e, const GpuMatrix& w1, const GpuMatrix& w2, Address x,
@@ -1831,18 +1834,21 @@ struct GpuRunner::Impl {
     void encode_pass_wide_write(Encoder* e, Address cur_streams, Address update,
                                 Address extra_update, const GpuWideConn& conn, Address next_streams,
                                 std::size_t m, bool has_extra, bool barrier = true) {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t width = (hidden % 4 == 0) ? (hidden / 4) : hidden;
         const Mistral5WideWritePassParams p{
-            .hidden = u32(config.hidden_size),
+            .hidden = u32(hidden),
             .num_streams = u32(config.num_residual_streams),
             .tokens = u32(m),
             .max_forget = config.wide_residual_max_forget,
             .has_extra = has_extra ? 1u : 0u,
             .pad = 0,
         };
-        step(e, "mistral5_wide_write_pass",
-             {cur_streams, update, extra_update, conn.write_logit, conn.retention_logit,
-              next_streams, param(p)},
-             groups_of(m * sz(config.hidden_size), kThreads), kThreads, barrier);
+        const MTL::Size grid = MTL::Size::Make(groups_of(width, 64), m, 1);
+        step_2d(e, "mistral5_wide_write_pass",
+                {cur_streams, update, extra_update, conn.write_logit, conn.retention_logit,
+                 next_streams, param(p)},
+                grid, 64, barrier);
     }
 
     void encode_pass_dense_ffn(Encoder* e, const GpuMatrix& w1, const GpuMatrix& w2, Address x_f16,
@@ -1851,12 +1857,13 @@ struct GpuRunner::Impl {
         const Address mid_f32 = phase_base;
         const Address mid_f16 = mid_f32 + align256(m * w1.rows * sizeof(float));
         matmul_bf16(e, w1, x_f16, mid_f32, m, true);
+        const std::size_t relu_n = m * w1.rows;
         const Mistral5ClampedRelu2Params rp{
-            .count = u32(m * w1.rows),
+            .count = u32(relu_n),
             .clamp_scale = config.clamp_scale,
         };
         step(e, "mistral5_clamped_relu2_f16_pass", {mid_f32, mid_f16, param(rp)},
-             groups_of(m * w1.rows, kThreads), kThreads, true);
+             groups_of((relu_n + 3) / 4, kThreads), kThreads, true);
         matmul_bf16(e, w2, mid_f16, out_f32, m, barrier);
     }
 
@@ -2401,13 +2408,16 @@ struct GpuRunner::Impl {
                 enc = list->compute();
 
                 if (u0 == 0) {
+                    const std::size_t gather_width = (latent % 4 == 0) ? (latent / 4) : latent;
                     const Mistral5GatherParams gp{
                         .cols = u32(latent),
                         .count = u32(total_assign),
                     };
-                    step(enc, "mistral5_gather_to_f16",
-                         {ws.routed_latent, ws.gather_tok, gather_x_f16, param(gp)},
-                         groups_of(total_assign * latent, kThreads), kThreads, true);
+                    const MTL::Size g_grid =
+                        MTL::Size::Make(groups_of(gather_width, 64), total_assign, 1);
+                    step_2d(enc, "mistral5_gather_to_f16",
+                            {ws.routed_latent, ws.gather_tok, gather_x_f16, param(gp)}, g_grid, 64,
+                            true);
                 }
 
                 const std::size_t row_begin = unique_offsets[u0];
@@ -2425,14 +2435,15 @@ struct GpuRunner::Impl {
                 }
                 metal::barrier(enc);
 
+                const std::size_t relu_n = sub_rows * inter;
                 const Mistral5ClampedRelu2Params rp{
-                    .count = u32(sub_rows * inter),
+                    .count = u32(relu_n),
                     .clamp_scale = config.clamp_scale,
                 };
                 step(enc, "mistral5_clamped_relu2_f16_pass",
                      {moe_mid_f32 + row_begin * inter * sizeof(float),
                       moe_mid_f16 + row_begin * inter * sizeof(std::uint16_t), param(rp)},
-                     groups_of(sub_rows * inter, kThreads), kThreads, true);
+                     groups_of((relu_n + 3) / 4, kThreads), kThreads, true);
 
                 for (std::size_t u = u0; u < u1; ++u) {
                     const Mistral5ExpertProduct prod = expert_product(acquisition->slots[u - u0]);

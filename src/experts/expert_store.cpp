@@ -1,5 +1,6 @@
 #include "experts/expert_store.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 
@@ -26,6 +27,16 @@ Result<std::unique_ptr<ExpertStore>> ExpertStore::open(const metal::Device& devi
         SlotPool::create(device, slot_size, num_slots, config.max_buffer_bytes, config.block_bytes);
     if (!pool) {
         return forward_error(pool);
+    }
+    constexpr std::size_t kDefaultChunkBytes = std::size_t{4} * 1024 * 1024;
+    constexpr std::size_t kMinAdaptiveChunk = std::size_t{256} * 1024;
+    constexpr std::size_t kPageAlign = 16384;
+    if (config.reader.chunk_bytes == kDefaultChunkBytes && config.reader.threads > 1 &&
+        slot_size > kMinAdaptiveChunk) {
+        const auto threads = static_cast<std::size_t>(config.reader.threads);
+        const std::size_t target = (static_cast<std::size_t>(slot_size) + threads - 1) / threads;
+        const std::size_t aligned = (target + kPageAlign - 1) / kPageAlign * kPageAlign;
+        config.reader.chunk_bytes = std::clamp(aligned, kMinAdaptiveChunk, kDefaultChunkBytes);
     }
     auto reader = Reader::open(dir / index->data_file, config.reader);
     if (!reader) {

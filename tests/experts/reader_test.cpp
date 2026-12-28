@@ -136,6 +136,27 @@ TEST_F(ReaderTest, CancelDropsAQueuedPrefetch) {
     EXPECT_EQ(stats.bytes, std::size_t{3} * 4 * kKiB);
 }
 
+TEST_F(ReaderTest, PromoteMiddlePrefetchPreservesOrderAndBytes) {
+    auto reader = paused_reader();
+    ASSERT_TRUE(reader);
+    std::vector<std::vector<std::byte>> targets(3, std::vector<std::byte>(4 * kKiB));
+    Finished finished;
+    reader->submit(0, targets[0], finished.done(1), ReadPriority::Prefetch);
+    const auto second =
+        reader->submit(4 * kKiB, targets[1], finished.done(2), ReadPriority::Prefetch);
+    reader->submit(8 * kKiB, targets[2], finished.done(3), ReadPriority::Prefetch);
+    EXPECT_TRUE(reader->promote(second));
+    reader->resume();
+    finished.wait_for(3);
+    EXPECT_EQ(finished.order, (std::vector<int>{2, 1, 3}));
+    EXPECT_EQ(reader->stats().promoted, 1u);
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        ASSERT_TRUE(std::equal(targets[i].begin(), targets[i].end(),
+                               expected_.begin() + static_cast<std::ptrdiff_t>(i * 4 * kKiB)))
+            << "request " << i;
+    }
+}
+
 TEST_F(ReaderTest, ManyThreadsReadEverything) {
     auto reader = Reader::open(dir_ / "data.bin", {.threads = 4, .chunk_bytes = 3000});
     ASSERT_TRUE(reader);

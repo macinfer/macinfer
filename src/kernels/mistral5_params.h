@@ -25,6 +25,12 @@ namespace macinfer::kernels {
 #define MACINFER_MISTRAL5_MAX_EXPERTS 1024u
 #define MACINFER_MISTRAL5_MAX_TOPK_EXPERTS 32u
 
+#define MACINFER_MISTRAL5_SPLIT_HEAD_GROUP 4u
+#define MACINFER_MISTRAL5_SPLIT_CHUNK 128u
+#define MACINFER_MISTRAL5_SPLIT_MAX_CHUNKS 16u
+#define MACINFER_MISTRAL5_SPLIT_DIM 256u
+#define MACINFER_MISTRAL5_SPLIT_STRIDE (MACINFER_MISTRAL5_SPLIT_DIM + 2u)
+
 #define MACINFER_MISTRAL5_MATMUL_TILE_TOKENS 32
 #define MACINFER_MISTRAL5_MATMUL_TILE_OUTPUTS 128
 #define MACINFER_MISTRAL5_MATMUL_SIMDGROUPS 4
@@ -161,6 +167,20 @@ struct Mistral5AttnParams {
     MACINFER_M5_U32 pad;
 };
 
+struct Mistral5AttnSplitParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 count;
+    MACINFER_M5_U32 chunks;
+    MACINFER_M5_U32 chunk;
+    float scale;
+    MACINFER_M5_U32 use_picked;
+};
+
+struct Mistral5AttnMergeParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 chunks;
+};
+
 struct Mistral5EmbedPassParams {
     MACINFER_M5_U32 hidden;
     MACINFER_M5_U32 num_streams;
@@ -227,6 +247,31 @@ struct Mistral5MqaPassParams {
     MACINFER_M5_U32 head_dim;
     MACINFER_M5_U32 start_pos;
     MACINFER_M5_U32 tokens;
+    float scale;
+    MACINFER_M5_U32 pad;
+};
+
+struct Mistral5IndexScorePassParams {
+    MACINFER_M5_U32 start_pos;
+    MACINFER_M5_U32 max_positions;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 scores_stride;
+    MACINFER_M5_U32 index_heads;
+    MACINFER_M5_U32 index_dim;
+};
+
+struct Mistral5TopkPassParams {
+    MACINFER_M5_U32 start_pos;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 scores_stride;
+    MACINFER_M5_U32 topk;
+};
+
+struct Mistral5AttnSparsePassParams {
+    MACINFER_M5_U32 heads;
+    MACINFER_M5_U32 head_dim;
+    MACINFER_M5_U32 tokens;
+    MACINFER_M5_U32 topk;
     float scale;
     MACINFER_M5_U32 pad;
 };

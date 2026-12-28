@@ -130,20 +130,16 @@ inline uint m5_scan_1024(uint value, threadgroup uint* sums, uint simdgroup, uin
 
 // Selects the top min(positions, topk) indices using a 4-pass 8-bit radix histogram select over
 // order-preserving signed float keys with deterministic lower-index tie-breaking.
-kernel void mistral5_topk(device const float* scores [[buffer(0)]],
-                          device int* picked [[buffer(1)]],
-                          constant Mistral5TopkParams& p [[buffer(2)]],
-                          uint tid [[thread_index_in_threadgroup]],
-                          uint simdgroup [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
+// Emits picked in strictly ascending position order so downstream KV gathers stride forward.
+inline void m5_topk_select_row(device const float* scores, device int* picked, uint positions,
+                               uint topk, threadgroup metal::atomic_uint* hist,
+                               threadgroup uint* sums, threadgroup uint& chosen_bucket,
+                               threadgroup uint& chosen_above, uint tid, uint simdgroup,
+                               uint lane) {
     constexpr uint kThreads = MACINFER_MISTRAL5_TOPK_THREADS;
-    threadgroup metal::atomic_uint hist[256];
-    threadgroup uint sums[65];
-    threadgroup uint chosen_bucket;
-    threadgroup uint chosen_above;
 
-    if (p.positions <= p.topk) {
-        for (uint j = tid; j < p.positions; j += kThreads) {
+    if (positions <= topk) {
+        for (uint j = tid; j < positions; j += kThreads) {
             picked[j] = int(j);
         }
         return;
@@ -151,14 +147,14 @@ kernel void mistral5_topk(device const float* scores [[buffer(0)]],
 
     uint prefix = 0;
     uint mask = 0;
-    uint k_rem = p.topk;
+    uint k_rem = topk;
     for (int shift = 24; shift >= 0; shift -= 8) {
         if (tid < 256) {
             metal::atomic_store_explicit(&hist[tid], 0u, metal::memory_order_relaxed);
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        for (uint j = tid; j < p.positions; j += kThreads) {
+        for (uint j = tid; j < positions; j += kThreads) {
             const uint key = m5_float_order_key(scores[j]);
             if ((key & mask) == prefix) {
                 const uint bucket = (key >> uint(shift)) & 0xFFu;
@@ -190,9 +186,9 @@ kernel void mistral5_topk(device const float* scores [[buffer(0)]],
     }
     const uint threshold = prefix;
 
-    const uint run = (p.positions + kThreads - 1) / kThreads;
-    const uint begin = metal::min(tid * run, p.positions);
-    const uint end = metal::min(begin + run, p.positions);
+    const uint run = (positions + kThreads - 1) / kThreads;
+    const uint begin = metal::min(tid * run, positions);
+    const uint end = metal::min(begin + run, positions);
     uint above = 0;
     uint equal = 0;
     for (uint j = begin; j < end; ++j) {
@@ -202,25 +198,44 @@ kernel void mistral5_topk(device const float* scores [[buffer(0)]],
     }
     uint above_total = 0;
     uint equal_total = 0;
-    uint above_at = m5_scan_1024(above, sums, simdgroup, lane, above_total);
-    uint equal_at = m5_scan_1024(equal, sums, simdgroup, lane, equal_total);
-    const uint equal_room = p.topk - above_total;
+    (void)m5_scan_1024(above, sums, simdgroup, lane, above_total);
+    const uint equal_base = m5_scan_1024(equal, sums, simdgroup, lane, equal_total);
+    const uint equal_room = topk - above_total;
 
+    const uint my_equal_taken =
+        equal_base < equal_room ? metal::min(equal, equal_room - equal_base) : 0u;
+    const uint my_taken = above + my_equal_taken;
+    uint taken_total = 0;
+    uint out_at = m5_scan_1024(my_taken, sums, simdgroup, lane, taken_total);
+
+    uint eq_rank = equal_base;
     for (uint j = begin; j < end; ++j) {
         const uint key = m5_float_order_key(scores[j]);
-        uint slot = ~0u;
+        bool take = false;
         if (key > threshold) {
-            slot = above_at++;
+            take = true;
         } else if (key == threshold) {
-            if (equal_at < equal_room) {
-                slot = above_total + equal_at;
-            }
-            ++equal_at;
+            take = eq_rank < equal_room;
+            ++eq_rank;
         }
-        if (slot != ~0u) {
-            picked[slot] = int(j);
+        if (take) {
+            picked[out_at++] = int(j);
         }
     }
+}
+
+kernel void mistral5_topk(device const float* scores [[buffer(0)]],
+                          device int* picked [[buffer(1)]],
+                          constant Mistral5TopkParams& p [[buffer(2)]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint simdgroup [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup metal::atomic_uint hist[256];
+    threadgroup uint sums[65];
+    threadgroup uint chosen_bucket;
+    threadgroup uint chosen_above;
+    m5_topk_select_row(scores, picked, p.positions, p.topk, hist, sums, chosen_bucket,
+                       chosen_above, tid, simdgroup, lane);
 }
 
 inline float4 m5_load_bf16_vec4(device const ushort* ptr, uint base, uint limit) {
@@ -348,4 +363,209 @@ kernel void mistral5_sparse_mqa_attention(device const float* q [[buffer(0)]],
         }
         out[ulong(head) * p.head_dim + tid] = total_denom > 0.0f ? (total_acc / total_denom) : 0.0f;
     }
+}
+
+// Split-KV shared-MQA decode attention for head_dim == 256 and (heads % 4) == 0.
+// Grid: (heads / 4, chunks) threadgroups of 256 threads (8 SIMD groups).
+// Each threadgroup computes 4 query heads over one chunk of positions, loading each bfloat16 K and
+// V row once into registers and reusing it across all 4 query heads.
+kernel void mistral5_sparse_mqa_split(device const float* q [[buffer(0)]],
+                                      device const ushort* k_cache [[buffer(1)]],
+                                      device const ushort* v_cache [[buffer(2)]],
+                                      device const int* picked [[buffer(3)]],
+                                      device float* partials [[buffer(4)]],
+                                      constant Mistral5AttnSplitParams& p [[buffer(5)]],
+                                      uint2 tg [[threadgroup_position_in_grid]],
+                                      uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kHeadGroup = MACINFER_MISTRAL5_SPLIT_HEAD_GROUP;
+    constexpr uint kDim = MACINFER_MISTRAL5_SPLIT_DIM;
+    constexpr uint kStride = MACINFER_MISTRAL5_SPLIT_STRIDE;
+    constexpr uint kUnroll = 2u;
+
+    const uint hg = tg.x;
+    const uint chunk = tg.y;
+    if (hg * kHeadGroup >= p.heads || chunk >= p.chunks) {
+        return;
+    }
+
+    const uint base0 = lane * 4u;
+    const uint base1 = 128u + lane * 4u;
+
+    float4 q0[kHeadGroup];
+    float4 q1[kHeadGroup];
+    float max_s[kHeadGroup];
+    float denom[kHeadGroup];
+    float4 acc0[kHeadGroup];
+    float4 acc1[kHeadGroup];
+
+    for (uint g = 0; g < kHeadGroup; ++g) {
+        device const float* qh = q + ulong(hg * kHeadGroup + g) * kDim;
+        q0[g] = *reinterpret_cast<device const float4*>(qh + base0) * p.scale;
+        q1[g] = *reinterpret_cast<device const float4*>(qh + base1) * p.scale;
+        max_s[g] = -FLT_MAX;
+        denom[g] = 0.0f;
+        acc0[g] = float4(0.0f);
+        acc1[g] = float4(0.0f);
+    }
+
+    const uint begin = chunk * p.chunk;
+    const uint end = metal::min(begin + p.chunk, p.count);
+    for (uint idx = begin + simdgroup * kUnroll; idx < end; idx += kM5SimdGroups * kUnroll) {
+        float4 k0[kUnroll];
+        float4 k1[kUnroll];
+        float4 v0[kUnroll];
+        float4 v1[kUnroll];
+        bool valid[kUnroll];
+
+        for (uint u = 0; u < kUnroll; ++u) {
+            const uint i = idx + u;
+            valid[u] = i < end;
+            const uint clamped = metal::min(i, end - 1u);
+            const uint pos = p.use_picked != 0 ? uint(picked[clamped]) : clamped;
+            device const ushort* kh = k_cache + ulong(pos) * kDim;
+            device const ushort* vh = v_cache + ulong(pos) * kDim;
+            k0[u] = m5_bf16x4(
+                ushort4(*reinterpret_cast<device const metal::packed_ushort4*>(kh + base0)));
+            k1[u] = m5_bf16x4(
+                ushort4(*reinterpret_cast<device const metal::packed_ushort4*>(kh + base1)));
+            v0[u] = m5_bf16x4(
+                ushort4(*reinterpret_cast<device const metal::packed_ushort4*>(vh + base0)));
+            v1[u] = m5_bf16x4(
+                ushort4(*reinterpret_cast<device const metal::packed_ushort4*>(vh + base1)));
+        }
+
+        for (uint g = 0; g < kHeadGroup; ++g) {
+            float score[kUnroll];
+            float best = max_s[g];
+            for (uint u = 0; u < kUnroll; ++u) {
+                score[u] = metal::simd_sum(metal::dot(q0[g], k0[u]) + metal::dot(q1[g], k1[u]));
+                if (valid[u]) {
+                    best = metal::max(best, score[u]);
+                }
+            }
+            const float keep = max_s[g] == -FLT_MAX ? 0.0f : metal::precise::exp(max_s[g] - best);
+            float d = denom[g] * keep;
+            float4 a0 = acc0[g] * keep;
+            float4 a1 = acc1[g] * keep;
+            for (uint u = 0; u < kUnroll; ++u) {
+                if (valid[u]) {
+                    const float w = metal::precise::exp(score[u] - best);
+                    d += w;
+                    a0 += w * v0[u];
+                    a1 += w * v1[u];
+                }
+            }
+            max_s[g] = best;
+            denom[g] = d;
+            acc0[g] = a0;
+            acc1[g] = a1;
+        }
+    }
+
+    threadgroup float tops[kM5SimdGroups][kHeadGroup];
+    threadgroup float denoms[kM5SimdGroups][kHeadGroup];
+    threadgroup float4 sums[kM5SimdGroups][kHeadGroup][32];
+
+    for (uint g = 0; g < kHeadGroup; ++g) {
+        if (lane == 0) {
+            tops[simdgroup][g] = max_s[g];
+            denoms[simdgroup][g] = denom[g];
+        }
+        sums[simdgroup][g][lane] = acc0[g];
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    float best = -FLT_MAX;
+    float total_d = 0.0f;
+    device float* dst = nullptr;
+    if (simdgroup < kHeadGroup) {
+        const uint g = simdgroup;
+        for (uint s = 0; s < kM5SimdGroups; ++s) {
+            if (denoms[s][g] > 0.0f) {
+                best = metal::max(best, tops[s][g]);
+            }
+        }
+        float4 mixed0(0.0f);
+        if (best > -FLT_MAX) {
+            for (uint s = 0; s < kM5SimdGroups; ++s) {
+                if (denoms[s][g] > 0.0f) {
+                    const float factor = metal::precise::exp(tops[s][g] - best);
+                    total_d += denoms[s][g] * factor;
+                    mixed0 += sums[s][g][lane] * factor;
+                }
+            }
+        }
+        const uint h = hg * kHeadGroup + g;
+        dst = partials + (ulong(h) * p.chunks + chunk) * kStride;
+        *reinterpret_cast<device float4*>(dst + base0) = mixed0;
+        if (lane == 0) {
+            dst[kDim] = best;
+            dst[kDim + 1u] = total_d;
+        }
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    for (uint g = 0; g < kHeadGroup; ++g) {
+        sums[simdgroup][g][lane] = acc1[g];
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    if (simdgroup < kHeadGroup) {
+        const uint g = simdgroup;
+        float4 mixed1(0.0f);
+        if (best > -FLT_MAX) {
+            for (uint s = 0; s < kM5SimdGroups; ++s) {
+                if (denoms[s][g] > 0.0f) {
+                    const float factor = metal::precise::exp(tops[s][g] - best);
+                    mixed1 += sums[s][g][lane] * factor;
+                }
+            }
+        }
+        *reinterpret_cast<device float4*>(dst + base1) = mixed1;
+    }
+}
+
+// Merges chunk partials written by mistral5_sparse_mqa_split.
+// Grid: p.heads threadgroups of 32 threads (one SIMD group per query head).
+kernel void mistral5_sparse_mqa_merge(device const float* partials [[buffer(0)]],
+                                      device float* out [[buffer(1)]],
+                                      constant Mistral5AttnMergeParams& p [[buffer(2)]],
+                                      uint h [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kDim = MACINFER_MISTRAL5_SPLIT_DIM;
+    constexpr uint kStride = MACINFER_MISTRAL5_SPLIT_STRIDE;
+
+    if (h >= p.heads) {
+        return;
+    }
+    const uint base0 = lane * 4u;
+    const uint base1 = 128u + lane * 4u;
+    device const float* head = partials + ulong(h) * p.chunks * kStride;
+
+    float best = -FLT_MAX;
+    for (uint c = 0; c < p.chunks; ++c) {
+        device const float* part = head + ulong(c) * kStride;
+        if (part[kDim + 1u] > 0.0f) {
+            best = metal::max(best, part[kDim]);
+        }
+    }
+    float total_d = 0.0f;
+    float4 mixed0(0.0f);
+    float4 mixed1(0.0f);
+    if (best > -FLT_MAX) {
+        for (uint c = 0; c < p.chunks; ++c) {
+            device const float* part = head + ulong(c) * kStride;
+            if (part[kDim + 1u] > 0.0f) {
+                const float factor = metal::precise::exp(part[kDim] - best);
+                total_d += part[kDim + 1u] * factor;
+                mixed0 += *reinterpret_cast<device const float4*>(part + base0) * factor;
+                mixed1 += *reinterpret_cast<device const float4*>(part + base1) * factor;
+            }
+        }
+    }
+    device float* dst = out + ulong(h) * kDim;
+    const float inv = total_d > 0.0f ? (1.0f / total_d) : 0.0f;
+    *reinterpret_cast<device float4*>(dst + base0) = mixed0 * inv;
+    *reinterpret_cast<device float4*>(dst + base1) = mixed1 * inv;
 }

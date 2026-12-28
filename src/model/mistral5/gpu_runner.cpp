@@ -107,7 +107,7 @@ consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& n
     throw "unknown compile-time kernel name";
 }
 
-constexpr std::array<std::string_view, 32> kKernelNames{{
+constexpr std::array<std::string_view, 37> kKernelNames{{
     "mistral5_accum_experts_norm_f16",
     "mistral5_add",
     "mistral5_clamped_relu2",
@@ -118,24 +118,29 @@ constexpr std::array<std::string_view, 32> kKernelNames{{
     "mistral5_experts_reduce_norm",
     "mistral5_experts_w1_relu2",
     "mistral5_experts_w2_ranked",
-    "mistral5_f32_to_f16",
     "mistral5_gather_to_f16",
     "mistral5_gdp_pass",
     "mistral5_gdp_step",
     "mistral5_indexer_scores",
+    "mistral5_indexer_scores_pass",
     "mistral5_layer_norm",
     "mistral5_layer_norm_pass",
     "mistral5_matmul_bf16",
     "mistral5_matmul_bf16_f32",
     "mistral5_matmul_mxfp4",
     "mistral5_matvec_bf16",
+    "mistral5_matvec_bf16_4row",
     "mistral5_matvec_bf16_wide",
     "mistral5_rms_norm",
     "mistral5_router",
     "mistral5_sparse_mqa_attention",
+    "mistral5_sparse_mqa_merge",
     "mistral5_sparse_mqa_pass_dense",
+    "mistral5_sparse_mqa_pass_sparse",
+    "mistral5_sparse_mqa_split",
     "mistral5_store_kv_idx",
     "mistral5_topk",
+    "mistral5_topk_pass",
     "mistral5_wide_read_norm",
     "mistral5_wide_read_norm_pass",
     "mistral5_wide_write",
@@ -178,6 +183,7 @@ struct GpuBlock {
     Address shortcut_pre_norm = 0;
     GpuMatrix router;
     Address router_bias = 0;
+    std::vector<float> router_bias_cpu;
     GpuMatrix down_proj;
     Address latent_norm = 0;
     GpuMatrix up_proj;
@@ -202,6 +208,8 @@ struct PromptWorkspace {
     Address shared_y = 0;
     Address routed_latent = 0;
     Address router_logits = 0;
+    float* guess_logits_cpu = nullptr;
+    Address guess_logits = 0;
     std::int32_t* picked_cpu = nullptr;
     Address picked = 0;
     Address weights = 0;
@@ -260,9 +268,10 @@ struct GpuRunner::Impl {
     bool use_prefetch = false;
     bool unsettled = false;
 
-    // Shared indexer top-k scratch buffers across all Sparse MQA blocks.
+    // Shared indexer top-k and split-KV attention scratch buffers across Sparse MQA blocks.
     GpuBuf shared_scores;
     GpuBuf shared_positions;
+    GpuBuf shared_partials;
 
     // Scratch buffers for single-token decode (disjoint between shortcut MoE and mixer branches).
     GpuBuf embed_row_buf;
@@ -419,6 +428,9 @@ struct GpuRunner::Impl {
         if (m.rows <= kWideRows) {
             step(e, "mistral5_matvec_bf16_wide", {m.address, x, y, param(p)}, m.rows, kThreads,
                  barrier);
+        } else if (m.rows >= 1024 && (m.cols % 4) == 0) {
+            step(e, "mistral5_matvec_bf16_4row", {m.address, x, y, param(p)},
+                 groups_of(m.rows, kRowsPerGroup * 4), kThreads, barrier);
         } else {
             step(e, "mistral5_matvec_bf16", {m.address, x, y, param(p)},
                  groups_of(m.rows, kRowsPerGroup), kThreads, barrier);
@@ -527,14 +539,17 @@ struct GpuRunner::Impl {
 
     void encode_embed(Encoder* e, Address embed_rows_addr, Address dst_streams, std::size_t tokens,
                       bool barrier = true) {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t width = (hidden % 4 == 0) ? (hidden / 4) : hidden;
         const Mistral5EmbedPassParams p{
-            .hidden = u32(config.hidden_size),
+            .hidden = u32(hidden),
             .num_streams = u32(config.num_residual_streams),
             .tokens = u32(tokens),
             .pad = 0,
         };
-        step(e, "mistral5_embed_pass", {embed_rows_addr, dst_streams, param(p)},
-             groups_of(tokens * sz(config.hidden_size), kThreads), kThreads, barrier);
+        const MTL::Size grid = MTL::Size::Make(groups_of(width, 64), tokens, 1);
+        step_2d(e, "mistral5_embed_pass", {embed_rows_addr, dst_streams, param(p)}, grid, 64,
+                barrier);
     }
 
     void encode_dense_ffn(Encoder* e, const GpuMatrix& w1, const GpuMatrix& w2, Address x,
@@ -550,10 +565,13 @@ struct GpuRunner::Impl {
     }
 
     void encode_gdp(Encoder* e, const GpuBlock& g, std::int64_t pos, Address x, Address out) {
-        // Project q, k, and v first, then overlap causal conv1d with gate, decay, and beta.
+        // Project all six x-dependent inputs in one wave to keep x hot in L2 cache.
         matvec(e, g.gdp_wq, x, addr(scratch[0]), false);
         matvec(e, g.gdp_wk, x, addr(scratch[1]), false);
-        matvec(e, g.gdp_wv, x, addr(scratch[2]), true);
+        matvec(e, g.gdp_wv, x, addr(scratch[2]), false);
+        matvec(e, g.gdp_wo_gate, x, addr(scratch[3]), false);
+        matvec(e, g.gdp_w_decay, x, addr(scratch[4]), false);
+        matvec(e, g.gdp_w_beta, x, addr(scratch[5]), true);
 
         const std::uint32_t state_rows = u32(config.gdp_conv_kernel - 1);
         const std::uint32_t head = static_cast<std::uint32_t>(pos % state_rows);
@@ -569,10 +587,7 @@ struct GpuRunner::Impl {
         step(e, "mistral5_conv_step",
              {addr(scratch[0]), addr(scratch[1]), addr(scratch[2]), addr(g.conv_state), g.gdp_conv,
               addr(scratch[6]), param(cp)},
-             groups_of(channels, kThreads), kThreads, false);
-        matvec(e, g.gdp_wo_gate, x, addr(scratch[3]), false);
-        matvec(e, g.gdp_w_decay, x, addr(scratch[4]), false);
-        matvec(e, g.gdp_w_beta, x, addr(scratch[5]), true);
+             groups_of(channels, kThreads), kThreads, true);
 
         const Mistral5GdpParams gp{
             .heads = u32(config.gdp_num_v_heads),
@@ -610,7 +625,7 @@ struct GpuRunner::Impl {
                 matvec(e, g.idx_wk, x, addr(scratch[4]), false);
                 matvec(e, g.idx_weights_proj, x, addr(scratch[5]), true);
 
-                matvec(e, g.idx_wq_b, addr(scratch[3]), addr(scratch[6]), false);
+                matvec(e, g.idx_wq_b, addr(scratch[3]), addr(scratch[6]), true);
                 layer_norm(e, addr(scratch[4]), g.idx_k_norm_w, g.idx_k_norm_b, addr(scratch[3]),
                            idx_dim, config.indexer_norm_eps, true);
             } else {
@@ -659,19 +674,51 @@ struct GpuRunner::Impl {
                  MACINFER_MISTRAL5_TOPK_THREADS);
         }
 
-        const Mistral5AttnParams ap{
-            .heads = u32(config.num_heads),
-            .head_dim = u32(head_dim),
-            .count = u32(count),
-            .scale = 1.0f / std::sqrt(static_cast<float>(head_dim)),
-            .use_picked = use_picked,
-            .pad = 0,
-        };
-        step(e, "mistral5_sparse_mqa_attention",
-             {addr(scratch[0]), addr(g.k_cache), addr(g.v_cache),
-              use_picked != 0 ? addr(shared_positions) : zeros.address, addr(scratch[1]),
-              param(ap)},
-             sz(config.num_heads), kThreads);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        if (head_dim == MACINFER_MISTRAL5_SPLIT_DIM &&
+            (sz(config.num_heads) % MACINFER_MISTRAL5_SPLIT_HEAD_GROUP) == 0 && count > 0) {
+            constexpr std::size_t kMaxChunks = MACINFER_MISTRAL5_SPLIT_MAX_CHUNKS;
+            const std::size_t chunk_size = std::max<std::size_t>(
+                MACINFER_MISTRAL5_SPLIT_CHUNK, (count + kMaxChunks - 1) / kMaxChunks);
+            const std::size_t chunks = (count + chunk_size - 1) / chunk_size;
+            const Mistral5AttnSplitParams sp_split{
+                .heads = u32(config.num_heads),
+                .count = u32(count),
+                .chunks = u32(chunks),
+                .chunk = u32(chunk_size),
+                .scale = attn_scale,
+                .use_picked = use_picked,
+            };
+            const MTL::Size split_grid = MTL::Size::Make(
+                sz(config.num_heads) / MACINFER_MISTRAL5_SPLIT_HEAD_GROUP, chunks, 1);
+            step_2d(e, "mistral5_sparse_mqa_split",
+                    {addr(scratch[0]), addr(g.k_cache), addr(g.v_cache),
+                     use_picked != 0 ? addr(shared_positions) : zeros.address,
+                     addr(shared_partials), param(sp_split)},
+                    split_grid, kThreads, true);
+
+            const Mistral5AttnMergeParams mp{
+                .heads = u32(config.num_heads),
+                .chunks = u32(chunks),
+            };
+            step(e, "mistral5_sparse_mqa_merge",
+                 {addr(shared_partials), addr(scratch[1]), param(mp)}, sz(config.num_heads), 32,
+                 true);
+        } else {
+            const Mistral5AttnParams ap{
+                .heads = u32(config.num_heads),
+                .head_dim = u32(head_dim),
+                .count = u32(count),
+                .scale = attn_scale,
+                .use_picked = use_picked,
+                .pad = 0,
+            };
+            step(e, "mistral5_sparse_mqa_attention",
+                 {addr(scratch[0]), addr(g.k_cache), addr(g.v_cache),
+                  use_picked != 0 ? addr(shared_positions) : zeros.address, addr(scratch[1]),
+                  param(ap)},
+                 sz(config.num_heads), kThreads);
+        }
 
         matvec(e, g.attn_wo, addr(scratch[1]), out);
     }
@@ -731,6 +778,7 @@ struct GpuRunner::Impl {
              groups_of(g.shared_w1.rows, kThreads), kThreads, false);
 
         const bool use_bonus = options.cache_bonus > 0.0f && store != nullptr;
+        const bool gpu_guess_router = (next_moe >= 0) && !use_bonus;
         const Address bits_addr = cached_bits_addr(g.expert_layer_idx);
         const Mistral5RouterParams rp{
             .num_experts = u32(config.num_experts),
@@ -745,9 +793,9 @@ struct GpuRunner::Impl {
         step(enc, "mistral5_router",
              {addr(router_logits), g.router_bias != 0 ? g.router_bias : zeros.address,
               addr(experts_picked), addr(expert_weights), bits_addr, param(rp)},
-             1, 32, next_moe < 0);
+             1, 32, !gpu_guess_router);
 
-        if (next_moe >= 0) {
+        if (gpu_guess_router) {
             const GpuBlock& ng = blocks[sz(next_moe)];
             const Mistral5RouterParams nrp{
                 .num_experts = u32(config.num_experts),
@@ -1040,6 +1088,7 @@ struct GpuRunner::Impl {
                 put_f32(g.shortcut_pre_norm, w.moe.shortcut_pre_norm);
                 put_bf16(g.router, w.moe.router);
                 put_f32(g.router_bias, w.moe.router_bias);
+                g.router_bias_cpu.assign(w.moe.router_bias.begin(), w.moe.router_bias.end());
                 put_bf16(g.down_proj, w.moe.down_proj);
                 put_f32(g.latent_norm, w.moe.latent_norm);
                 put_bf16(g.up_proj, w.moe.up_proj);
@@ -1147,6 +1196,15 @@ struct GpuRunner::Impl {
             const std::size_t pos_count = std::min(ctx, sz(c.index_topk));
             if (auto s = alloc(shared_positions, pos_count * sizeof(std::int32_t), "mistral5 pos");
                 !s) {
+                return s;
+            }
+        }
+        if (sz(c.head_dim) == MACINFER_MISTRAL5_SPLIT_DIM &&
+            (sz(c.num_heads) % MACINFER_MISTRAL5_SPLIT_HEAD_GROUP) == 0) {
+            const std::size_t partials_bytes = sz(c.num_heads) *
+                                               MACINFER_MISTRAL5_SPLIT_MAX_CHUNKS *
+                                               MACINFER_MISTRAL5_SPLIT_STRIDE * sizeof(float);
+            if (auto s = alloc(shared_partials, partials_bytes, "mistral5 split_partials"); !s) {
                 return s;
             }
         }
@@ -1370,7 +1428,7 @@ struct GpuRunner::Impl {
             };
             step(enc, "mistral5_experts_w1_relu2",
                  {addr(routed_latent), prod_addr, addr(expert_mid), param(w1p)},
-                 k_count * groups_of(inter, kRowsPerGroup), kThreads);
+                 k_count * groups_of(inter, kRowsPerGroup * 2), kThreads);
 
             const Mistral5ExpertW2Params w2p{
                 .rows = u32(latent),
@@ -1381,7 +1439,7 @@ struct GpuRunner::Impl {
             step(enc, "mistral5_experts_w2_ranked",
                  {addr(expert_mid), prod_addr, addr(expert_weights), addr(expert_ranked),
                   param(w2p)},
-                 k_count * groups_of(latent, kRowsPerGroup), kThreads);
+                 k_count * groups_of(latent, kRowsPerGroup * 2), kThreads);
 
             const Mistral5ExpertReduceNormParams rnp{
                 .rows = u32(latent),
@@ -1530,12 +1588,72 @@ struct GpuRunner::Impl {
                 (use_prefetch && seg + 1 < moe_blocks.size()) ? moe_blocks[seg + 1] : -1;
             guesses.clear();
             if (next_moe >= 0) {
-                const auto* g_i32 = static_cast<const std::int32_t*>(guessed_picked->contents());
-                const int gcount =
-                    options.prefetch_guesses > 0
-                        ? std::min(options.prefetch_guesses, config.experts_per_token)
-                        : std::min(kDefaultPrefetchGuesses, config.experts_per_token);
-                guesses.assign(g_i32, g_i32 + gcount);
+                if (options.cache_bonus > 0.0f && store != nullptr) {
+                    const GpuBlock& ng = blocks[sz(next_moe)];
+                    const std::size_t num_exp = sz(config.num_experts);
+                    const std::size_t pick_n =
+                        sz(options.prefetch_guesses > 0
+                               ? std::min(options.prefetch_guesses, config.experts_per_token)
+                               : config.experts_per_token);
+                    const auto* logits_ptr = static_cast<const float*>(guess_logits->contents());
+                    const std::vector<bool> resident = store->cached(ng.expert_layer_idx);
+                    const bool has_bias = ng.router_bias_cpu.size() == num_exp;
+                    const bool logit_space = config.router_bias_space == RouterBiasSpace::Logit;
+
+                    constexpr std::size_t kStackMax = MACINFER_MISTRAL5_MAX_TOPK_EXPERTS;
+                    const std::size_t k = std::min({pick_n, num_exp, kStackMax});
+                    std::array<float, kStackMax> top_val{};
+                    std::array<int, kStackMax> top_id{};
+                    const auto key_of = [&](std::size_t e) {
+                        const float l = logits_ptr[e];
+                        float v = logit_space ? l : (1.0f / (1.0f + std::exp(-l)));
+                        if (has_bias) {
+                            v += ng.router_bias_cpu[e];
+                        }
+                        if (e < resident.size() && resident[e]) {
+                            v += options.cache_bonus;
+                        }
+                        return v;
+                    };
+
+                    std::size_t min_pos = 0;
+                    for (std::size_t r = 0; r < k; ++r) {
+                        top_val[r] = key_of(r);
+                        top_id[r] = static_cast<int>(r);
+                        if (top_val[r] < top_val[min_pos] ||
+                            (top_val[r] == top_val[min_pos] && top_id[r] > top_id[min_pos])) {
+                            min_pos = r;
+                        }
+                    }
+                    float min_val = top_val[min_pos];
+                    int min_id = top_id[min_pos];
+                    for (std::size_t e = k; e < num_exp; ++e) {
+                        const float v = key_of(e);
+                        if (v > min_val || (v == min_val && static_cast<int>(e) < min_id)) {
+                            top_val[min_pos] = v;
+                            top_id[min_pos] = static_cast<int>(e);
+                            min_pos = 0;
+                            for (std::size_t r = 1; r < k; ++r) {
+                                if (top_val[r] < top_val[min_pos] ||
+                                    (top_val[r] == top_val[min_pos] &&
+                                     top_id[r] > top_id[min_pos])) {
+                                    min_pos = r;
+                                }
+                            }
+                            min_val = top_val[min_pos];
+                            min_id = top_id[min_pos];
+                        }
+                    }
+                    guesses.assign(top_id.begin(), top_id.begin() + static_cast<std::ptrdiff_t>(k));
+                } else {
+                    const auto* g_i32 =
+                        static_cast<const std::int32_t*>(guessed_picked->contents());
+                    const int gcount =
+                        options.prefetch_guesses > 0
+                            ? std::min(options.prefetch_guesses, config.experts_per_token)
+                            : std::min(kDefaultPrefetchGuesses, config.experts_per_token);
+                    guesses.assign(g_i32, g_i32 + gcount);
+                }
             }
 
             experts::AcquireInfo acq_info;
@@ -1641,6 +1759,7 @@ struct GpuRunner::Impl {
         const std::size_t o_shared = take(max_m * hidden * sizeof(float));
         const std::size_t o_rlat = take(max_m * latent * sizeof(float));
         const std::size_t o_rlog = take(max_m * num_exp * sizeof(float));
+        const std::size_t o_glog = take(max_m * num_exp * sizeof(float));
         const std::size_t o_pick = take(max_m * topk * sizeof(std::int32_t));
         const std::size_t o_w = take(max_m * topk * sizeof(float));
         const std::size_t o_gtok = take(max_m * topk * sizeof(std::int32_t));
@@ -1659,6 +1778,9 @@ struct GpuRunner::Impl {
 
         const std::size_t attn_dim = sz(c.num_heads) * sz(c.head_dim);
         const std::size_t idx_q_dim = sz(c.index_heads) * sz(c.index_head_dim);
+        const std::size_t scores_pass_bytes = prompt_scores_pass_bytes(max_m);
+        const std::size_t picked_pass_bytes =
+            align256(max_m * std::max<std::size_t>(sz(c.index_topk), 1) * sizeof(std::int32_t));
         const std::size_t mqa_bytes =
             align256(max_m * attn_dim * sizeof(float)) +
             align256(max_m * sz(c.head_dim) * sizeof(float)) +
@@ -1668,8 +1790,8 @@ struct GpuRunner::Impl {
             align256(max_m * hidden * sizeof(std::uint16_t)) +
             align256(max_m * std::max<std::size_t>(idx_q_dim, 1) * sizeof(float)) +
             align256(max_m * std::max<std::size_t>(sz(c.index_heads), 1) * sizeof(float)) +
-            align256(max_m * attn_dim * sizeof(std::uint16_t)) +
-            align256(std::max<std::size_t>(attn_dim, 1) * sizeof(float));
+            align256(max_m * attn_dim * sizeof(std::uint16_t)) + scores_pass_bytes +
+            picked_pass_bytes;
 
         const std::size_t max_ffn_inter =
             std::max<std::size_t>({sz(c.intermediate_size), sz(c.shared_intermediate_size()), 1});
@@ -1698,6 +1820,7 @@ struct GpuRunner::Impl {
         ws.shared_y = o_shared;
         ws.routed_latent = o_rlat;
         ws.router_logits = o_rlog;
+        ws.guess_logits = o_glog;
         ws.picked = o_pick;
         ws.weights = o_w;
         ws.gather_tok = o_gtok;
@@ -1714,6 +1837,8 @@ struct GpuRunner::Impl {
         ws.cpu_base = cpu;
         ws.gpu_base = gpu;
         ws.embed_rows_cpu = cpu + static_cast<std::size_t>(ws.embed_rows);
+        ws.guess_logits_cpu =
+            reinterpret_cast<float*>(cpu + static_cast<std::size_t>(ws.guess_logits));
         ws.picked_cpu = ptr_i32(ws.picked);
         ws.gather_tok_cpu = ptr_i32(ws.gather_tok);
         ws.tok_slot_cpu = ptr_i32(ws.tok_slot);
@@ -1729,6 +1854,7 @@ struct GpuRunner::Impl {
         ws.shared_y = rel(ws.shared_y);
         ws.routed_latent = rel(ws.routed_latent);
         ws.router_logits = rel(ws.router_logits);
+        ws.guess_logits = rel(ws.guess_logits);
         ws.picked = rel(ws.picked);
         ws.weights = rel(ws.weights);
         ws.gather_tok = rel(ws.gather_tok);
@@ -1769,18 +1895,21 @@ struct GpuRunner::Impl {
     void encode_pass_wide_write(Encoder* e, Address cur_streams, Address update,
                                 Address extra_update, const GpuWideConn& conn, Address next_streams,
                                 std::size_t m, bool has_extra, bool barrier = true) {
+        const std::size_t hidden = sz(config.hidden_size);
+        const std::size_t width = (hidden % 4 == 0) ? (hidden / 4) : hidden;
         const Mistral5WideWritePassParams p{
-            .hidden = u32(config.hidden_size),
+            .hidden = u32(hidden),
             .num_streams = u32(config.num_residual_streams),
             .tokens = u32(m),
             .max_forget = config.wide_residual_max_forget,
             .has_extra = has_extra ? 1u : 0u,
             .pad = 0,
         };
-        step(e, "mistral5_wide_write_pass",
-             {cur_streams, update, extra_update, conn.write_logit, conn.retention_logit,
-              next_streams, param(p)},
-             groups_of(m * sz(config.hidden_size), kThreads), kThreads, barrier);
+        const MTL::Size grid = MTL::Size::Make(groups_of(width, 64), m, 1);
+        step_2d(e, "mistral5_wide_write_pass",
+                {cur_streams, update, extra_update, conn.write_logit, conn.retention_logit,
+                 next_streams, param(p)},
+                grid, 64, barrier);
     }
 
     void encode_pass_dense_ffn(Encoder* e, const GpuMatrix& w1, const GpuMatrix& w2, Address x_f16,
@@ -1789,12 +1918,13 @@ struct GpuRunner::Impl {
         const Address mid_f32 = phase_base;
         const Address mid_f16 = mid_f32 + align256(m * w1.rows * sizeof(float));
         matmul_bf16(e, w1, x_f16, mid_f32, m, true);
+        const std::size_t relu_n = m * w1.rows;
         const Mistral5ClampedRelu2Params rp{
-            .count = u32(m * w1.rows),
+            .count = u32(relu_n),
             .clamp_scale = config.clamp_scale,
         };
         step(e, "mistral5_clamped_relu2_f16_pass", {mid_f32, mid_f16, param(rp)},
-             groups_of(m * w1.rows, kThreads), kThreads, true);
+             groups_of((relu_n + 3) / 4, kThreads), kThreads, true);
         matmul_bf16(e, w2, mid_f16, out_f32, m, barrier);
     }
 
@@ -1818,7 +1948,10 @@ struct GpuRunner::Impl {
 
         matmul_bf16(e, g.gdp_wq, x_f16, q_raw, m, false);
         matmul_bf16(e, g.gdp_wk, x_f16, k_raw, m, false);
-        matmul_bf16(e, g.gdp_wv, x_f16, v_raw, m, true);
+        matmul_bf16(e, g.gdp_wv, x_f16, v_raw, m, false);
+        matmul_bf16(e, g.gdp_wo_gate, x_f16, gate, m, false);
+        matmul_bf16_f32(e, g.gdp_w_decay, x_f32, decay, m, false);
+        matmul_bf16_f32(e, g.gdp_w_beta, x_f32, beta, m, true);
 
         const Mistral5ConvPassParams cp{
             .q_width = u32(config.gdp_q_dim()),
@@ -1833,10 +1966,7 @@ struct GpuRunner::Impl {
         const std::size_t channels = sz(config.gdp_conv_channels());
         step(e, "mistral5_conv_pass",
              {q_raw, k_raw, v_raw, addr(g.conv_state), g.gdp_conv, conv_out, param(cp)},
-             groups_of(channels, kThreads), kThreads, false);
-        matmul_bf16(e, g.gdp_wo_gate, x_f16, gate, m, false);
-        matmul_bf16_f32(e, g.gdp_w_decay, x_f32, decay, m, false);
-        matmul_bf16_f32(e, g.gdp_w_beta, x_f32, beta, m, true);
+             groups_of(channels, kThreads), kThreads, true);
 
         const Mistral5GdpPassParams gp{
             .heads = u32(config.gdp_num_v_heads),
@@ -1856,6 +1986,17 @@ struct GpuRunner::Impl {
         matmul_bf16(e, g.gdp_wo, gdp_out_f16, out_f32, m, true);
     }
 
+    static constexpr std::size_t kMaxScorePassBytes = std::size_t{32} << 20;
+
+    std::size_t prompt_scores_pass_bytes(std::size_t max_m) const {
+        const std::size_t max_stride =
+            (static_cast<std::size_t>(options.max_context) + 63) / 64 * 64;
+        const std::size_t one_row = align256(std::max<std::size_t>(max_stride, 1) * sizeof(float));
+        const std::size_t full =
+            align256(max_m * std::max<std::size_t>(max_stride, 1) * sizeof(float));
+        return std::max(one_row, std::min(kMaxScorePassBytes, full));
+    }
+
     void encode_pass_sparse_mqa(Encoder* e, const GpuBlock& g, bool has_indexer,
                                 std::int64_t start_pos, Address x_f32, Address x_f16,
                                 Address phase_base, Address out_f32, std::size_t m) {
@@ -1873,6 +2014,7 @@ struct GpuRunner::Impl {
             dense_m = pos0 >= topk ? 0 : std::min<std::size_t>(m, topk - pos0);
         }
         const std::size_t sparse_m = m - dense_m;
+        const std::size_t scores_pass_bytes = prompt_scores_pass_bytes(m);
 
         Address cur_off = phase_base;
         const auto slice = [&](std::size_t bytes) {
@@ -1889,7 +2031,9 @@ struct GpuRunner::Impl {
         const Address idx_q = slice(m * std::max<std::size_t>(idx_q_dim, 1) * sizeof(float));
         const Address idx_w = slice(m * std::max<std::size_t>(idx_heads, 1) * sizeof(float));
         const Address mqa_out_f16 = slice(m * attn_dim * sizeof(std::uint16_t));
-        const Address mqa_one_f32 = slice(std::max<std::size_t>(attn_dim, 1) * sizeof(float));
+        const Address scores_pass = slice(scores_pass_bytes);
+        const Address picked_pass =
+            slice(m * std::max<std::size_t>(topk, 1) * sizeof(std::int32_t));
 
         matmul_bf16(e, g.attn_wq, x_f16, mqa_q, m, false);
         matmul_bf16(e, g.attn_wk, x_f16, mqa_k, m, false);
@@ -1958,48 +2102,126 @@ struct GpuRunner::Impl {
                     kThreads, sparse_m == 0);
         }
 
-        for (std::size_t s = 0; s < sparse_m; ++s) {
-            const std::size_t t = dense_m + s;
-            const std::size_t positions = pos0 + t + 1;
+        if (sparse_m > 0) {
+            const std::size_t max_pos = pos0 + m;
+            const std::size_t scores_stride = (max_pos + 63) / 64 * 64;
+            const std::size_t max_step = std::clamp<std::size_t>(
+                scores_pass_bytes / (scores_stride * sizeof(float)), 1, sparse_m);
 
-            const Mistral5IndexScoreParams ip{
-                .positions = u32(positions),
-                .index_heads = u32(idx_heads),
-                .index_dim = u32(idx_dim),
-                .pad = 0,
-            };
-            step(e, "mistral5_indexer_scores",
-                 {idx_q + s * idx_q_dim * sizeof(float), idx_w + s * idx_heads * sizeof(float),
-                  addr(g.idx_k_cache), addr(shared_scores), param(ip)},
-                 groups_of(positions, kThreads / 32), kThreads, true);
+            for (std::size_t s0 = 0; s0 < sparse_m; s0 += max_step) {
+                const std::size_t step_m = std::min(max_step, sparse_m - s0);
+                const std::size_t t0 = dense_m + s0;
+                const std::size_t step_start_pos = pos0 + t0;
+                const std::size_t step_max_pos = step_start_pos + step_m;
 
-            const Mistral5TopkParams tp{
-                .positions = u32(positions),
-                .topk = u32(topk),
-            };
-            step(e, "mistral5_topk", {addr(shared_scores), addr(shared_positions), param(tp)}, 1,
-                 MACINFER_MISTRAL5_TOPK_THREADS, true);
+                const Mistral5IndexScorePassParams ip{
+                    .start_pos = u32(step_start_pos),
+                    .max_positions = u32(step_max_pos),
+                    .tokens = u32(step_m),
+                    .scores_stride = u32(scores_stride),
+                    .index_heads = u32(idx_heads),
+                    .index_dim = u32(idx_dim),
+                };
+                const MTL::Size score_grid =
+                    MTL::Size::Make(groups_of(step_max_pos, kThreads / 32), step_m, 1);
+                step_2d(e, "mistral5_indexer_scores_pass",
+                        {idx_q + s0 * idx_q_dim * sizeof(float),
+                         idx_w + s0 * idx_heads * sizeof(float), addr(g.idx_k_cache), scores_pass,
+                         param(ip)},
+                        score_grid, kThreads, true);
 
-            const Mistral5AttnParams ap{
-                .heads = u32(config.num_heads),
-                .head_dim = u32(head_dim),
-                .count = u32(topk),
-                .scale = attn_scale,
-                .use_picked = 1u,
-                .pad = 0,
-            };
-            step(e, "mistral5_sparse_mqa_attention",
-                 {mqa_q + t * attn_dim * sizeof(float), addr(g.k_cache), addr(g.v_cache),
-                  addr(shared_positions), mqa_one_f32, param(ap)},
-                 sz(config.num_heads), kThreads, true);
+                const Mistral5TopkPassParams tp{
+                    .start_pos = u32(step_start_pos),
+                    .tokens = u32(step_m),
+                    .scores_stride = u32(scores_stride),
+                    .topk = u32(topk),
+                };
+                step(e, "mistral5_topk_pass", {scores_pass, picked_pass, param(tp)}, step_m,
+                     MACINFER_MISTRAL5_TOPK_THREADS, true);
 
-            const Mistral5ConvertParams cvp{.count = u32(attn_dim), .pad = 0};
-            step(e, "mistral5_f32_to_f16",
-                 {mqa_one_f32, mqa_out_f16 + t * attn_dim * sizeof(std::uint16_t), param(cvp)},
-                 groups_of(attn_dim, kThreads), kThreads, true);
+                const Mistral5AttnSparsePassParams ap{
+                    .heads = u32(config.num_heads),
+                    .head_dim = u32(head_dim),
+                    .tokens = u32(step_m),
+                    .topk = u32(topk),
+                    .scale = attn_scale,
+                    .pad = 0,
+                };
+                const MTL::Size attn_grid = MTL::Size::Make(sz(config.num_heads), step_m, 1);
+                step_2d(e, "mistral5_sparse_mqa_pass_sparse",
+                        {mqa_q + t0 * attn_dim * sizeof(float), addr(g.k_cache), addr(g.v_cache),
+                         picked_pass, mqa_out_f16 + t0 * attn_dim * sizeof(std::uint16_t),
+                         param(ap)},
+                        attn_grid, kThreads, true);
+            }
         }
 
         matmul_bf16(e, g.attn_wo, mqa_out_f16, out_f32, m, true);
+    }
+
+    void pass_prefetch(int next_moe_block, std::size_t m, const float* guess_logits_cpu,
+                       std::size_t max_likely) {
+        const GpuBlock& ng = blocks[sz(next_moe_block)];
+        if (ng.expert_layer_idx < 0 || !store || max_likely == 0) {
+            return;
+        }
+        const std::size_t num_exp = sz(config.num_experts);
+        const bool has_bias = ng.router_bias_cpu.size() == num_exp;
+        const bool logit_space = config.router_bias_space == RouterBiasSpace::Logit;
+        const auto score_of = [&](float l, std::size_t e) {
+            float s = logit_space ? l : (1.0f / (1.0f + std::exp(-l)));
+            if (has_bias) {
+                s += ng.router_bias_cpu[e];
+            }
+            return s;
+        };
+
+        std::vector<std::uint32_t> hits(num_exp, 0u);
+        for (std::size_t t = 0; t < m; ++t) {
+            const float* row = guess_logits_cpu + t * num_exp;
+            int best0 = -1;
+            int best1 = -1;
+            float val0 = -std::numeric_limits<float>::infinity();
+            float val1 = -std::numeric_limits<float>::infinity();
+            for (std::size_t e = 0; e < num_exp; ++e) {
+                const float v = score_of(row[e], e);
+                if (v > val0) {
+                    val1 = val0;
+                    best1 = best0;
+                    val0 = v;
+                    best0 = static_cast<int>(e);
+                } else if (v > val1) {
+                    val1 = v;
+                    best1 = static_cast<int>(e);
+                }
+            }
+            if (best0 >= 0) {
+                hits[static_cast<std::size_t>(best0)] += 1u;
+            }
+            if (best1 >= 0) {
+                hits[static_cast<std::size_t>(best1)] += 1u;
+            }
+        }
+
+        std::vector<int> ids;
+        ids.reserve(num_exp);
+        for (std::size_t e = 0; e < num_exp; ++e) {
+            if (hits[e] > 0) {
+                ids.push_back(static_cast<int>(e));
+            }
+        }
+        if (ids.empty()) {
+            return;
+        }
+        const std::size_t take = std::min(ids.size(), max_likely);
+        std::partial_sort(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(take), ids.end(),
+                          [&](int a, int b) {
+                              const std::uint32_t ha = hits[static_cast<std::size_t>(a)];
+                              const std::uint32_t hb = hits[static_cast<std::size_t>(b)];
+                              return ha != hb ? ha > hb : a < b;
+                          });
+        ids.resize(take);
+        store->prefetch(ng.expert_layer_idx, ids, queue->completed_value());
     }
 
     Result<std::span<const float>> run_prompt_pass(std::span<const std::int32_t> chunk,
@@ -2049,6 +2271,7 @@ struct GpuRunner::Impl {
 
         auto sample_start = wall_start;
         bool seen_moe_block = false;
+        std::size_t moe_pos = 0;
         for (int b = 0; b < config.num_blocks; ++b) {
             const BlockSpec& spec = config.blocks[sz(b)];
             const GpuBlock& g = blocks[sz(b)];
@@ -2118,6 +2341,17 @@ struct GpuRunner::Impl {
             // Shared expert runs in the same command buffer before we wait on the router picks.
             encode_pass_dense_ffn(enc, g.shared_w1, g.shared_w2, ws.normed_f16, ws.phase_base,
                                   ws.shared_y, m, false);
+
+            const int next_moe = (moe_pos + 1 < moe_blocks.size()) ? moe_blocks[moe_pos + 1] : -1;
+            ++moe_pos;
+            if (use_prefetch && next_moe >= 0) {
+                // ws.shortcut_f32 was already consumed by this block's router at block start.
+                const GpuBlock& ng = blocks[sz(next_moe)];
+                encode_pass_wide_read_norm(enc, cur_ws, ng.shortcut_read_logit,
+                                           ng.shortcut_pre_norm, ws.shortcut_f32, ws.shortcut_f16,
+                                           m, /*write_f32=*/true, /*write_f16=*/false, true);
+                matmul_bf16_f32(enc, ng.router, ws.shortcut_f32, ws.guess_logits, m, false);
+            }
 
             const std::uint64_t router_val = queue->submit(*list);
             allowed_submits.emplace_back(router_val, metal::host_time_seconds());
@@ -2208,8 +2442,11 @@ struct GpuRunner::Impl {
                                               ? half_pool
                                               : std::min(half_pool, streaming_batch);
 
-            for (std::size_t u0 = 0; u0 < unique_experts.size(); u0 += max_batch) {
+            std::uint64_t last_sub_val = 0;
+            for (std::size_t u0 = 0, chunk_idx = 0; u0 < unique_experts.size();
+                 u0 += max_batch, ++chunk_idx) {
                 const std::size_t u1 = std::min(unique_experts.size(), u0 + max_batch);
+                const bool is_last = (u1 == unique_experts.size());
                 const auto sub_experts = std::span<const int>(unique_experts).subspan(u0, u1 - u0);
                 const std::uint64_t next_submit = queue->last_submitted_value() + 1;
                 experts::AcquireInfo acq_info;
@@ -2220,30 +2457,28 @@ struct GpuRunner::Impl {
                 if (!acquisition) {
                     return forward_error(acquisition);
                 }
-                while (!acquisition->done()) {
-                    double waited = 0;
-                    if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
-                        return forward_error(ready);
-                    }
-                    profile.expert_wait_seconds += waited;
-                }
-                profile.expert_hits += static_cast<std::uint64_t>(acq_info.hits);
-                profile.expert_misses += static_cast<std::uint64_t>(acq_info.misses);
 
+                cur_params = &*arenas[chunk_idx % 2];
+                cur_params->reset();
                 list = queue->begin("mistral5 prompt experts");
                 if (!list) {
+                    while (!acquisition->done() && store->wait_any(*acquisition)) {
+                    }
                     return forward_error(list);
                 }
                 enc = list->compute();
 
                 if (u0 == 0) {
+                    const std::size_t gather_width = (latent % 4 == 0) ? (latent / 4) : latent;
                     const Mistral5GatherParams gp{
                         .cols = u32(latent),
                         .count = u32(total_assign),
                     };
-                    step(enc, "mistral5_gather_to_f16",
-                         {ws.routed_latent, ws.gather_tok, gather_x_f16, param(gp)},
-                         groups_of(total_assign * latent, kThreads), kThreads, true);
+                    const MTL::Size g_grid =
+                        MTL::Size::Make(groups_of(gather_width, 64), total_assign, 1);
+                    step_2d(enc, "mistral5_gather_to_f16",
+                            {ws.routed_latent, ws.gather_tok, gather_x_f16, param(gp)}, g_grid, 64,
+                            true);
                 }
 
                 const std::size_t row_begin = unique_offsets[u0];
@@ -2261,14 +2496,15 @@ struct GpuRunner::Impl {
                 }
                 metal::barrier(enc);
 
+                const std::size_t relu_n = sub_rows * inter;
                 const Mistral5ClampedRelu2Params rp{
-                    .count = u32(sub_rows * inter),
+                    .count = u32(relu_n),
                     .clamp_scale = config.clamp_scale,
                 };
                 step(enc, "mistral5_clamped_relu2_f16_pass",
                      {moe_mid_f32 + row_begin * inter * sizeof(float),
                       moe_mid_f16 + row_begin * inter * sizeof(std::uint16_t), param(rp)},
-                     groups_of(sub_rows * inter, kThreads), kThreads, true);
+                     groups_of((relu_n + 3) / 4, kThreads), kThreads, true);
 
                 for (std::size_t u = u0; u < u1; ++u) {
                     const Mistral5ExpertProduct prod = expert_product(acquisition->slots[u - u0]);
@@ -2280,43 +2516,82 @@ struct GpuRunner::Impl {
                 }
                 metal::barrier(enc);
 
-                if (u1 < unique_experts.size()) {
-                    const std::uint64_t sub_val = queue->submit(*list);
-                    allowed_submits.emplace_back(sub_val, metal::host_time_seconds());
-                    profile.submits += 1;
-                    if (use_prefetch) {
-                        const std::size_t u2 = std::min(unique_experts.size(), u1 + max_batch);
-                        const auto next_sub =
-                            std::span<const int>(unique_experts).subspan(u1, u2 - u1);
-                        store->prefetch(g.expert_layer_idx, next_sub, queue->completed_value());
+                if (is_last) {
+                    const Mistral5AccumExpertsParams ap{
+                        .cols = u32(latent),
+                        .tokens = u32(m),
+                        .topk = u32(topk),
+                        .eps = config.rms_norm_eps,
+                    };
+                    step(enc, "mistral5_accum_experts_norm_f16",
+                         {gather_y, ws.tok_slot, ws.weights, g.latent_norm, latent_f16, accum_tmp,
+                          param(ap)},
+                         m, kThreads, true);
+
+                    matmul_bf16(enc, g.up_proj, latent_f16, ws.block_out, m, true);
+                    encode_pass_wide_write(enc, cur_ws, ws.block_out, ws.shared_y, g.ffn_conn,
+                                           next_ws, m, true, false);
+                }
+
+                const std::uint64_t gate_at = ++gate_value;
+                const std::uint64_t sub_val = queue->submit_gated(*list, gate_event.get(), gate_at);
+                profile.submits += 1;
+                const auto fail_open = [&](Error error) -> Result<std::span<const float>> {
+                    gate_event->setSignaledValue(gate_at);
+                    (void)queue->wait(sub_val, kWaitTimeout);
+                    return std::unexpected(std::move(error));
+                };
+
+                if (use_prefetch && !is_last) {
+                    const std::size_t u2 = std::min(unique_experts.size(), u1 + max_batch);
+                    const auto next_sub = std::span<const int>(unique_experts).subspan(u1, u2 - u1);
+                    store->prefetch(g.expert_layer_idx, next_sub, queue->completed_value());
+                }
+
+                while (!acquisition->done()) {
+                    double waited = 0;
+                    if (auto ready = store->wait_any(*acquisition, &waited); !ready) {
+                        return fail_open(ready.error());
                     }
+                    profile.expert_wait_seconds += waited;
+                }
+                profile.expert_hits += static_cast<std::uint64_t>(acq_info.hits);
+                profile.expert_misses += static_cast<std::uint64_t>(acq_info.misses);
+
+                if (last_sub_val != 0) {
                     const auto sw = std::chrono::steady_clock::now();
-                    if (!queue->wait(sub_val, kWaitTimeout)) {
-                        return fail(ErrorCode::Timeout, "GPU timed out at prompt MoE sub-batch");
+                    if (!queue->wait(last_sub_val, kWaitTimeout)) {
+                        return fail_open(
+                            Error{ErrorCode::Timeout, "GPU timed out at prompt MoE sub-batch"});
                     }
                     profile.gpu_wait_seconds +=
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - sw)
                             .count();
-                    reset_arena0_if_idle();
                 }
+
+                gate_event->setSignaledValue(gate_at);
+                allowed_submits.emplace_back(sub_val, metal::host_time_seconds());
+                last_sub_val = sub_val;
             }
 
-            const Mistral5AccumExpertsParams ap{
-                .cols = u32(latent),
-                .tokens = u32(m),
-                .topk = u32(topk),
-                .eps = config.rms_norm_eps,
-            };
-            step(enc, "mistral5_accum_experts_norm_f16",
-                 {gather_y, ws.tok_slot, ws.weights, g.latent_norm, latent_f16, accum_tmp,
-                  param(ap)},
-                 m, kThreads, true);
-
-            matmul_bf16(enc, g.up_proj, latent_f16, ws.block_out, m, true);
-            const bool more_work = (b + 1 < config.num_blocks) || compute_logits;
-            encode_pass_wide_write(enc, cur_ws, ws.block_out, ws.shared_y, g.ffn_conn, next_ws, m,
-                                   true, more_work);
+            if (use_prefetch && next_moe >= 0) {
+                pass_prefetch(next_moe, m, ws.guess_logits_cpu, streaming_batch);
+            }
+            if (last_sub_val != 0) {
+                const auto sw = std::chrono::steady_clock::now();
+                if (!queue->wait(last_sub_val, kWaitTimeout)) {
+                    return fail(ErrorCode::Timeout, "GPU timed out at prompt MoE final sub-batch");
+                }
+                profile.gpu_wait_seconds +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - sw).count();
+            }
             std::swap(cur_ws, next_ws);
+            reset_arena0_if_idle();
+            list = queue->begin("mistral5 prompt pass");
+            if (!list) {
+                return forward_error(list);
+            }
+            enc = list->compute();
         }
 
         if (compute_logits) {

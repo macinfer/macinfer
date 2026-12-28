@@ -58,6 +58,7 @@ Reader::RequestId Reader::submit(std::uint64_t offset, std::span<std::byte> targ
         start += size;
     } while (start < target.size());
     request->remaining = chunks.size();
+    const std::size_t count = chunks.size();
     RequestId id = 0;
     {
         const std::scoped_lock lock(mutex_);
@@ -69,7 +70,11 @@ Reader::RequestId Reader::submit(std::uint64_t offset, std::span<std::byte> targ
             queue.push_back(std::move(c));
         }
     }
-    ready_.notify_all();
+    if (count == 1) {
+        ready_.notify_one();
+    } else {
+        ready_.notify_all();
+    }
     return id;
 }
 
@@ -78,16 +83,19 @@ bool Reader::promote(RequestId id) {
     {
         const std::scoped_lock lock(mutex_);
         // Stable: the chunks keep their order, and the other prefetches keep theirs.
-        std::deque<Chunk> kept;
-        for (auto& chunk : prefetch_) {
-            if (chunk.request->id == id) {
-                demand_.push_back(std::move(chunk));
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < prefetch_.size(); ++read) {
+            if (prefetch_[read].request->id == id) {
+                demand_.push_back(std::move(prefetch_[read]));
                 moved = true;
             } else {
-                kept.push_back(std::move(chunk));
+                if (write != read) {
+                    prefetch_[write] = std::move(prefetch_[read]);
+                }
+                ++write;
             }
         }
-        prefetch_ = std::move(kept);
+        prefetch_.erase(prefetch_.begin() + static_cast<std::ptrdiff_t>(write), prefetch_.end());
         stats_.promoted += moved ? 1 : 0;
     }
     return moved;

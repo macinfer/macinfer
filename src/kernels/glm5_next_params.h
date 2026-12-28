@@ -20,6 +20,11 @@
 #define MACINFER_GLM5_NEXT_TOPK_THREADS 1024
 #define MACINFER_GLM5_NEXT_ATTN_SIMDGROUPS 8
 
+#define MACINFER_GLM5_NEXT_MATMUL_TILE_TOKENS 32
+#define MACINFER_GLM5_NEXT_MATMUL_TILE_OUTPUTS 128
+#define MACINFER_GLM5_NEXT_MATMUL_SIMDGROUPS 4
+#define MACINFER_GLM5_NEXT_MATMUL_THREADS (MACINFER_GLM5_NEXT_MATMUL_SIMDGROUPS * 32)
+
 // Function constant indices for Metal pipeline specialization.
 // Indices are shared across engine.metallib, so GLM-5.3-Flash uses the 150..189 range.
 #define MACINFER_GLM5_NEXT_FC_HIDDEN 150
@@ -58,6 +63,34 @@ struct Glm5NextCountParams {
 
 // y = W x for a BF16 matrix W [rows][cols] and float32 vector x. cols is a multiple of 4.
 struct Glm5NextMatvecParams {
+    u32 rows;
+    u32 cols;
+};
+
+struct Glm5NextMatmulParams {
+    u32 rows;
+    u32 cols;
+    u32 tokens;
+    u32 x_stride;
+    u32 y_stride;
+    u32 pad;
+};
+
+struct Glm5NextFp8MatmulParams {
+    u32 rows;
+    u32 cols;
+    u32 tokens;
+    u32 x_stride;
+    u32 y_stride;
+    u32 scale_cols;
+};
+
+struct Glm5NextSwigluParams {
+    u32 count;
+    float limit;
+};
+
+struct Glm5NextGatherParams {
     u32 rows;
     u32 cols;
 };

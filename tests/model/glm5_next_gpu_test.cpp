@@ -232,6 +232,25 @@ TEST_F(Glm5NextGpu, PromptPassMatchesTokenByTokenDecode) {
     ASSERT_TRUE(got_next) << got_next.error().describe();
     const std::vector<float> actual_follow(got_next->begin(), got_next->end());
     test::expect_close_rows(actual_follow, expected_follow, vocab, 2e-5f, "post-prompt decode");
+
+    // Also test a 15-token pass (>= 8) so the Metal 4 matmul2d dense, shared, router, and expert
+    // paths all execute.
+    auto matmul_runner = GpuRunner::open(dir_.path(), {
+                                                          .cache_bytes = 9 * index->slot_size(),
+                                                          .metallib = MACINFER_METALLIB_PATH,
+                                                          .prompt_pass_tokens = 15,
+                                                      });
+    ASSERT_TRUE(matmul_runner) << matmul_runner.error().describe();
+    auto matmul_prefix = (*matmul_runner)->prompt(std::span(tokens).first(15));
+    ASSERT_TRUE(matmul_prefix) << matmul_prefix.error().describe();
+    EXPECT_EQ((*matmul_runner)->position(), 15);
+    test::expect_close_rows(std::vector<float>(matmul_prefix->begin(), matmul_prefix->end()),
+                            expected_prefix, vocab, 2e-4f, "matmul2d prompt prefix");
+
+    auto matmul_next = (*matmul_runner)->decode(tokens[15]);
+    ASSERT_TRUE(matmul_next) << matmul_next.error().describe();
+    test::expect_close_rows(std::vector<float>(matmul_next->begin(), matmul_next->end()),
+                            expected_follow, vocab, 2e-4f, "matmul2d post-prompt decode");
 }
 
 } // namespace

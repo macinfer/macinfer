@@ -30,6 +30,7 @@
 #include "qwen4_matmul.h"
 #include "qwen4_prompt.h"
 #include "glm5_next_ops.h"
+#include "glm5_next_matmul.h"
 #include "glm5_next_kda.h"
 #include "glm5_next_dsa.h"
 #include "gemma4_ops.h"

@@ -105,17 +105,31 @@ consteval std::uint8_t find_table_index(const std::array<std::string_view, N>& n
 }
 
 // Model-constant kernels resolved to flat array indices at compile time.
-constexpr std::array<std::string_view, 20> kKernelNames{{
-    "glm5_next_conv_step",        "glm5_next_dsa_attention",
-    "glm5_next_expert_down_pass", "glm5_next_expert_gate_up_pass",
-    "glm5_next_expert_sum_pass",  "glm5_next_experts_down",
-    "glm5_next_experts_gate_up",  "glm5_next_hc_head",
-    "glm5_next_hc_mixes",         "glm5_next_hc_post",
-    "glm5_next_hc_pre",           "glm5_next_indexer_compress",
-    "glm5_next_indexer_scores",   "glm5_next_indexer_store_open",
-    "glm5_next_kda_step",         "glm5_next_mla_absorb_q",
-    "glm5_next_mla_expand_v",     "glm5_next_router",
-    "glm5_next_store_latent",     "glm5_next_topk",
+constexpr std::array<std::string_view, 24> kKernelNames{{
+    "glm5_next_clamped_swiglu_pass",
+    "glm5_next_conv_step",
+    "glm5_next_dsa_attention",
+    "glm5_next_expert_down_pass",
+    "glm5_next_expert_gate_up_pass",
+    "glm5_next_expert_sum_pass",
+    "glm5_next_experts_down",
+    "glm5_next_experts_gate_up",
+    "glm5_next_gather_rows_pass",
+    "glm5_next_hc_head",
+    "glm5_next_hc_mixes",
+    "glm5_next_hc_post",
+    "glm5_next_hc_pre",
+    "glm5_next_indexer_compress",
+    "glm5_next_indexer_scores",
+    "glm5_next_indexer_store_open",
+    "glm5_next_kda_step",
+    "glm5_next_matmul_bf16_f32",
+    "glm5_next_matmul_fp8_f32",
+    "glm5_next_mla_absorb_q",
+    "glm5_next_mla_expand_v",
+    "glm5_next_router",
+    "glm5_next_store_latent",
+    "glm5_next_topk",
 }};
 
 struct KernelId {
@@ -258,6 +272,10 @@ struct GpuRunner::Impl {
     GpuBuf pass_products;
     GpuBuf pass_eh;
     GpuBuf pass_ed;
+    GpuBuf pass_mlp_gate;
+    GpuBuf pass_mlp_up;
+    GpuBuf pass_router_logits;
+    GpuBuf pass_ex;
 
     std::vector<int> picked;
     std::vector<int> guesses;
@@ -449,6 +467,54 @@ struct GpuRunner::Impl {
         if (barrier) {
             metal::barrier(e);
         }
+    }
+
+    void step_2d(Encoder* e, KernelId id, std::initializer_list<Address> args, MTL::Size grid,
+                 std::size_t threads, bool barrier = true) {
+        metal::dispatch(e, table.get(), pipeline(id), args, grid, threads);
+        if (barrier) {
+            metal::barrier(e);
+        }
+    }
+
+    void matmul_bf16(Encoder* e, const GpuMatrix& w, Address x, Address y, std::size_t tokens,
+                     bool barrier = true) {
+        const Glm5NextMatmulParams p{
+            .rows = u32(w.rows),
+            .cols = u32(w.cols),
+            .tokens = u32(tokens),
+            .x_stride = u32(w.cols),
+            .y_stride = u32(w.rows),
+            .pad = 0,
+        };
+        const MTL::Size grid =
+            MTL::Size::Make(groups_of(w.rows, MACINFER_GLM5_NEXT_MATMUL_TILE_OUTPUTS),
+                            groups_of(tokens, MACINFER_GLM5_NEXT_MATMUL_TILE_TOKENS), 1);
+        step_2d(e, "glm5_next_matmul_bf16_f32", {x, w.address, y, param(p)}, grid,
+                MACINFER_GLM5_NEXT_MATMUL_THREADS, barrier);
+    }
+
+    void matmul_fp8(Encoder* e, Address codes, Address scales, std::size_t rows, std::size_t cols,
+                    std::size_t scale_cols, Address x, Address y, std::size_t tokens,
+                    bool barrier = true) {
+        const Glm5NextFp8MatmulParams p{
+            .rows = u32(rows),
+            .cols = u32(cols),
+            .tokens = u32(tokens),
+            .x_stride = u32(cols),
+            .y_stride = u32(rows),
+            .scale_cols = u32(scale_cols),
+        };
+        const MTL::Size grid =
+            MTL::Size::Make(groups_of(rows, MACINFER_GLM5_NEXT_MATMUL_TILE_OUTPUTS),
+                            groups_of(tokens, MACINFER_GLM5_NEXT_MATMUL_TILE_TOKENS), 1);
+        step_2d(e, "glm5_next_matmul_fp8_f32", {x, codes, scales, y, param(p)}, grid,
+                MACINFER_GLM5_NEXT_MATMUL_THREADS, barrier);
+    }
+
+    void matmul_fp8(Encoder* e, const GpuFp8Matrix& w, Address x, Address y, std::size_t tokens,
+                    bool barrier = true) {
+        matmul_fp8(e, w.codes, w.scales, w.rows, w.cols, w.scale_cols, x, y, tokens, barrier);
     }
 
     void elementwise(Encoder* e, KernelId id, std::initializer_list<Address> args,
@@ -1120,6 +1186,33 @@ struct GpuRunner::Impl {
                 !s) {
                 return s;
             }
+            const std::size_t shared_inter =
+                inter * std::max<std::size_t>(sz(c.num_shared_experts), 1);
+            const std::size_t max_mlp_elems = std::max<std::size_t>({
+                T * sz(c.intermediate_size),
+                T * shared_inter,
+                pass_scratch_rows * inter,
+                1,
+            });
+            if (auto s =
+                    alloc(pass_mlp_gate, max_mlp_elems * sizeof(float), "glm5_next pass_mlp_gate");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_mlp_up, max_mlp_elems * sizeof(float), "glm5_next pass_mlp_up");
+                !s) {
+                return s;
+            }
+            if (auto s = alloc(pass_router_logits, T * sz(c.num_experts) * sizeof(float),
+                               "glm5_next pass_router_logits");
+                !s) {
+                return s;
+            }
+            if (auto s =
+                    alloc(pass_ex, pass_scratch_rows * hidden * sizeof(float), "glm5_next pass_ex");
+                !s) {
+                return s;
+            }
         }
         picked.resize(sz(c.experts_per_token));
         return {};
@@ -1524,20 +1617,73 @@ struct GpuRunner::Impl {
                 encode_hc_pre(enc, g.ffn_hc, next_t, addr(collapsed), post_t, comb_t);
                 rms_norm(enc, addr(collapsed), g.post_attention_layernorm, normed_t, hidden,
                          config.rms_norm_eps);
+            }
 
-                if (!config.is_moe(l)) {
-                    encode_fp8_mlp(enc, g.dense_gate, g.dense_up, g.dense_down, normed_t,
-                                   addr(block_out));
-                    encode_hc_post(enc, addr(block_out), next_t, post_t, comb_t, cur_t);
+            if (!config.is_moe(l)) {
+                if (T >= 8 && (g.dense_gate.cols % 32) == 0 && (g.dense_down.cols % 32) == 0) {
+                    matmul_fp8(enc, g.dense_gate, addr(pass_normed), addr(pass_mlp_gate), T, false);
+                    matmul_fp8(enc, g.dense_up, addr(pass_normed), addr(pass_mlp_up), T, true);
+                    const Glm5NextSwigluParams sp{
+                        .count = u32(T * g.dense_gate.rows),
+                        .limit = config.swiglu_limit,
+                    };
+                    elementwise(
+                        enc, "glm5_next_clamped_swiglu_pass",
+                        {addr(pass_mlp_gate), addr(pass_mlp_up), addr(pass_mlp_gate), param(sp)},
+                        T * g.dense_gate.rows, true);
+                    matmul_fp8(enc, g.dense_down, addr(pass_mlp_gate), addr(pass_block_out), T,
+                               true);
                 } else {
-                    encode_fp8_mlp(enc, g.shared_gate, g.shared_up, g.shared_down, normed_t,
-                                   addr(pass_shared_y, t * hidden));
-                    matvec(enc, g.router, normed_t, addr(scratch[1]));
-                    const Address ids_t = pass_ids.address + t * k_count * sizeof(std::uint32_t);
-                    const Address wts_t = addr(pass_weights, t * k_count);
-                    step(enc, "glm5_next_router",
-                         {addr(scratch[1]), g.router_bias, ids_t, wts_t, param(rp)}, 1,
-                         MACINFER_GLM5_NEXT_ROUTER_THREADS);
+                    for (std::size_t t = 0; t < T; ++t) {
+                        encode_fp8_mlp(enc, g.dense_gate, g.dense_up, g.dense_down,
+                                       addr(pass_normed, t * hidden),
+                                       addr(pass_block_out, t * hidden));
+                    }
+                }
+                for (std::size_t t = 0; t < T; ++t) {
+                    encode_hc_post(enc, addr(pass_block_out, t * hidden), addr(next, t * width),
+                                   addr(pass_hc_post, t * hc), addr(pass_hc_comb, t * hc * hc),
+                                   addr(cur, t * width));
+                }
+            } else {
+                if (T >= 8 && (g.shared_gate.cols % 32) == 0 && (g.shared_down.cols % 32) == 0) {
+                    matmul_fp8(enc, g.shared_gate, addr(pass_normed), addr(pass_mlp_gate), T,
+                               false);
+                    matmul_fp8(enc, g.shared_up, addr(pass_normed), addr(pass_mlp_up), T, false);
+                    matmul_bf16(enc, g.router, addr(pass_normed), addr(pass_router_logits), T,
+                                true);
+                    const Glm5NextSwigluParams sp{
+                        .count = u32(T * g.shared_gate.rows),
+                        .limit = config.swiglu_limit,
+                    };
+                    elementwise(
+                        enc, "glm5_next_clamped_swiglu_pass",
+                        {addr(pass_mlp_gate), addr(pass_mlp_up), addr(pass_mlp_gate), param(sp)},
+                        T * g.shared_gate.rows, true);
+                    matmul_fp8(enc, g.shared_down, addr(pass_mlp_gate), addr(pass_shared_y), T,
+                               false);
+                    for (std::size_t t = 0; t < T; ++t) {
+                        const Address ids_t =
+                            pass_ids.address + t * k_count * sizeof(std::uint32_t);
+                        const Address wts_t = addr(pass_weights, t * k_count);
+                        step(enc, "glm5_next_router",
+                             {addr(pass_router_logits, t * sz(config.num_experts)), g.router_bias,
+                              ids_t, wts_t, param(rp)},
+                             1, MACINFER_GLM5_NEXT_ROUTER_THREADS, t + 1 == T);
+                    }
+                } else {
+                    for (std::size_t t = 0; t < T; ++t) {
+                        const Address normed_t = addr(pass_normed, t * hidden);
+                        encode_fp8_mlp(enc, g.shared_gate, g.shared_up, g.shared_down, normed_t,
+                                       addr(pass_shared_y, t * hidden));
+                        matvec(enc, g.router, normed_t, addr(scratch[1]));
+                        const Address ids_t =
+                            pass_ids.address + t * k_count * sizeof(std::uint32_t);
+                        const Address wts_t = addr(pass_weights, t * k_count);
+                        step(enc, "glm5_next_router",
+                             {addr(scratch[1]), g.router_bias, ids_t, wts_t, param(rp)}, 1,
+                             MACINFER_GLM5_NEXT_ROUTER_THREADS);
+                    }
                 }
             }
 
@@ -1653,37 +1799,78 @@ struct GpuRunner::Impl {
                 }
                 Encoder* cenc = chunk_list->compute();
 
-                const std::size_t gu_groups = groups_of(inter, kRowsPerGroup);
-                const Glm5NextPassExpertParams gu_p{
-                    .hidden = u32(hidden),
-                    .inter = u32(inter),
-                    .rows = u32(chunk_rows),
-                    .groups_per_row = u32(gu_groups),
-                    .block_rows = u32(kFp8Block),
-                    .block_cols = u32(kFp8Block),
-                    .limit = config.swiglu_limit,
-                    .pad = 0,
-                };
-                step(cenc, "glm5_next_expert_gate_up_pass",
-                     {addr(pass_normed), addr(pass_eh), pass_products.address, pass_rows.address,
-                      param(gu_p)},
-                     chunk_rows * gu_groups, kThreads);
+                const bool use_matmul = (hidden % 32) == 0 && (inter % 32) == 0 && chunk_rows >= 8;
+                if (use_matmul) {
+                    const Glm5NextGatherParams gp{.rows = u32(chunk_rows), .cols = u32(hidden)};
+                    step_2d(cenc, "glm5_next_gather_rows_pass",
+                            {addr(pass_normed), pass_rows.address, addr(pass_ex), param(gp)},
+                            MTL::Size::Make(groups_of(hidden, 64), chunk_rows, 1), 64, true);
 
-                const std::size_t dn_groups = groups_of(hidden, kRowsPerGroup);
-                const Glm5NextPassExpertParams dn_p{
-                    .hidden = u32(hidden),
-                    .inter = u32(inter),
-                    .rows = u32(chunk_rows),
-                    .groups_per_row = u32(dn_groups),
-                    .block_rows = u32(kFp8Block),
-                    .block_cols = u32(kFp8Block),
-                    .limit = config.swiglu_limit,
-                    .pad = 0,
-                };
-                step(cenc, "glm5_next_expert_down_pass",
-                     {addr(pass_eh), addr(pass_ed), pass_products.address, pass_rows.address,
-                      param(dn_p)},
-                     chunk_rows * dn_groups, kThreads);
+                    const std::size_t hidden_sc = groups_of(hidden, kFp8Block);
+                    const std::size_t inter_sc = groups_of(inter, kFp8Block);
+                    for (std::size_t i = first; i < end; ++i) {
+                        const Glm5NextExpertProduct& prod = prods[i - first];
+                        const std::size_t off = groups[i].first - row0;
+                        const std::size_t cnt = groups[i].count;
+                        matmul_fp8(cenc, prod.gate, prod.gate_scales, inter, hidden, hidden_sc,
+                                   addr(pass_ex, off * hidden), addr(pass_mlp_gate, off * inter),
+                                   cnt, false);
+                        matmul_fp8(cenc, prod.up, prod.up_scales, inter, hidden, hidden_sc,
+                                   addr(pass_ex, off * hidden), addr(pass_mlp_up, off * inter), cnt,
+                                   false);
+                    }
+                    metal::barrier(cenc);
+
+                    const Glm5NextSwigluParams sp{
+                        .count = u32(chunk_rows * inter),
+                        .limit = config.swiglu_limit,
+                    };
+                    elementwise(cenc, "glm5_next_clamped_swiglu_pass",
+                                {addr(pass_mlp_gate), addr(pass_mlp_up), addr(pass_eh), param(sp)},
+                                chunk_rows * inter, true);
+
+                    for (std::size_t i = first; i < end; ++i) {
+                        const Glm5NextExpertProduct& prod = prods[i - first];
+                        const std::size_t off = groups[i].first - row0;
+                        const std::size_t cnt = groups[i].count;
+                        matmul_fp8(cenc, prod.down, prod.down_scales, hidden, inter, inter_sc,
+                                   addr(pass_eh, off * inter), addr(pass_ed, off * hidden), cnt,
+                                   false);
+                    }
+                    metal::barrier(cenc);
+                } else {
+                    const std::size_t gu_groups = groups_of(inter, kRowsPerGroup);
+                    const Glm5NextPassExpertParams gu_p{
+                        .hidden = u32(hidden),
+                        .inter = u32(inter),
+                        .rows = u32(chunk_rows),
+                        .groups_per_row = u32(gu_groups),
+                        .block_rows = u32(kFp8Block),
+                        .block_cols = u32(kFp8Block),
+                        .limit = config.swiglu_limit,
+                        .pad = 0,
+                    };
+                    step(cenc, "glm5_next_expert_gate_up_pass",
+                         {addr(pass_normed), addr(pass_eh), pass_products.address,
+                          pass_rows.address, param(gu_p)},
+                         chunk_rows * gu_groups, kThreads);
+
+                    const std::size_t dn_groups = groups_of(hidden, kRowsPerGroup);
+                    const Glm5NextPassExpertParams dn_p{
+                        .hidden = u32(hidden),
+                        .inter = u32(inter),
+                        .rows = u32(chunk_rows),
+                        .groups_per_row = u32(dn_groups),
+                        .block_rows = u32(kFp8Block),
+                        .block_cols = u32(kFp8Block),
+                        .limit = config.swiglu_limit,
+                        .pad = 0,
+                    };
+                    step(cenc, "glm5_next_expert_down_pass",
+                         {addr(pass_eh), addr(pass_ed), pass_products.address, pass_rows.address,
+                          param(dn_p)},
+                         chunk_rows * dn_groups, kThreads);
+                }
 
                 const Glm5NextPassSumParams sum_p{
                     .tokens = u32(T),

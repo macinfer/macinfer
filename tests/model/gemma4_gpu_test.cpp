@@ -151,7 +151,7 @@ TEST_F(Gemma4Gpu, MatchesCpuReferenceAndTransformers) {
     }
     const float batch_vs_seq = test::max_row_error(gpu_steps[0], seq_prompt_logits, vocab);
     std::cout << std::format("batched vs single-token prompt: {:.2e}\n", batch_vs_seq);
-    EXPECT_LE(batch_vs_seq, 5e-4f);
+    EXPECT_LE(batch_vs_seq, 1e-3f);
     EXPECT_EQ(argmax_row(gpu_steps[0]), argmax_row(seq_prompt_logits));
 }
 

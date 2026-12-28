@@ -15,6 +15,11 @@
 // 4-float header (top, total, pad, pad) keeps the float4 accumulator rows 16-byte aligned.
 #define MACINFER_GEMMA4_SPLIT_STRIDE (4u + MACINFER_GEMMA4_MAX_HEAD_DIM)
 
+#define MACINFER_GEMMA4_MATMUL_TILE_TOKENS 32
+#define MACINFER_GEMMA4_MATMUL_TILE_OUTPUTS 128
+#define MACINFER_GEMMA4_MATMUL_SIMDGROUPS 4
+#define MACINFER_GEMMA4_MATMUL_THREADS (MACINFER_GEMMA4_MATMUL_SIMDGROUPS * 32)
+
 #ifdef __METAL_VERSION__
 using g4_u32 = uint;
 using g4_i32 = int;
@@ -53,6 +58,15 @@ struct Gemma4MatvecParams {
     g4_u32 cols;
     g4_u32 tokens;
     g4_u32 _pad;
+};
+
+struct Gemma4MatmulParams {
+    g4_u32 rows;
+    g4_u32 cols;
+    g4_u32 tokens;
+    g4_u32 x_stride;
+    g4_u32 y_stride;
+    g4_u32 pad;
 };
 
 struct Gemma4CountParams {

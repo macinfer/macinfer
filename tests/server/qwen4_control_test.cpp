@@ -7,8 +7,14 @@
 
 #include <httplib.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -561,6 +567,133 @@ TEST_F(Qwen4Control, ServesTheControlApiOverHttp) {
     // The stop of the server ends the event stream.
     status.close();
     listener.join();
+    http.stop();
+}
+
+// Closing the TCP socket on a non-streaming request or a stalled streaming request cancels
+// the running job so the engine returns to ready instead of decoding for a vanished client.
+TEST_F(Qwen4Control, ClientDisconnectCancelsNonStreamingAndStreamingRequests) {
+    FakeModel fake(tokenizer_->vocab_size());
+    StatusBoard status;
+    ModelHost host(loader(fake, 16384), status);
+    ASSERT_TRUE(host.load({.path = "/models/fake"}));
+    ASSERT_TRUE(host.acquire(10'000ms));
+
+    ServerOptions options;
+    options.port = 0;
+    options.api_key = "secret";
+    options.family = "qwen4";
+    // Long keep-alive proves the streaming route detects a closed peer on its short slice
+    // rather than waiting the full keep-alive interval.
+    options.keep_alive = std::chrono::seconds(15);
+    options.load_wait = std::chrono::milliseconds(10'000);
+    HttpServer http(host, status, options);
+    ASSERT_TRUE(http.bind());
+    std::jthread serving([&] { (void)http.listen(); });
+
+    const auto send_raw = [&](std::string_view path, std::string_view body) -> int {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return -1;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<std::uint16_t>(http.port()));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        const std::string req = std::format("POST {} HTTP/1.1\r\n"
+                                            "Host: 127.0.0.1:{}\r\n"
+                                            "x-api-key: secret\r\n"
+                                            "Content-Type: application/json\r\n"
+                                            "Content-Length: {}\r\n"
+                                            "\r\n{}",
+                                            path, http.port(), body.size(), body);
+        std::size_t sent = 0;
+        while (sent < req.size()) {
+            const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+            if (n <= 0) {
+                ::close(fd);
+                return -1;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        return fd;
+    };
+
+    httplib::Client client("127.0.0.1", http.port());
+    client.set_read_timeout(std::chrono::seconds(10));
+    const httplib::Headers key = {{"x-api-key", "secret"}};
+
+    // 1. Non-streaming client drops while tokens decode every 25 ms (faster than the 500 ms
+    // pop timeout). The server must still notice the closed peer and stop early.
+    std::atomic<int> decode_steps = 0;
+    fake.on_decode = [&] {
+        decode_steps.fetch_add(1);
+        std::this_thread::sleep_for(25ms);
+    };
+    std::string long_text;
+    for (int i = 0; i < 120; ++i) {
+        long_text += "word ";
+    }
+    fake.script(encode(said(long_text)));
+
+    const int non_stream_fd =
+        send_raw("/v1/messages",
+                 R"({"max_tokens": 500, "stream": false, "thinking": {"type": "disabled"},
+          "messages": [{"role": "user", "content": "Hi"}]})");
+    ASSERT_GE(non_stream_fd, 0);
+    ASSERT_TRUE(wait_for([&] { return decode_steps.load() >= 2; }));
+    ::close(non_stream_fd);
+
+    ASSERT_TRUE(wait_for([&] {
+        auto got = client.Get("/macinfer/v1/status", key);
+        return got && got->status == 200 && nlohmann::json::parse(got->body)["state"] == "ready";
+    }));
+    EXPECT_LT(decode_steps.load(), 150) << "decoding stopped after the client closed the socket";
+
+    // A normal non-streaming request after the cancelled one still completes.
+    fake.on_decode = {};
+    fake.script(encode(said("Still working.")));
+    auto normal =
+        client.Post("/v1/messages", key,
+                    R"({"max_tokens": 40, "stream": false, "thinking": {"type": "disabled"},
+          "messages": [{"role": "user", "content": "Ping"}]})",
+                    "application/json");
+    ASSERT_TRUE(normal);
+    EXPECT_EQ(normal->status, 200);
+    EXPECT_EQ(nlohmann::json::parse(normal->body)["content"][0]["text"], "Still working.");
+
+    // 2. Streaming client drops during a multi-piece prompt read while keep_alive is 15 s.
+    std::atomic<int> read_pieces = 0;
+    fake.on_read = [&] {
+        read_pieces.fetch_add(1);
+        std::this_thread::sleep_for(60ms);
+    };
+    fake.script(encode(said("Never sent.")));
+    const std::string long_prompt(9000, 'a');
+    const std::string stream_body =
+        nlohmann::json{{"max_tokens", 10},
+                       {"stream", true},
+                       {"thinking", {{"type", "disabled"}}},
+                       {"messages", {{{"role", "user"}, {"content", long_prompt}}}}}
+            .dump();
+    const auto drop_start = std::chrono::steady_clock::now();
+    const int stream_fd = send_raw("/v1/messages", stream_body);
+    ASSERT_GE(stream_fd, 0);
+    ASSERT_TRUE(wait_for([&] { return read_pieces.load() >= 1; }));
+    ::close(stream_fd);
+
+    ASSERT_TRUE(wait_for([&] {
+        auto got = client.Get("/macinfer/v1/status", key);
+        return got && got->status == 200 && nlohmann::json::parse(got->body)["state"] == "ready";
+    }));
+    EXPECT_LT(std::chrono::steady_clock::now() - drop_start, 5s)
+        << "streaming disconnect noticed well before the 15 s keep-alive";
+
+    status.close();
     http.stop();
 }
 

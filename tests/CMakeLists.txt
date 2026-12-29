@@ -45,6 +45,7 @@ add_executable(macinfer_tests
   tokenizer/python_json_test.cpp
   server/anthropic_test.cpp
   server/catalog_test.cpp
+  server/http_client.cpp
   server/chat_completions_test.cpp
   server/control_test.cpp
   server/deepseek_v4_server_test.cpp
@@ -59,6 +60,7 @@ add_executable(macinfer_tests
   server/mistral5_format_test.cpp
   server/responses_test.cpp
   server/inkling2_responses_test.cpp
+  hub/fake_hub.cpp
   hub/hub_test.cpp
   hub/model_store_test.cpp
   hub/pull_test.cpp

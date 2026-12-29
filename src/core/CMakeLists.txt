@@ -12,3 +12,8 @@ target_sources(macinfer_engine PRIVATE
   metallib_path.cpp
   system_info.cpp
 )
+
+set_source_files_properties(version.cpp TARGET_DIRECTORY macinfer_engine PROPERTIES
+  COMPILE_DEFINITIONS "MACINFER_VERSION=\"${PROJECT_VERSION}\"")
+set_source_files_properties(metallib_path.cpp TARGET_DIRECTORY macinfer_engine PROPERTIES
+  COMPILE_DEFINITIONS "MACINFER_METALLIB_PATH=\"${CMAKE_BINARY_DIR}/engine.metallib\"")

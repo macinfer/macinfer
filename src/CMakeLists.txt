@@ -6,9 +6,10 @@ add_library(macinfer_engine STATIC)
 target_include_directories(macinfer_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 
 target_compile_definitions(macinfer_engine
-  PRIVATE MACINFER_VERSION="${PROJECT_VERSION}"
-  # Where the build puts the compiled kernels. The file exists only with a Metal compiler.
-  PUBLIC  MACINFER_METALLIB_PATH="${CMAKE_BINARY_DIR}/engine.metallib")
+  # Where the build puts the compiled kernels. Downstream tests and benchmarks read this macro;
+  # engine translation units use core/metallib_path.cpp and core/version.cpp instead so version
+  # bumps do not recompile the whole library.
+  INTERFACE MACINFER_METALLIB_PATH="${CMAKE_BINARY_DIR}/engine.metallib")
 
 # libcurl, part of macOS, downloads models for `macinfer pull` (hub/http.hpp).
 target_link_libraries(macinfer_engine

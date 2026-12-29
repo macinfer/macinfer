@@ -5,7 +5,7 @@
 // chunk_checker.hpp.
 #include <gtest/gtest.h>
 
-#include <httplib.h>
+#include "server/http_client.hpp"
 
 #include <chrono>
 #include <nlohmann/json.hpp>
@@ -572,9 +572,9 @@ TEST_F(ChatServer, ServesTheChatCompletionsApiOverHttp) {
     HttpServer http(host, board, options);
     ASSERT_TRUE(http.bind());
     std::jthread serving([&] { (void)http.listen(); });
-    httplib::Client client("127.0.0.1", http.port());
+    test::HttpClient client("127.0.0.1", http.port());
     client.set_read_timeout(std::chrono::seconds(10));
-    const httplib::Headers bearer = {{"Authorization", "Bearer secret"}};
+    const test::HttpHeaders bearer = {{"Authorization", "Bearer secret"}};
 
     const std::string body = std::string(R"({"model": "deepseek-v4-flash", "stream": true,
       "stream_options": {"include_usage": true}, "reasoning_effort": "low", )") +
@@ -628,7 +628,7 @@ TEST_F(ChatServer, ServesTheChatCompletionsApiOverHttp) {
     EXPECT_EQ(model["created_at"].get<std::string>().size(), 20U) << model["created_at"];
 
     // Errors have the OpenAI shape, also those of the checks before the route.
-    const auto error = [&](const httplib::Headers& headers, const std::string& request) {
+    const auto error = [&](const test::HttpHeaders& headers, const std::string& request) {
         auto res = client.Post("/v1/chat/completions", headers, request, "application/json");
         if (!res) {
             return std::pair{-1, nlohmann::json()};

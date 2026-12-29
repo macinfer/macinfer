@@ -4,7 +4,7 @@
 // pass the rules that DeepSeek Harness checks.
 #include <gtest/gtest.h>
 
-#include <httplib.h>
+#include "server/http_client.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -292,9 +292,9 @@ TEST_F(DeepseekV4Server, ServesTheMessagesApiOverHttp) {
     HttpServer http(host, board, options);
     ASSERT_TRUE(http.bind());
     std::jthread serving([&] { (void)http.listen(); });
-    httplib::Client client("127.0.0.1", http.port());
+    test::HttpClient client("127.0.0.1", http.port());
     client.set_read_timeout(std::chrono::seconds(10));
-    const httplib::Headers key = {{"x-api-key", "secret"}};
+    const test::HttpHeaders key = {{"x-api-key", "secret"}};
 
     const std::string body = R"({"model": "deepseek-v4-flash", "max_tokens": 200, "stream": true,
       "thinking": {"type": "enabled"},
@@ -328,7 +328,7 @@ TEST_F(DeepseekV4Server, ServesTheMessagesApiOverHttp) {
     ASSERT_TRUE(models);
     EXPECT_EQ(nlohmann::json::parse(models->body)["data"][0]["id"], "deepseek-v4-flash");
 
-    const auto status = [&](const httplib::Headers& headers, const std::string& request) {
+    const auto status = [&](const test::HttpHeaders& headers, const std::string& request) {
         auto res = client.Post("/v1/messages", headers, request, "application/json");
         return res ? res->status : -1;
     };

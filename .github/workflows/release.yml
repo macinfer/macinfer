@@ -28,7 +28,6 @@ permissions:
 
 jobs:
   # Prepare a release PR that updates CMakeLists.txt, pyproject.toml, and uv.lock.
-  # Because main requires status checks via PR (even for admins), releases go through a PR.
   # Set a repository secret named RELEASE_TOKEN (fine-grained PAT with Contents and Pull
   # requests read/write) so the created PR triggers CI automatically and supports auto-merge.
   prepare-release:
@@ -46,170 +45,35 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
 
-      - name: Compute and apply version bump
+      - name: Bump version files
         id: bump
-        env:
-          BUMP_KIND: ${{ inputs.bump }}
-          EXPLICIT_VERSION: ${{ inputs.version }}
         run: |
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import re
-          import subprocess
-          import sys
-
-          cmake_path = pathlib.Path("CMakeLists.txt")
-          pyproject_path = pathlib.Path("pyproject.toml")
-          lock_path = pathlib.Path("uv.lock")
-
-          cmake_text = cmake_path.read_text(encoding="utf-8")
-          m = re.search(r'(project\(MacInfer\s+VERSION\s+)(\d+\.\d+\.\d+)', cmake_text)
-          if not m:
-              sys.exit("Could not find project(MacInfer VERSION X.Y.Z) in CMakeLists.txt")
-          current = m.group(2)
-
-          explicit = os.environ.get("EXPLICIT_VERSION", "").strip()
-          bump_kind = os.environ.get("BUMP_KIND", "patch").strip()
-          if explicit:
-              if not re.fullmatch(r"\d+\.\d+\.\d+", explicit):
-                  sys.exit(f"Invalid version '{explicit}': expected X.Y.Z")
-              target = explicit
-          else:
-              major, minor, patch = (int(x) for x in current.split("."))
-              if bump_kind == "major":
-                  target = f"{major + 1}.0.0"
-              elif bump_kind == "minor":
-                  target = f"{major}.{minor + 1}.0"
-              else:
-                  target = f"{major}.{minor}.{patch + 1}"
-
-          if target == current:
-              sys.exit(f"Target version {target} equals current version {current}")
-
-          tag = f"v{target}"
-          existing = subprocess.run(
-              ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
-              capture_output=True,
-              text=True,
-          )
-          if existing.returncode == 0:
-              sys.exit(f"Tag {tag} already exists")
-
-          new_cmake, n1 = re.subn(
-              r'(project\(MacInfer\s+VERSION\s+)\d+\.\d+\.\d+',
-              rf'\g<1>{target}',
-              cmake_text,
-              count=1,
-          )
-          pyproject_text = pyproject_path.read_text(encoding="utf-8")
-          new_pyproject, n2 = re.subn(
-              r'(\[project\]\s+name\s*=\s*"macinfer-tools"\s+version\s*=\s*")\d+\.\d+\.\d+(")',
-              rf'\g<1>{target}\g<2>',
-              pyproject_text,
-              count=1,
-          )
-          lock_text = lock_path.read_text(encoding="utf-8")
-          new_lock, n3 = re.subn(
-              r'(\[\[package\]\]\s+name\s*=\s*"macinfer-tools"\s+version\s*=\s*")\d+\.\d+\.\d+(")',
-              rf'\g<1>{target}\g<2>',
-              lock_text,
-              count=1,
-          )
-          if (n1, n2, n3) != (1, 1, 1):
-              sys.exit(f"Expected 1 replacement per file, got {(n1, n2, n3)}")
-
-          cmake_path.write_text(new_cmake, encoding="utf-8")
-          pyproject_path.write_text(new_pyproject, encoding="utf-8")
-          lock_path.write_text(new_lock, encoding="utf-8")
-
-          prev_tag_proc = subprocess.run(
-              ["git", "describe", "--tags", "--abbrev=0", "--match", "v*"],
-              capture_output=True,
-              text=True,
-          )
-          prev_tag = prev_tag_proc.stdout.strip() if prev_tag_proc.returncode == 0 else ""
-          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
-          log_proc = subprocess.run(
-              ["git", "log", "--no-merges", "--format=- %s", rev_range],
-              capture_output=True,
-              text=True,
-              check=True,
-          )
-          changes = log_proc.stdout.strip() or "- No commits found since the previous tag."
-          pathlib.Path("/tmp/release_changes.md").write_text(changes + "\n", encoding="utf-8")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"current={current}\n")
-              out.write(f"version={target}\n")
-              out.write(f"branch=chore/release-{target}\n")
-              out.write(f"prev_tag={prev_tag}\n")
-          PY
+          python3 tools/release.py bump \
+            --bump "${{ inputs.bump }}" \
+            --version "${{ inputs.version }}" \
+            --commit-msg-file /tmp/commit_msg.txt \
+            --pr-body-file /tmp/pr_body.md \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Commit and push release branch
         env:
-          VERSION: ${{ steps.bump.outputs.version }}
           BRANCH: ${{ steps.bump.outputs.branch }}
-          PREV_TAG: ${{ steps.bump.outputs.prev_tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
           git add CMakeLists.txt pyproject.toml uv.lock
-          {
-            echo "chore: prepare release ${VERSION}"
-            echo ""
-            if [ -n "$PREV_TAG" ]; then
-              echo "Changes since ${PREV_TAG}:"
-            else
-              echo "Included changes:"
-            fi
-            cat /tmp/release_changes.md
-          } > /tmp/commit_msg.txt
           git commit -F /tmp/commit_msg.txt
           git push --force-with-lease origin "$BRANCH"
 
       - name: Open pull request
-        id: pr
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
           HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
           AUTO_MERGE: ${{ inputs.auto_merge }}
           VERSION: ${{ steps.bump.outputs.version }}
           BRANCH: ${{ steps.bump.outputs.branch }}
-          PREV_TAG: ${{ steps.bump.outputs.prev_tag }}
         run: |
-          {
-            echo "## Summary"
-            echo ""
-            if [ -n "$PREV_TAG" ]; then
-              echo "Prepare release \`${VERSION}\` with all changes merged since \`${PREV_TAG}\`:"
-            else
-              echo "Prepare release \`${VERSION}\`:"
-            fi
-            echo ""
-            cat /tmp/release_changes.md
-            echo ""
-            echo "Merging this pull request triggers the release workflow on \`main\` to create and push annotated tag \`v${VERSION}\`."
-            echo ""
-            echo "## AI use"
-            echo ""
-            echo "None (automated release workflow)."
-            echo ""
-            echo "## Testing"
-            echo ""
-            echo "- [ ] \`cmake --build --preset debug\` succeeds with zero warnings"
-            echo "- [ ] \`ctest --preset debug\` passes (state which GPU or real-model tests ran or skipped)"
-            echo "- [x] You formatted changed C++ files with \`python3 tools/format.py\` (no C++ files changed)"
-            echo "- [ ] You added or updated tests in \`tests/\`"
-            echo "- [ ] If you ported external code or added model reference data, you updated \`THIRD_PARTY_NOTICES.md\`"
-            echo "- [ ] If you changed architecture, formats, or defaults, you added an ADR in \`docs/adr/\`"
-            echo ""
-            echo "## Hardware and benchmarks"
-            echo ""
-            echo "Skipped (version bump only)."
-          } > /tmp/pr_body.md
-
           existing_url=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')
           if [ -n "$existing_url" ]; then
             gh pr edit "$existing_url" --title "chore: prepare release ${VERSION}" --body-file /tmp/pr_body.md
@@ -219,22 +83,18 @@ jobs:
               --title "chore: prepare release ${VERSION}" \
               --body-file /tmp/pr_body.md)
           fi
-          echo "PR: $pr_url"
-
           if [ "$AUTO_MERGE" = "true" ] && [ "$HAS_RELEASE_TOKEN" = "true" ]; then
             gh pr merge "$pr_url" --auto --squash
           fi
-
           {
             echo "Prepared release PR: ${pr_url}"
             if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
               echo ""
-              echo "Note: RELEASE_TOKEN secret is not configured, so GitHub Actions will not automatically start CI checks on PRs created with GITHUB_TOKEN. Close and reopen the PR or configure a RELEASE_TOKEN secret (fine-grained PAT with Contents and Pull requests read/write) to trigger CI and auto-merge automatically."
+              echo "Note: RELEASE_TOKEN secret is not set, so PRs created with GITHUB_TOKEN do not trigger CI automatically. Close and reopen the PR, or add a RELEASE_TOKEN secret."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # After a release PR merges to main, create and push the matching annotated tag vX.Y.Z
-  # if it does not exist yet and all three version files agree.
+  # After a release PR merges to main, create and push annotated tag vX.Y.Z if new.
   tag-release:
     name: Tag release on main
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -249,37 +109,12 @@ jobs:
 
       - name: Verify version files and tag if new
         run: |
-          version=$(python3 - <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          cmake = re.search(
-              r'project\(MacInfer\s+VERSION\s+(\d+\.\d+\.\d+)',
-              pathlib.Path("CMakeLists.txt").read_text(encoding="utf-8"),
-          )
-          pyproject = re.search(
-              r'\[project\]\s+name\s*=\s*"macinfer-tools"\s+version\s*=\s*"(\d+\.\d+\.\d+)"',
-              pathlib.Path("pyproject.toml").read_text(encoding="utf-8"),
-          )
-          lock = re.search(
-              r'\[\[package\]\]\s+name\s*=\s*"macinfer-tools"\s+version\s*=\s*"(\d+\.\d+\.\d+)"',
-              pathlib.Path("uv.lock").read_text(encoding="utf-8"),
-          )
-          if not (cmake and pyproject and lock):
-              sys.exit("Could not read version from CMakeLists.txt, pyproject.toml, and uv.lock")
-          v1, v2, v3 = cmake.group(1), pyproject.group(1), lock.group(1)
-          if not (v1 == v2 == v3):
-              sys.exit(f"Version mismatch: CMakeLists.txt={v1}, pyproject.toml={v2}, uv.lock={v3}")
-          print(v1)
-          PY
-          )
+          version=$(python3 tools/release.py check)
           tag="v${version}"
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "Tag ${tag} already exists; nothing to tag."
             exit 0
           fi
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$tag" -m "Release ${tag}" HEAD

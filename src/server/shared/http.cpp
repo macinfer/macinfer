@@ -107,6 +107,101 @@ std::int64_t unix_seconds() {
         .count();
 }
 
+// Polls a non-streaming job for engine updates and checks whether the client closed the socket.
+// Checking both on pop timeouts and at a fixed interval catches drops during prompt prefill and
+// during fast token decode.
+template <class Stream>
+std::optional<ApiError> collect_non_streaming(Job& job, const httplib::Request& req,
+                                              Stream& stream) {
+    constexpr auto kPoll = std::chrono::milliseconds(500);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::hours(1);
+    auto next_check = start + kPoll;
+    bool ended = false;
+    while (!ended) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            job.cancel(Cancel::ClientLeft);
+            return api_error("the answer did not finish");
+        }
+        if (now >= next_check) {
+            if (req.is_connection_closed()) {
+                job.cancel(Cancel::ClientLeft);
+                return api_error("the client closed the connection");
+            }
+            next_check = now + kPoll;
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        const auto wait = std::min(kPoll, std::max(remaining, std::chrono::milliseconds(1)));
+        auto update = job.updates.pop(wait);
+        if (!update) {
+            if (job.updates.closed()) {
+                return api_error("the answer did not finish");
+            }
+            if (req.is_connection_closed()) {
+                job.cancel(Cancel::ClientLeft);
+                return api_error("the client closed the connection");
+            }
+            next_check = std::chrono::steady_clock::now() + kPoll;
+            continue;
+        }
+        if (update->kind == Update::Kind::Failed) {
+            return update->error;
+        }
+        (void)apply(stream, *update, ended);
+    }
+    return std::nullopt;
+}
+
+// Waits for the next streaming update in short slices so httplib tests peer liveness quickly
+// during queue waits and prompt reads while keeping the configured keep-alive cadence.
+template <class Stream, class KeepAliveFn>
+void set_sse_provider(httplib::Response& res, std::shared_ptr<Job> job,
+                      std::shared_ptr<Stream> stream, std::chrono::milliseconds keep_alive,
+                      KeepAliveFn keep_alive_text) {
+    res.set_header("Cache-Control", "no-cache");
+    const auto slice = std::min(keep_alive, std::chrono::milliseconds(500));
+    auto last_write =
+        std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [job, stream, keep_alive, slice, last_write,
+         keep_alive_text = std::move(keep_alive_text)](std::size_t, httplib::DataSink& sink) {
+            std::string out;
+            bool ended = false;
+            if (auto update = job->updates.pop(slice)) {
+                *last_write = std::chrono::steady_clock::now();
+                out = apply(*stream, *update, ended);
+            } else if (job->updates.closed()) {
+                // The engine stopped without an end: the server shuts down.
+                out = stream->error(api_error("the server stopped"));
+                ended = true;
+            } else {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - *last_write < keep_alive) {
+                    // Return true without writing so httplib tests whether the peer is still alive.
+                    return true;
+                }
+                *last_write = now;
+                out = keep_alive_text();
+            }
+            if (!out.empty() && !sink.write(out.data(), out.size())) {
+                job->cancel(Cancel::ClientLeft);
+                return false;
+            }
+            if (ended) {
+                sink.done();
+            }
+            return true;
+        },
+        [job](bool success) {
+            if (!success) {
+                job->cancel(Cancel::ClientLeft);
+            }
+        });
+}
+
 } // namespace
 
 std::expected<HttpServer::Submitted, ApiError>
@@ -274,16 +369,8 @@ void HttpServer::routes() {
 
         if (!request->stream) {
             // The whole answer, then one JSON body.
-            bool ended = false;
-            while (!ended) {
-                auto update = job->updates.pop(std::chrono::hours(1));
-                if (!update) {
-                    return reply_error(res, api_error("the answer did not finish"));
-                }
-                if (update->kind == Update::Kind::Failed) {
-                    return reply_error(res, update->error);
-                }
-                (void)apply(*stream, *update, ended);
+            if (auto error = collect_non_streaming(*job, req, *stream)) {
+                return reply_error(res, *error);
             }
             res.set_content(stream->message().dump(
                                 -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace),
@@ -291,15 +378,19 @@ void HttpServer::routes() {
             return;
         }
 
-        res.set_header("Cache-Control", "no-cache");
         auto started = std::make_shared<bool>(false);
+        const auto slice = std::min(options_.keep_alive, std::chrono::milliseconds(500));
+        auto last_write = std::make_shared<std::chrono::steady_clock::time_point>(
+            std::chrono::steady_clock::now());
+        res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [job, stream, started, keep_alive = options_.keep_alive](std::size_t,
-                                                                     httplib::DataSink& sink) {
+            [job, stream, started, keep_alive = options_.keep_alive, slice,
+             last_write](std::size_t, httplib::DataSink& sink) {
                 std::string out;
                 bool ended = false;
-                if (auto update = job->updates.pop(keep_alive)) {
+                if (auto update = job->updates.pop(slice)) {
+                    *last_write = std::chrono::steady_clock::now();
                     *started = *started || update->kind == Update::Kind::Started;
                     out = apply(*stream, *update, ended);
                 } else if (job->updates.closed()) {
@@ -307,6 +398,11 @@ void HttpServer::routes() {
                     out = stream->error(api_error("the server stopped"));
                     ended = true;
                 } else {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - *last_write < keep_alive) {
+                        return true;
+                    }
+                    *last_write = now;
                     // Before message_start a comment, which strict clients skip, then pings.
                     out = *started ? MessageStream::ping() : MessageStream::keepalive();
                 }
@@ -343,16 +439,8 @@ void HttpServer::routes() {
             unix_seconds(), chat->include_usage);
 
         if (!chat->stream) {
-            bool ended = false;
-            while (!ended) {
-                auto update = job->updates.pop(std::chrono::hours(1));
-                if (!update) {
-                    return reply_openai_error(res, api_error("the answer did not finish"));
-                }
-                if (update->kind == Update::Kind::Failed) {
-                    return reply_openai_error(res, update->error);
-                }
-                (void)apply(*stream, *update, ended);
+            if (auto error = collect_non_streaming(*job, req, *stream)) {
+                return reply_openai_error(res, *error);
             }
             res.set_content(stream->completion().dump(
                                 -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace),
@@ -360,35 +448,8 @@ void HttpServer::routes() {
             return;
         }
 
-        res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider(
-            "text/event-stream",
-            [job, stream, keep_alive = options_.keep_alive](std::size_t, httplib::DataSink& sink) {
-                std::string out;
-                bool ended = false;
-                if (auto update = job->updates.pop(keep_alive)) {
-                    out = apply(*stream, *update, ended);
-                } else if (job->updates.closed()) {
-                    // The engine stopped without an end: the server shuts down.
-                    out = stream->error(api_error("the server stopped"));
-                    ended = true;
-                } else {
-                    out = CompletionStream::keepalive();
-                }
-                if (!out.empty() && !sink.write(out.data(), out.size())) {
-                    job->cancel(Cancel::ClientLeft);
-                    return false;
-                }
-                if (ended) {
-                    sink.done();
-                }
-                return true;
-            },
-            [job](bool success) {
-                if (!success) {
-                    job->cancel(Cancel::ClientLeft);
-                }
-            });
+        set_sse_provider(res, job, stream, options_.keep_alive,
+                         [] { return CompletionStream::keepalive(); });
     });
 
     // The Responses API reads its request into a ChatRequest, so the format maps it with the
@@ -411,16 +472,8 @@ void HttpServer::routes() {
             unix_seconds(), *parsed);
 
         if (!chat.stream) {
-            bool ended = false;
-            while (!ended) {
-                auto update = job->updates.pop(std::chrono::hours(1));
-                if (!update) {
-                    return reply_openai_error(res, api_error("the answer did not finish"));
-                }
-                if (update->kind == Update::Kind::Failed) {
-                    return reply_openai_error(res, update->error);
-                }
-                (void)apply(*stream, *update, ended);
+            if (auto error = collect_non_streaming(*job, req, *stream)) {
+                return reply_openai_error(res, *error);
             }
             res.set_content(stream->response().dump(
                                 -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace),
@@ -428,35 +481,8 @@ void HttpServer::routes() {
             return;
         }
 
-        res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider(
-            "text/event-stream",
-            [job, stream, keep_alive = options_.keep_alive](std::size_t, httplib::DataSink& sink) {
-                std::string out;
-                bool ended = false;
-                if (auto update = job->updates.pop(keep_alive)) {
-                    out = apply(*stream, *update, ended);
-                } else if (job->updates.closed()) {
-                    // The engine stopped without an end: the server shuts down.
-                    out = stream->error(api_error("the server stopped"));
-                    ended = true;
-                } else {
-                    out = stream->keepalive();
-                }
-                if (!out.empty() && !sink.write(out.data(), out.size())) {
-                    job->cancel(Cancel::ClientLeft);
-                    return false;
-                }
-                if (ended) {
-                    sink.done();
-                }
-                return true;
-            },
-            [job](bool success) {
-                if (!success) {
-                    job->cancel(Cancel::ClientLeft);
-                }
-            });
+        set_sse_provider(res, job, stream, options_.keep_alive,
+                         [stream] { return stream->keepalive(); });
     });
 
     control_routes();

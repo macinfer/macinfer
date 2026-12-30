@@ -4,7 +4,7 @@
 // DeepSeek-V4's tokenizer. Every stream must pass response_checker.hpp.
 #include <gtest/gtest.h>
 
-#include <httplib.h>
+#include "server/http_client.hpp"
 
 #include <chrono>
 #include <nlohmann/json.hpp>
@@ -374,10 +374,10 @@ constexpr std::string_view kToolAnswer =
 
 class ResponsesServer : public DeepseekV4Fixture {
 protected:
-    inline static const httplib::Headers bearer = {{"Authorization", "Bearer secret"}};
+    inline static const test::HttpHeaders bearer = {{"Authorization", "Bearer secret"}};
 
     // Runs `body` with an HTTP server of the scripted model, which wants the key "secret".
-    void with_server(const std::function<void(FakeModel&, httplib::Client&)>& body) {
+    void with_server(const std::function<void(FakeModel&, test::HttpClient&)>& body) {
         FakeModel fake(tokenizer_->vocab_size());
         StatusBoard board;
         ModelHost host(
@@ -397,7 +397,7 @@ protected:
         HttpServer http(host, board, options);
         ASSERT_TRUE(http.bind());
         std::jthread serving([&] { (void)http.listen(); });
-        httplib::Client client("127.0.0.1", http.port());
+        test::HttpClient client("127.0.0.1", http.port());
         client.set_read_timeout(std::chrono::seconds(10));
         body(fake, client);
         http.stop();
@@ -409,7 +409,7 @@ protected:
     // encrypted_content. Else it comes back as Codex sends an item of a server that gives no
     // encrypted_content: without its text.
     void tool_round(bool sealed) {
-        with_server([&](FakeModel& fake, httplib::Client& client) {
+        with_server([&](FakeModel& fake, test::HttpClient& client) {
             const std::string start = std::string(R"({"model": "deepseek-v4-flash", "stream": true,
               "store": false, "include": ["reasoning.encrypted_content"], "reasoning": {"effort": "low"},
               "instructions": "Be brief.", )") +
@@ -467,7 +467,7 @@ TEST_F(ResponsesServer, AToolRoundWithoutTheReasoningReusesTheAnswer) {
 }
 
 TEST_F(ResponsesServer, ServesTheResponsesApiOverHttp) {
-    with_server([&](FakeModel& fake, httplib::Client& client) {
+    with_server([&](FakeModel& fake, test::HttpClient& client) {
         // stream: false gives the response object.
         fake.script(encode("Hello.<｜end▁of▁sentence｜>"));
         auto whole = client.Post("/v1/responses", bearer, R"({"input": "Hi"})", "application/json");
@@ -482,7 +482,7 @@ TEST_F(ResponsesServer, ServesTheResponsesApiOverHttp) {
         EXPECT_GT(response["usage"]["input_tokens"].get<int>(), 0);
 
         // Errors have the OpenAI shape, also those of the checks before the route.
-        const auto error = [&](const httplib::Headers& headers, const std::string& request) {
+        const auto error = [&](const test::HttpHeaders& headers, const std::string& request) {
             auto res = client.Post("/v1/responses", headers, request, "application/json");
             if (!res) {
                 return std::pair{-1, nlohmann::json()};

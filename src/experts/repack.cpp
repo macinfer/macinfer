@@ -243,13 +243,40 @@ Status verify_repack(const Checkpoint& checkpoint, const RepackSpec& spec,
             return fail(ErrorCode::Format, "experts.json layer entry {} does not match the spec",
                         l);
         }
+        // Build the sorted padding gaps once per layer so each expert scans only the
+        // uncovered bytes instead of allocating a per-byte bitmap over the whole record.
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        ranges.reserve(layer.parts.size());
+        for (const ExpertPart& part : layer.parts) {
+            if (part.offset > layer.record_size || part.size > layer.record_size - part.offset) {
+                return fail(ErrorCode::Format, "layer {} part {} ends after its record",
+                            layer.layer, part.name);
+            }
+            ranges.emplace_back(part.offset, part.offset + part.size);
+        }
+        std::ranges::sort(ranges);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> gaps;
+        std::uint64_t cursor = 0;
+        for (const auto& [begin, end] : ranges) {
+            if (begin < cursor) {
+                return fail(ErrorCode::Format, "layer {} has overlapping parts in experts.json",
+                            layer.layer);
+            }
+            if (begin > cursor) {
+                gaps.emplace_back(cursor, begin);
+            }
+            cursor = end;
+        }
+        if (cursor < layer.record_size) {
+            gaps.emplace_back(cursor, layer.record_size);
+        }
+
         record.resize(layer.record_size);
         for (int e = 0; e < layer.num_experts; ++e) {
             if (auto read = data->read_exact(layer.offsets[static_cast<std::size_t>(e)], record);
                 !read) {
                 return forward_error(read);
             }
-            std::vector<bool> covered(record.size(), false);
             for (std::size_t p = 0; p < layer.parts.size(); ++p) {
                 const ExpertPart& part = layer.parts[p];
                 const Source& source = planned->sources[l][static_cast<std::size_t>(e)][p];
@@ -268,13 +295,16 @@ Status verify_repack(const Checkpoint& checkpoint, const RepackSpec& spec,
                     return fail(ErrorCode::Format, "layer {} expert {} part {} differs from {}",
                                 layer.layer, e, part.name, source.entry.tensor->name);
                 }
-                std::fill_n(covered.begin() + static_cast<std::ptrdiff_t>(part.offset), part.size,
-                            true);
             }
-            for (std::size_t i = 0; i < record.size(); ++i) {
-                if (!covered[i] && record[i] != std::byte{0}) {
+            for (const auto& [gap_begin, gap_end] : gaps) {
+                const auto first = record.begin() + static_cast<std::ptrdiff_t>(gap_begin);
+                const auto last = record.begin() + static_cast<std::ptrdiff_t>(gap_end);
+                if (!std::all_of(first, last, [](std::byte b) { return b == std::byte{0}; })) {
+                    const auto non_zero =
+                        std::find_if(first, last, [](std::byte b) { return b != std::byte{0}; });
+                    const auto pos = static_cast<std::size_t>(non_zero - record.begin());
                     return fail(ErrorCode::Format, "layer {} expert {}: padding byte {} is not 0",
-                                layer.layer, e, i);
+                                layer.layer, e, pos);
                 }
             }
         }

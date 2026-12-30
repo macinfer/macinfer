@@ -3,7 +3,7 @@
 // DeepSeek-V4 format, whose loads take a cache bonus.
 #include <gtest/gtest.h>
 
-#include <httplib.h>
+#include "server/http_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -171,9 +171,9 @@ TEST(ControlHttp, AnUnloadedServerNamesItsFamilyAndNoModel) {
     EXPECT_EQ(status.snapshot().family, "deepseek-v4");
     ASSERT_TRUE(http.bind());
     std::jthread serving([&] { (void)http.listen(); });
-    httplib::Client client("127.0.0.1", http.port());
+    test::HttpClient client("127.0.0.1", http.port());
     client.set_read_timeout(std::chrono::seconds(10));
-    const httplib::Headers key = {{"x-api-key", "secret"}};
+    const test::HttpHeaders key = {{"x-api-key", "secret"}};
 
     auto denied = client.Get("/macinfer/v1/capabilities");
     auto capabilities = client.Get("/macinfer/v1/capabilities", key);
@@ -503,9 +503,9 @@ TEST_F(Control, ServesTheControlApiOverHttp) {
     HttpServer http(host, status, options);
     ASSERT_TRUE(http.bind());
     std::jthread serving([&] { (void)http.listen(); });
-    httplib::Client client("127.0.0.1", http.port());
+    test::HttpClient client("127.0.0.1", http.port());
     client.set_read_timeout(std::chrono::seconds(10));
-    const httplib::Headers key = {{"x-api-key", "secret"}};
+    const test::HttpHeaders key = {{"x-api-key", "secret"}};
 
     auto denied = client.Get("/macinfer/v1/status");
     ASSERT_TRUE(denied);
@@ -530,7 +530,7 @@ TEST_F(Control, ServesTheControlApiOverHttp) {
     std::string events;
     std::atomic<bool> stop_events = false;
     std::jthread listener([&] {
-        httplib::Client stream("127.0.0.1", http.port());
+        test::HttpClient stream("127.0.0.1", http.port());
         stream.set_read_timeout(std::chrono::seconds(10));
         (void)stream.Get("/macinfer/v1/events", key, [&](const char* data, std::size_t size) {
             const std::lock_guard lock(events_mutex);
@@ -558,7 +558,7 @@ TEST_F(Control, ServesTheControlApiOverHttp) {
     fake.script(encode("a b c d e f g h<｜end▁of▁sentence｜>"));
     std::string streamed;
     std::jthread asking([&] {
-        httplib::Client asker("127.0.0.1", http.port());
+        test::HttpClient asker("127.0.0.1", http.port());
         asker.set_read_timeout(std::chrono::seconds(10));
         auto res = asker.Post(
             "/v1/messages", key,
@@ -620,7 +620,7 @@ TEST_F(Control, ServesTheControlApiOverHttp) {
     fake.script(encode("Hello.<｜end▁of▁sentence｜>"));
     int answered = 0;
     std::jthread waiting([&] {
-        httplib::Client asker("127.0.0.1", http.port());
+        test::HttpClient asker("127.0.0.1", http.port());
         asker.set_read_timeout(std::chrono::seconds(10));
         auto res = asker.Post("/v1/messages", key, hi, "application/json");
         answered = res ? res->status : -1;

@@ -4,7 +4,7 @@
 // Inkling-2-Mini's tokenizer. Every stream must pass response_checker.hpp.
 #include <gtest/gtest.h>
 
-#include <httplib.h>
+#include "server/http_client.hpp"
 
 #include <chrono>
 #include <nlohmann/json.hpp>
@@ -108,7 +108,7 @@ TEST_F(Inkling2ResponsesServer, ServesTheResponsesApiOverHttp) {
     HttpServer http(host, board, options);
     ASSERT_TRUE(http.bind());
     std::jthread serving([&] { (void)http.listen(); });
-    httplib::Client client("127.0.0.1", http.port());
+    test::HttpClient client("127.0.0.1", http.port());
     client.set_read_timeout(std::chrono::seconds(10));
 
     const std::string start = std::string(R"({"model": "inkling-2-mini", "stream": true,

@@ -1,6 +1,8 @@
 // What `macinfer serve` runs, and the model folders in a folder (server/catalog.hpp).
 #include "server/catalog.hpp"
 
+#include "core/version.hpp"
+
 #include <algorithm>
 #include <array>
 #include <system_error>
@@ -119,7 +121,7 @@ Json supported_families_json() {
 }
 
 Json capabilities_json(std::string_view active_family) {
-    return {{"server_version", MACINFER_VERSION},
+    return {{"server_version", macinfer::version()},
             {"control_api_version", kControlApiVersion},
             {"active_family", active_family},
             {"supported_families", supported_families_json()}};
@@ -187,7 +189,7 @@ Json models_report_json(std::span<const ModelFolder> folders) {
     for (const ModelFolder& folder : folders) {
         models.push_back(model_folder_json(folder));
     }
-    return {{"server_version", MACINFER_VERSION},
+    return {{"server_version", macinfer::version()},
             {"supported_families", supported_families_json()},
             {"models", std::move(models)}};
 }

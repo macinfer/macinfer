@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semver bump when version is blank
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: Explicit version X.Y.Z (overrides bump)
+        type: string
+        required: false
+        default: ""
+      auto_merge:
+        description: Enable squash auto-merge (requires RELEASE_TOKEN secret)
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Prepare a release PR that updates CMakeLists.txt, pyproject.toml, and uv.lock.
+  # Set a repository secret named RELEASE_TOKEN (fine-grained PAT with Contents and Pull
+  # requests read/write) so the created PR triggers CI automatically and supports auto-merge.
+  prepare-release:
+    name: Prepare release PR
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Bump version files
+        id: bump
+        run: |
+          python3 tools/release.py bump \
+            --bump "${{ inputs.bump }}" \
+            --version "${{ inputs.version }}" \
+            --commit-msg-file /tmp/commit_msg.txt \
+            --pr-body-file /tmp/pr_body.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Commit and push release branch
+        env:
+          BRANCH: ${{ steps.bump.outputs.branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add CMakeLists.txt pyproject.toml uv.lock
+          git commit -F /tmp/commit_msg.txt
+          git push --force-with-lease origin "$BRANCH"
+
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          BRANCH: ${{ steps.bump.outputs.branch }}
+        run: |
+          existing_url=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')
+          if [ -n "$existing_url" ]; then
+            gh pr edit "$existing_url" --title "chore: prepare release ${VERSION}" --body-file /tmp/pr_body.md
+            pr_url="$existing_url"
+          else
+            pr_url=$(gh pr create --base main --head "$BRANCH" \
+              --title "chore: prepare release ${VERSION}" \
+              --body-file /tmp/pr_body.md)
+          fi
+          if [ "$AUTO_MERGE" = "true" ] && [ "$HAS_RELEASE_TOKEN" = "true" ]; then
+            gh pr merge "$pr_url" --auto --squash
+          fi
+          {
+            echo "Prepared release PR: ${pr_url}"
+            if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+              echo ""
+              echo "Note: RELEASE_TOKEN secret is not set, so PRs created with GITHUB_TOKEN do not trigger CI automatically. Close and reopen the PR, or add a RELEASE_TOKEN secret."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # After a release PR merges to main, create and push annotated tag vX.Y.Z if new.
+  tag-release:
+    name: Tag release on main
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify version files and tag if new
+        run: |
+          version=$(python3 tools/release.py check)
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} already exists; nothing to tag."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Release ${tag}" HEAD
+          git push origin "refs/tags/${tag}"
+          echo "Created and pushed tag ${tag} on $(git rev-parse --short HEAD)." >> "$GITHUB_STEP_SUMMARY"

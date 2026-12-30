@@ -123,6 +123,64 @@ TEST_F(RepackTest, VerifyCatchesOneChangedByte) {
     EXPECT_EQ(verified.error().code, ErrorCode::Format);
 }
 
+TEST_F(RepackTest, VerifyCatchesNonZeroPaddingByte) {
+    ASSERT_TRUE(repack(*checkpoint_, spec_, out_.path()));
+    auto index = read_expert_index(out_ / "experts.json");
+    ASSERT_TRUE(index);
+    const ExpertLayer& layer = index->layers[0];
+    // Find an inter-part padding gap and a trailing padding gap inside record 0.
+    std::optional<std::uint64_t> between_parts;
+    for (std::size_t p = 0; p + 1 < layer.parts.size(); ++p) {
+        const std::uint64_t end = layer.parts[p].offset + layer.parts[p].size;
+        if (end < layer.parts[p + 1].offset) {
+            between_parts = end;
+            break;
+        }
+    }
+    ASSERT_TRUE(between_parts.has_value());
+    const std::uint64_t tail_pad = layer.parts.back().offset + layer.parts.back().size;
+    ASSERT_LT(tail_pad, layer.record_size);
+
+    for (const std::uint64_t pad_offset : {*between_parts, tail_pad}) {
+        const int fd = ::open((out_ / "experts.bin").c_str(), O_RDWR);
+        ASSERT_GE(fd, 0);
+        const std::byte bad{0x01};
+        ASSERT_EQ(::pwrite(fd, &bad, 1, static_cast<off_t>(layer.offsets[0] + pad_offset)), 1);
+        ::close(fd);
+
+        auto verified = verify_repack(*checkpoint_, spec_, out_.path());
+        ASSERT_FALSE(verified);
+        EXPECT_EQ(verified.error().code, ErrorCode::Format);
+        EXPECT_NE(
+            verified.error().message.find(std::format("padding byte {} is not 0", pad_offset)),
+            std::string::npos)
+            << verified.error().message;
+
+        // Restore zero byte before testing the next gap.
+        const int restore = ::open((out_ / "experts.bin").c_str(), O_RDWR);
+        ASSERT_GE(restore, 0);
+        const std::byte zero{0};
+        ASSERT_EQ(::pwrite(restore, &zero, 1, static_cast<off_t>(layer.offsets[0] + pad_offset)),
+                  1);
+        ::close(restore);
+    }
+}
+
+TEST_F(RepackTest, VerifyRejectsOverlappingParts) {
+    ASSERT_TRUE(repack(*checkpoint_, spec_, out_.path()));
+    auto index = read_expert_index(out_ / "experts.json");
+    ASSERT_TRUE(index);
+    ASSERT_GE(index->layers[0].parts.size(), 2u);
+    // Shift part 1 back into part 0 so the two part ranges overlap.
+    index->layers[0].parts[1].offset = index->layers[0].parts[0].offset;
+    ASSERT_TRUE(write_expert_index(out_ / "experts.json", *index));
+    auto verified = verify_repack(*checkpoint_, spec_, out_.path());
+    ASSERT_FALSE(verified);
+    EXPECT_EQ(verified.error().code, ErrorCode::Format);
+    EXPECT_NE(verified.error().message.find("overlapping"), std::string::npos)
+        << verified.error().message;
+}
+
 TEST_F(RepackTest, MissingExpertTensorIsNotFound) {
     auto spec = spec_;
     spec.part_names.emplace_back("no_such_part");

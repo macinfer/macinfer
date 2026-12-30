@@ -3,6 +3,7 @@
 #include <chrono>
 #include <format>
 
+#include "core/version.hpp"
 #include "server/catalog.hpp"
 
 namespace macinfer::server {
@@ -34,7 +35,7 @@ std::string state_name(const ServerStatus& status) {
 nlohmann::ordered_json status_json(const ServerStatus& status) {
     using Json = nlohmann::ordered_json;
     const std::string state = state_name(status);
-    Json out = {{"server_version", MACINFER_VERSION},
+    Json out = {{"server_version", macinfer::version()},
                 {"control_api_version", kControlApiVersion},
                 {"state", state}};
     const bool loaded = status.phase == ModelPhase::Loaded;
